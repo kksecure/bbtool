@@ -1,0 +1,665 @@
+:root {
+  color-scheme: dark;
+  /* ---- Surface ---- */
+  --bg: #0a0607;
+  --bg-grid: #0d0708;
+  --panel: #130d0e;
+  --panel-raised: #1a1113;
+  --border: #2b161a;
+  --border-bright: #442127;
+
+  /* ---- Text ---- */
+  --text: #f3e9ea;
+  --muted: #a3868b;
+  --dim: #5f4348;
+
+  /* ---- Brand accent (chrome: nav, buttons, focus, decorative grid) --
+     a restrained garnet/crimson, deliberately NOT as hot/saturated as
+     --danger below -- the two must stay visually distinguishable at a
+     glance (brand = "this is bbtool's identity", danger = "a real
+     finding"), never compete for the same attention. */
+  --accent: #c8273f;
+  --accent-bright: #ff4d6a;
+  --accent-dim: #7a1b2c;
+  --accent2: #35d1ff;
+
+  /* ---- Semantic (status/severity) -- independent of brand accent on
+     purpose, so re-theming the brand color never shifts what "done" or
+     "exploited" mean at a glance. ---- */
+  --success: #3ddc84;
+  --success-bright: #6dffb0;
+  --danger: #ff2056;
+  --warn: #ffb84d;
+
+  /* Five distinct hues for severity CHARTS specifically (stat tiles,
+     the severity donut) -- the existing .badge.* colors above are
+     tuned as readable text-on-dark-chip pairs, not as a palette that
+     stays visually distinct as flat fill colors, so critical/high
+     would be nearly indistinguishable as two solid wedges. high gets
+     its own hue (none of the badge/semantic tokens had one) instead of
+     reusing --danger or --warn. */
+  --sev-critical: var(--danger);
+  --sev-high: #ff6a3d;
+  --sev-medium: var(--warn);
+  --sev-low: var(--success);
+  --sev-info: var(--accent2);
+
+  --font-sans: -apple-system, "Segoe UI", "Inter", "Helvetica Neue", Arial, ui-sans-serif, sans-serif;
+  --font-display: "Segoe UI Semibold", -apple-system, "Segoe UI", "Inter", ui-sans-serif, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", Menlo, monospace;
+  font-family: var(--font-sans);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  /* A faint triangular/hex-cell grid (three line families at 60 degrees
+     to each other) -- pure layered CSS gradients, no image asset,
+     tiles perfectly at any viewport size. Kept extremely low-opacity
+     (texture, never a distraction from real data) and fully STATIC --
+     real security/monitoring dashboard UX guidance (SOC tool design
+     conventions) explicitly calls out continuous ambient motion as
+     counterproductive in a tool meant for urgent, focused reading, so
+     this redesign keeps motion reserved for the few things that
+     actually NEED to signal "live" (the status dot below), not applied
+     to decoration. */
+  background-image:
+    repeating-linear-gradient(60deg, rgba(200, 39, 63, 0.05) 0 1px, transparent 1px 64px),
+    repeating-linear-gradient(-60deg, rgba(200, 39, 63, 0.05) 0 1px, transparent 1px 64px),
+    repeating-linear-gradient(0deg, rgba(200, 39, 63, 0.04) 0 1px, transparent 1px 64px),
+    radial-gradient(ellipse 80% 50% at 50% -10%, rgba(200, 39, 63, 0.08), transparent);
+  background-attachment: fixed;
+}
+
+/* A soft, STATIC ambient glow -- two large, heavily-blurred color
+   fields (brand crimson + the cyan secondary accent) that add a sense
+   of depth behind the content without drawing attention to themselves,
+   the same restrained technique dark-mode products like Linear/Vercel
+   use for atmosphere. No motion, by the same reasoning as the grid
+   above. Attached directly to body's own ::before/::after (no extra
+   DOM element needed), fixed/full-bleed, always behind real content,
+   never intercepts input. */
+body::before, body::after {
+  content: "";
+  position: fixed;
+  z-index: 0;
+  width: 55vw;
+  height: 55vw;
+  border-radius: 50%;
+  filter: blur(120px);
+  opacity: 0.14;
+  pointer-events: none;
+}
+body::before {
+  top: -15vw;
+  left: -10vw;
+  background: var(--accent);
+}
+body::after {
+  bottom: -20vw;
+  right: -10vw;
+  background: var(--accent2);
+}
+
+/* Real app content stacks above the ambient glow -- .app is body's
+   first (and only) in-flow child, so this alone is enough to put every
+   real control/panel/table above the fixed, z-index:0 glow blobs,
+   the same CSS stacking rule (a positioned element always outranks a
+   plain static sibling) that made this worth stating explicitly here
+   rather than assuming it "just works". */
+.app { position: relative; z-index: 1; }
+
+a { color: var(--accent2); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+::selection { background: var(--accent); color: #fff0f1; }
+
+/* Thin, themed scrollbars where the engine supports styling them --
+   pure progressive enhancement, harmless where it's ignored. */
+* { scrollbar-width: thin; scrollbar-color: var(--border-bright) var(--panel); }
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: var(--panel); }
+::-webkit-scrollbar-thumb { background: var(--border-bright); border-radius: 5px; }
+::-webkit-scrollbar-thumb:hover { background: var(--accent); }
+
+.app {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 1.75rem 2.5rem 3rem;
+  box-sizing: border-box;
+}
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: 1.75rem;
+  margin-bottom: 2.25rem;
+  padding-bottom: 1.1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.nav h1 {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-family: var(--font-display);
+  font-size: 1.3rem;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  margin: 0;
+  color: var(--text);
+  position: relative;
+}
+/* A small hexagon mark in front of the wordmark -- a CSS-only nod to
+   the geometric brand-mark language the reference design uses, no
+   image asset needed. */
+.nav h1::before {
+  content: "";
+  display: inline-block;
+  width: 0.95rem;
+  height: 0.95rem;
+  background: var(--accent);
+  box-shadow: 0 0 10px rgba(200, 39, 63, 0.65);
+  clip-path: polygon(25% 0%, 75% 0%, 100% 50%, 75% 100%, 25% 100%, 0% 50%);
+  flex-shrink: 0;
+}
+
+.nav a {
+  position: relative;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.88rem;
+  font-weight: 500;
+  padding: 0.3rem 0 0.3rem 0.9rem;
+  border-bottom: 2px solid transparent;
+  transition: color 0.15s, border-color 0.15s;
+}
+.nav a:hover { color: var(--text); }
+.nav a.active { color: var(--accent-bright); border-bottom-color: var(--accent); }
+/* A small triangular pointer in front of the active tab -- the same
+   angular/HUD-style marker language as the diamond panel-header
+   bullets and the cut-corner panels below, rather than relying on the
+   underline alone to show "you are here". */
+.nav a.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 0;
+  height: 0;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 6px solid var(--accent-bright);
+}
+
+/* A plain, clean card: subtle border, slight elevation shadow, modest
+   rounding -- the same restrained shape every reference dashboard
+   (Linear, Vercel, GitHub, Burp Suite's own web UI) actually uses.
+   No clip-path, no sweep, no decoration competing with the data
+   inside it -- clarity and density over ornament. */
+.panel {
+  background: linear-gradient(180deg, var(--panel-raised), var(--panel));
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 1.5rem 1.6rem;
+  margin-bottom: 1.4rem;
+  position: relative;
+  box-shadow: 0 8px 28px -16px rgba(0, 0, 0, 0.7);
+  transition: border-color 0.15s;
+}
+.panel:hover { border-color: var(--border-bright); }
+
+.panel h2, .panel h3 {
+  font-family: var(--font-display);
+  color: var(--text);
+  font-weight: 700;
+  letter-spacing: -0.005em;
+  font-size: 1.05rem;
+}
+.panel h3 { font-size: 0.95rem; }
+.panel > h2:first-child, .panel > div > h2, .panel > div > h3 {
+  display: flex;
+  align-items: center;
+}
+.panel h2::before, .panel h3::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 0.65rem;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(200, 39, 63, 0.6);
+  flex-shrink: 0;
+  transform: rotate(45deg);
+}
+
+label { display: block; margin-bottom: 0.35rem; font-size: 0.82rem; font-weight: 500; color: var(--muted); }
+input, textarea, select {
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 0.88rem;
+  font-family: var(--font-sans);
+  margin-bottom: 1rem;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+input:focus, textarea:focus, select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(200, 39, 63, 0.18);
+}
+input[type="checkbox"] { width: auto; accent-color: var(--accent); }
+
+button {
+  background: linear-gradient(180deg, var(--accent-bright), var(--accent));
+  color: #fff3f4;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 0.6rem 1.2rem;
+  font-size: 0.86rem;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: filter 0.15s, box-shadow 0.15s, transform 0.1s;
+}
+button:hover { filter: brightness(1.1); box-shadow: 0 0 18px rgba(200, 39, 63, 0.45); }
+button:active { transform: translateY(1px); }
+button.secondary, a.secondary {
+  background: transparent;
+  border: 1px solid var(--border-bright);
+  color: var(--accent2);
+}
+button.secondary:hover, a.secondary:hover { border-color: var(--accent2); box-shadow: 0 0 12px rgba(53, 209, 255, 0.25); }
+button:disabled { opacity: 0.4; cursor: default; box-shadow: none; filter: none; }
+/* a.secondary is a <Link> styled to match button.secondary (e.g. "Edit
+   settings & Resume") -- same box shape/font as the base button rule,
+   since an <a> doesn't inherit button{}'s styling on its own. */
+a.secondary {
+  display: inline-block;
+  border-radius: 6px;
+  padding: 0.6rem 1.2rem;
+  font-size: 0.86rem;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+  transition: filter 0.15s, box-shadow 0.15s, transform 0.1s;
+}
+a.secondary:active { transform: translateY(1px); }
+
+/* Stat tiles -- a quick-glance row of real aggregate numbers (scan
+   counts, asset/finding totals, exploited count). A colored left edge
+   says "this number means something is wrong" without needing its own
+   icon asset; plain neutral tiles (no accent class) stay the default
+   --accent (brand), not a severity color. */
+.stat-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.85rem;
+}
+.stat-tile {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 0.8rem 1rem;
+}
+.stat-tile .stat-value {
+  font-family: var(--font-display);
+  font-size: 1.55rem;
+  font-weight: 800;
+  color: var(--text);
+  line-height: 1.15;
+}
+.stat-tile .stat-label {
+  font-size: 0.66rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-top: 0.25rem;
+}
+.stat-tile.accent-danger { border-left-color: var(--danger); }
+.stat-tile.accent-danger .stat-value { color: var(--danger); }
+.stat-tile.accent-warn { border-left-color: var(--warn); }
+.stat-tile.accent-warn .stat-value { color: var(--warn); }
+.stat-tile.accent-success { border-left-color: var(--success); }
+.stat-tile.accent-success .stat-value { color: var(--success-bright); }
+.stat-tile.accent-cyan { border-left-color: var(--accent2); }
+.stat-tile.accent-cyan .stat-value { color: var(--accent2); }
+
+/* Severity donut -- a real conic-gradient wheel driven entirely by
+   actual finding counts (never decorative/placeholder data), plus a
+   legend naming the exact count behind each wedge. */
+.severity-donut-wrap { display: flex; align-items: center; gap: 1.4rem; flex-wrap: wrap; }
+.severity-donut {
+  position: relative;
+  width: 104px;
+  height: 104px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.severity-donut-hole {
+  position: absolute;
+  inset: 13px;
+  background: var(--panel-raised);
+  border-radius: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.severity-donut-total { font-family: var(--font-display); font-size: 1.35rem; font-weight: 800; color: var(--text); line-height: 1; }
+.severity-donut-label { font-size: 0.6rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin-top: 0.2rem; }
+.severity-legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.severity-legend li { display: flex; align-items: center; gap: 0.5rem; font-size: 0.82rem; }
+.severity-legend .legend-dot { width: 9px; height: 9px; border-radius: 2px; flex-shrink: 0; }
+.severity-legend .legend-name { text-transform: capitalize; color: var(--text); min-width: 4.5rem; }
+.severity-legend .legend-count { margin-left: auto; font-family: var(--font-mono); color: var(--muted); }
+
+table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+th, td { text-align: left; padding: 0.55rem 0.65rem; border-bottom: 1px solid var(--border); }
+th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 0.68rem; letter-spacing: 0.05em; }
+tr:hover td { background: rgba(200, 39, 63, 0.05); }
+
+.badge {
+  display: inline-block;
+  padding: 0.18rem 0.6rem;
+  border-radius: 5px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+}
+.badge.critical { background: #3a0712; color: #ff6b8a; border-color: #641524; box-shadow: 0 0 10px rgba(255, 32, 86, 0.3); }
+.badge.high { background: #331010; color: #ff8f78; border-color: #4a1414; }
+.badge.medium { background: #362b0a; color: #ffcf7a; border-color: #4a3a10; }
+.badge.low { background: #0f2c1c; color: var(--success-bright); border-color: #1e3a28; }
+.badge.info { background: #0f2436; color: #7fd4ff; border-color: #1c2a3a; }
+.badge.unknown { background: #201418; color: var(--muted); border-color: var(--border); }
+
+.badge.status-running { background: #0f2436; color: #7fd4ff; border-color: #1c2a3a; animation: status-pulse 1.6s ease-in-out infinite; }
+.badge.status-completed { background: #0f2c1c; color: var(--success-bright); border-color: #1e3a28; }
+.badge.status-failed { background: #331010; color: #ff8f78; border-color: #4a1414; }
+.badge.status-cancelled { background: #201418; color: var(--muted); border-color: var(--border); }
+.badge.status-pending { background: #201418; color: var(--muted); border-color: var(--border); }
+
+@keyframes status-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+/* A finding bbtool actively verified by carrying out a real bypass/
+   exploit, not just pattern-matching -- deliberately louder than every
+   other badge (a distinct pulsing glow, wide letter-spacing) so it
+   reads as categorically different at a glance, and unmistakably more
+   intense than the calmer brand-accent color used for chrome elsewhere
+   in this UI. */
+.badge.exploited {
+  background: #450414;
+  color: #ff4070;
+  border-color: var(--danger);
+  letter-spacing: 0.06em;
+  margin-right: 0.5rem;
+  animation: exploited-pulse 1.4s ease-in-out infinite;
+}
+tr.exploited-row td {
+  background: rgba(255, 32, 86, 0.07);
+}
+tr.exploited-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+@keyframes exploited-pulse {
+  0%, 100% { box-shadow: 0 0 4px rgba(255, 32, 86, 0.4); transform: scale(1); }
+  50% { box-shadow: 0 0 22px 4px rgba(255, 32, 86, 1); transform: scale(1.04); }
+}
+
+.finding-evidence-cell {
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.finding-detail {
+  background: rgba(200, 39, 63, 0.04);
+  border-left: 2px solid var(--border);
+  padding: 0.8rem 1rem !important;
+}
+tr.exploited-row + tr .finding-detail {
+  border-left-color: var(--danger);
+  background: rgba(255, 32, 86, 0.05);
+}
+.finding-evidence-pre {
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.phase-track { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }
+.phase-step {
+  padding: 0.32rem 0.75rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--dim);
+  background: var(--bg);
+}
+.phase-step.active {
+  border-color: var(--accent);
+  color: var(--accent-bright);
+  box-shadow: 0 0 10px rgba(200, 39, 63, 0.4);
+  animation: phase-pulse 1.4s ease-in-out infinite;
+}
+.phase-step.done { border-color: var(--border-bright); color: var(--success-bright); background: rgba(61, 220, 132, 0.06); }
+.phase-step.done::before { content: "\2713 "; color: var(--success); }
+
+@keyframes phase-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+/* ---- Live activity terminal ---- */
+.terminal {
+  background: #060303;
+  border: 1px solid var(--border-bright);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px rgba(200, 39, 63, 0.06) inset;
+}
+.terminal-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  background: var(--panel-raised);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+.terminal-dots { display: flex; gap: 0.35rem; }
+.terminal-dots span { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.terminal-dots span:nth-child(1) { background: #ff5f56; }
+.terminal-dots span:nth-child(2) { background: #ffbd2e; }
+.terminal-dots span:nth-child(3) { background: #27c93f; }
+
+.live-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent-bright);
+  box-shadow: 0 0 8px var(--accent-bright);
+  animation: live-blink 1s ease-in-out infinite;
+  display: inline-block;
+  position: relative;
+}
+/* An expanding radar-ping ring around the "scan is live" dot -- a
+   purely decorative ::after, bounded to its own box so it never
+   affects surrounding layout. */
+.live-dot::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  border: 1px solid var(--accent-bright);
+  animation: radar-ping 1.8s ease-out infinite;
+  pointer-events: none;
+}
+@keyframes radar-ping {
+  0% { transform: scale(0.6); opacity: 0.9; }
+  100% { transform: scale(2.6); opacity: 0; }
+}
+@keyframes live-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+.log-search {
+  margin: 0; padding: 0.3rem 0.5rem; font-size: 0.78rem;
+  max-width: 220px;
+}
+
+.terminal-body { padding: 0.65rem 0.9rem; font-family: var(--font-mono); }
+.log-line {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  color: var(--text);
+  padding: 0.12rem 0;
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-time { color: var(--dim); flex-shrink: 0; }
+.log-tag {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 0 0.35rem;
+  border-radius: 3px;
+  text-transform: lowercase;
+}
+.log-tag-system { background: #201418; color: var(--muted); }
+.log-tag-vuln { background: #331010; color: #ff8f78; }
+.log-tag-amber { background: #362b0a; color: #ffcf7a; }
+.log-tag-auth { background: #241436; color: #c77dff; }
+.log-tag-upload { background: #331d0a; color: #ffab5c; }
+.log-tag-recon { background: #0f2436; color: #7fd4ff; }
+
+/* classifyLogLine's four categories, each visibly distinct at a
+   glance (an explicit user ask: full step-by-step verbosity, but a
+   confirmed exploit must never read the same as routine narration).
+   Reuses the same danger-red exploited-pulse language the findings
+   table's own .badge.exploited already uses, so "exploited" means the
+   same thing everywhere in this UI, not a second visual vocabulary. */
+.log-line-step { color: var(--text); }
+.log-line-finding { color: var(--accent-bright); }
+.log-line-attempt { color: #ffcf7a; }
+.log-line-exploited {
+  color: #ff7a93;
+  background: rgba(255, 32, 86, 0.08);
+  box-shadow: inset 3px 0 0 var(--danger);
+  padding-left: 0.4rem;
+  animation: exploited-pulse 1.4s ease-in-out infinite;
+}
+.log-kind-badge {
+  flex-shrink: 0;
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 0 0.35rem;
+  border-radius: 3px;
+  letter-spacing: 0.04em;
+}
+.log-kind-exploited { background: #450414; color: #ff4070; border: 1px solid var(--danger); }
+.log-kind-attempt { background: #362b0a; color: #ffcf7a; }
+
+.log-cursor {
+  display: inline-block;
+  width: 0.5em;
+  height: 1em;
+  background: var(--accent-bright);
+  margin-left: 0.3rem;
+  vertical-align: text-bottom;
+  animation: live-blink 0.9s step-end infinite;
+}
+
+.page-skip-btn {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 0.66rem;
+  padding: 0.05rem 0.45rem;
+  line-height: 1.4;
+}
+
+.page-skip-label {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 0.66rem;
+  padding: 0.05rem 0.45rem;
+  line-height: 1.4;
+  font-style: italic;
+}
+
+.jump-to-latest {
+  position: sticky;
+  bottom: 0.5rem;
+  display: block;
+  margin: 0.5rem auto 0;
+  font-size: 0.72rem;
+  padding: 0.3rem 0.8rem;
+}
+
+/* Bounds how tall a growing panel (tables, live log) can get so it never
+   pushes the rest of the page around as data streams in -- each panel
+   gets its own independent scrollbar instead. This is pure CSS
+   containment: nothing here ever sets scrollTop or calls scrollIntoView,
+   so the panel's scroll position (and the page's) only ever moves when
+   the user moves it themselves. */
+.scroll-box { max-height: 420px; overflow-y: auto; }
+
+.muted { color: var(--muted); font-size: 0.85rem; }
+
+.error-box {
+  background: #2e0912;
+  border: 1px solid #641524;
+  color: #ff9fae;
+  padding: 0.75rem 1rem;
+  border-radius: 8px;
+  margin-bottom: 1rem;
+  font-size: 0.85rem;
+}
+.error-box::before { content: "[!] "; }
+
+.actions { display: flex; gap: 0.6rem; }
+
+fieldset { border-color: var(--border) !important; }
+legend { color: var(--accent2); font-size: 0.85rem; font-weight: 600; }
+
+/* Every remaining animation in this file is a MEANINGFUL state signal
+   (a scan actively running, a confirmed exploit, a phase in progress)
+   -- never decoration. Real accessibility practice for exactly this
+   kind of live-status pulse still respects prefers-reduced-motion, so
+   a user with that OS setting sees the same information as a plain,
+   static color/border change instead. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}

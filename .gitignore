@@ -1,0 +1,49 @@
+*.db
+*.db-shm
+*.db-wal
+*.exe
+*.exe~
+bbtool
+/web/node_modules/
+/web/dist/
+/web/*.tsbuildinfo
+
+# logs / stray runtime artifacts
+*.log
+*.crdownload
+server_stdout.log
+server_stderr.log
+bbtool_stdout.log
+bbtool_stderr.log
+server.pid
+
+# client-facing report deliverables and live-target scan artifacts
+# (sensitive: contain real findings/secrets from live scans -- keep local only)
+*.docx
+/screenshots/*
+!/screenshots/.gitkeep
+/snapshots/
+mcp-proxy.jar
+soap
+diag_tmp_*
+findings*.json
+scanlog*.json
+
+# real DB credentials for a pre-existing MySQL/MariaDB install, written by
+# install_linux.sh / install_windows.ps1 -- never committed
+bbtool.env
+bbtool.env.ps1
+
+# stray reference/scratch files that land in the project root from ad-hoc
+# work (PDFs, screenshots, notes, downloads) -- never project source. Root-
+# only (leading slash) so it never touches real assets nested under
+# internal/ or web/.
+/*.pdf
+/*.png
+/*.jpg
+/*.jpeg
+/*.html
+/*.txt
+/*.zip
+download.rdf
+kerberos
