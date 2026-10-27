@@ -29,6 +29,7 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/mcpclient"
+	"bbtool/internal/modules/actuator"
 	"bbtool/internal/modules/apibola"
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/modules/authcrawl"
@@ -3421,6 +3422,20 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			var assetIDPtr *int64
 			if ok {
 				assetIDPtr = &id
+			}
+
+			// Spring Boot Actuator: a full read-only assessment of the
+			// management surface, not just "is /env reachable". Runs
+			// here, in webenum, because it's host-level recon like every
+			// other check in this phase -- and ahead of the curated-path
+			// loop below so an actuator surface is already confirmed by
+			// the time that loop reports its own four narrower actuator
+			// paths. See the actuator package's own doc comment for why
+			// every request it makes is read-only.
+			for _, f := range actuator.Test(ctx, client, baseURL, func(msg string) {
+				o.log(scanID, "actuator: "+p.host+": "+msg)
+			}) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "actuator", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 			}
 
 			findings := webenum.CheckSensitivePaths(ctx, client, baseURL, func(path string) {
