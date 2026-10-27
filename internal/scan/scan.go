@@ -321,6 +321,90 @@ const (
 	// condition; testing one must never suppress testing the other.
 	raceCheckAPIOncePerHostSentinel = "urn:bbtool:racecheck-api-once-per-host"
 
+	// authHardenTrackingPhase is a reserved pseudo-phase name (never one
+	// of the real Phases values) used purely as a MarkHostPhaseDone/
+	// CompletedHostsForPhase namespace to record "runAuthHardenTests
+	// already ran for this host", independent of PhaseAuthCrawl's own
+	// real per-host completion tracking. Deliberately NOT page_progress
+	// under PhaseAuthCrawl itself: that gets wiped by ClearPageProgress
+	// the instant a host's authcrawl phase is marked done (see that call
+	// site's own comment), which is exactly the moment this needs to
+	// start being durable -- a LATER resume re-enters through the
+	// separate "reconstruct authenticated sessions for already-done
+	// hosts" relogin-only path (not the main crawl loop at all), which
+	// had no record of this host ever having been through
+	// runAuthHardenTests once PhaseAuthCrawl's own progress was cleared.
+	// Found live (2026-10-26, 37.27.30.183): every single resume of this
+	// scan re-ran authharden's brute-force/lockout test (5 wrong
+	// attempts + the real password) against the same real account from
+	// scratch, with no gate at all -- this host's own authcrawl phase
+	// had already fully completed, so each resume took the relogin-only
+	// path, which called runAuthHardenTests unconditionally every time.
+	authHardenTrackingPhase = "authharden"
+
+	// postLoginAnalysisTrackingPhase is authHardenTrackingPhase's own
+	// sibling for the main crawl closure's JWT-token analysis
+	// (jwtscan.AnalyzeClaims/TestNoneAlgorithm/CrackWeakSecret/
+	// TestWeakSecretEscalation) and deserialization-signature cookie
+	// scan -- both unconditional (not gated behind
+	// EnableAuthHardeningTest, unlike authHardenTrackingPhase), so this
+	// is a SEPARATE marker rather than folded into that one: toggling
+	// auth-hardening on/off via "edit settings & resume" must not force
+	// this unrelated, always-on analysis to redo too, and vice versa.
+	// Same real risk class as authHardenTrackingPhase's own doc comment
+	// describes: a host whose authcrawl attempt is interrupted AFTER a
+	// fresh login but BEFORE MarkHostPhaseDone(PhaseAuthCrawl) re-enters
+	// this exact closure from scratch on the next resume (CrawlResumeState
+	// correctly skips pages already crawled, but this block isn't
+	// page-scoped at all -- it fires once per login, unconditionally)
+	// and would otherwise re-run TestNoneAlgorithm/TestWeakSecretEscalation
+	// (real forged-token requests against the live target) again.
+	postLoginAnalysisTrackingPhase = "postloginanalysis"
+
+	// uploadTestTrackingPhase/autoRegisterTrackingPhase are the same
+	// MarkHostPhaseDone/CompletedHostsForPhase pattern as
+	// authHardenTrackingPhase, for the two highest-real-world-severity
+	// gaps found in the same audit that found it (2026-10-26): the
+	// file-upload-exploitation and auto-registration sections (both
+	// still nested in the authcrawl-phase outer block, never reached by
+	// the fresh-host crawlTargets filter above, which only covers the
+	// CRAWL itself) had NO per-host completion tracking at all -- only
+	// their own opt-in EnableFileUploadTest/EnableAutoRegisterTest flag
+	// check, with zero resume-awareness underneath it. A scan interrupted
+	// (and resumed) repeatedly while sc.Phase is still "authcrawl" --
+	// which uploadtest/autoregister run inside of, AFTER the main crawl,
+	// not inside PhaseVuln proper -- re-ran EVERY live host's single
+	// upload-form/registration-form attempt from scratch on every single
+	// resume, each one its own genuine extra file write / extra real
+	// account created on the target, exactly the account-lockout-style
+	// risk class authHardenTrackingPhase's own fix addresses, just for a
+	// different pair of checks.
+	uploadTestTrackingPhase   = "uploadtest"
+	autoRegisterTrackingPhase = "autoregister"
+
+	// bolaCheckTrackingPhase covers the ENTIRE BOLA/IDOR cross-account
+	// testing section (bolacheck.TestCrossAccess, apibola.TestCrossRole/
+	// TestFunctionLevelAccess, and -- highest severity of all of them --
+	// TestFunctionLevelWriteAccess/TestBodyFieldCrossRole/
+	// graphqlscan.TestMutationVerticalBOLA when EnableVerticalBOLAWriteTest
+	// is on, each a call whose own comment already says "genuinely
+	// performs the action, not a safe replay"), which was a plain
+	// sequential `for host, creds := range bolaHosts` loop with NO
+	// resume-completion tracking at all. Same real-duplicate-side-effect
+	// risk class as uploadTestTrackingPhase/autoRegisterTrackingPhase --
+	// a scan resumed repeatedly while still in the authcrawl section
+	// re-ran every real cross-account write attempt again each time.
+	bolaCheckTrackingPhase = "bolacheck"
+
+	// paramDiscoverTrackingPhase covers hidden/unlinked-parameter
+	// discovery (paramdiscover.Discover), which had no host-level resume
+	// tracking either -- its own doc comment already flags its ~6,450-
+	// entry wordlist per host as "real request volume, the same category
+	// of concern that made EnableDirectoryFuzzing opt-in after a live
+	// IP-ban", making repeating it on every resume a real risk of
+	// triggering exactly that kind of ban, not just wasted time.
+	paramDiscoverTrackingPhase = "paramdiscover"
+
 	// sessionCookieSampleCount is how many real logins
 	// runAuthHardenTests' own session-cookie-predictability check
 	// performs in a row -- small and bounded for the same real-side-
@@ -546,6 +630,39 @@ func (o *Orchestrator) Resume(scanID string, newScope *scope.Scope) error {
 					if err := o.st.ClearAllCrawlProgress(ctx, scanID); err != nil {
 						log.Printf("scan %s: resume: clearing crawl progress after an edit: %v", scanID, err)
 					}
+					// authHardenTrackingPhase is its own separate
+					// MarkHostPhaseDone namespace (see its own doc
+					// comment), so clearing PhaseAuthCrawl's own host
+					// progress above does NOT also clear it -- without
+					// this, a host reprocessed here under genuinely new
+					// settings (fresh credentials, hardening just enabled)
+					// would still be treated as "already authharden-tested"
+					// from before the edit.
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, authHardenTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing authharden host progress after an edit: %v", scanID, err)
+					}
+					// See postLoginAnalysisTrackingPhase's own doc comment --
+					// same reasoning as authHardenTrackingPhase just above.
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, postLoginAnalysisTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing post-login-analysis host progress after an edit: %v", scanID, err)
+					}
+					// Same reasoning again for uploadTestTrackingPhase/
+					// autoRegisterTrackingPhase -- both their own separate
+					// MarkHostPhaseDone namespaces too.
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, uploadTestTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing uploadtest host progress after an edit: %v", scanID, err)
+					}
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, autoRegisterTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing autoregister host progress after an edit: %v", scanID, err)
+					}
+					// Same reasoning again for bolaCheckTrackingPhase/
+					// paramDiscoverTrackingPhase.
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, bolaCheckTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing bolacheck host progress after an edit: %v", scanID, err)
+					}
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, paramDiscoverTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing paramdiscover host progress after an edit: %v", scanID, err)
+					}
 				}
 				if err := o.st.ClearAllPageProgress(ctx, scanID, phase); err != nil {
 					log.Printf("scan %s: resume: clearing %s page progress after an edit: %v", scanID, phase, err)
@@ -768,6 +885,13 @@ func earliestAffectedPhase(oldScope, newScope scope.Scope) string {
 	consider(reflect.DeepEqual(oldScope.AuthCredentials, newScope.AuthCredentials), PhaseAuthCrawl)
 	consider(reflect.DeepEqual(oldScope.CookieCredentials, newScope.CookieCredentials), PhaseAuthCrawl)
 	consider(oldScope.EnableFileUploadTest == newScope.EnableFileUploadTest, PhaseAuthCrawl)
+	// EnableAutoRegisterTest had no entry here at all before this fix --
+	// found alongside autoRegisterTrackingPhase's own gap: toggling it
+	// on via "edit settings & resume" from a scan already past
+	// PhaseAuthCrawl silently never got a chance to run at all, since
+	// autoregister's own section lives inside PhaseAuthCrawl's resume
+	// gate (resumeIdx > phaseIndex(PhaseAuthCrawl) skips it entirely).
+	consider(oldScope.EnableAutoRegisterTest == newScope.EnableAutoRegisterTest, PhaseAuthCrawl)
 	consider(reflect.DeepEqual(oldScope.BOLACredentials, newScope.BOLACredentials), PhaseAuthCrawl)
 	consider(oldScope.EnableAuthHardeningTest == newScope.EnableAuthHardeningTest, PhaseAuthCrawl)
 	consider(oldScope.EnableBusinessLogicTest == newScope.EnableBusinessLogicTest, PhaseAuthCrawl)
@@ -4068,6 +4192,15 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			log.Printf("scan %s: reading authcrawl host progress for resume-relogin: %v", scanID, err)
 			completedAuthHosts = nil
 		}
+		// See authHardenTrackingPhase's own doc comment: without this,
+		// every resume that takes this relogin-only path re-ran the real
+		// brute-force/lockout test against the real account again, with
+		// no gate at all.
+		completedAuthHardenHosts, ahErr := o.st.CompletedHostsForPhase(ctx, scanID, authHardenTrackingPhase)
+		if ahErr != nil {
+			log.Printf("scan %s: reading authharden host progress for resume-relogin: %v", scanID, ahErr)
+			completedAuthHardenHosts = nil
+		}
 		var reloginTargets []probeResult
 		for _, p := range liveHosts.items {
 			if !completedAuthHosts[p.host] {
@@ -4152,11 +4285,18 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				o.watchForExpiredSessionWithRelogin(ctx, scanID, assetIDPtr, p.host, baseURL, client, cred.Username, cred.Password, result.LoginURL)
 				o.log(scanID, "authcrawl: resume: "+p.host+": re-logged in successfully ("+result.Reason+")")
 
-				if authCred.EnableAuthHardeningTest {
+				if authCred.EnableAuthHardeningTest && !completedAuthHardenHosts[p.host] {
 					hostPages.mu.Lock()
 					pages := append([]string(nil), hostPages.m[p.host]...)
 					hostPages.mu.Unlock()
 					o.runAuthHardenTests(ctx, scanID, assetIDPtr, reloginBrowser, hostCtx, p.host, baseURL, cred, result.PreLoginCookies, result.Cookies, result.LoginURL, pages)
+					if hostCtx.Err() == nil {
+						if err := o.st.MarkHostPhaseDone(context.Background(), scanID, authHardenTrackingPhase, p.host); err != nil {
+							log.Printf("scan %s: persisting authharden completion for %s: %v", scanID, p.host, err)
+						}
+					}
+				} else if authCred.EnableAuthHardeningTest {
+					o.log(scanID, "authharden: "+p.host+": already tested in an earlier attempt of this scan, skipping -- brute-force/lockout testing never repeats against the same real account")
 				}
 			})
 			if reloginBrowser != nil {
@@ -4204,6 +4344,24 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			if err != nil {
 				log.Printf("scan %s: reading authcrawl host progress: %v", scanID, err)
 				completedHosts = nil
+			}
+			// See authHardenTrackingPhase's own doc comment: a host whose
+			// authcrawl work is interrupted AFTER runAuthHardenTests
+			// already ran but BEFORE MarkHostPhaseDone(PhaseAuthCrawl)
+			// saves re-enters this exact closure from scratch on the next
+			// resume (completedHosts above doesn't have it yet) -- without
+			// this, that re-run would fire the real brute-force/lockout
+			// test against the real account a second time too.
+			completedAuthHardenHosts, ahErr := o.st.CompletedHostsForPhase(ctx, scanID, authHardenTrackingPhase)
+			if ahErr != nil {
+				log.Printf("scan %s: reading authharden host progress: %v", scanID, ahErr)
+				completedAuthHardenHosts = nil
+			}
+			// See postLoginAnalysisTrackingPhase's own doc comment.
+			completedPostLoginHosts, plErr := o.st.CompletedHostsForPhase(ctx, scanID, postLoginAnalysisTrackingPhase)
+			if plErr != nil {
+				log.Printf("scan %s: reading post-login-analysis host progress: %v", scanID, plErr)
+				completedPostLoginHosts = nil
 			}
 			var crawlTargets []probeResult
 			for _, p := range liveHosts.items {
@@ -5227,7 +5385,11 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 
 						// ---- JWT testing (only when login actually produced a
 						// cookie jar and/or localStorage to look in) ----
-						if len(loginCookies) > 0 || len(loginLocalStorage) > 0 {
+						// See postLoginAnalysisTrackingPhase's own doc comment --
+						// gated so a host re-entering this closure after an
+						// earlier interrupted attempt (one that already got
+						// this far) doesn't repeat it.
+						if (len(loginCookies) > 0 || len(loginLocalStorage) > 0) && !completedPostLoginHosts[p.host] {
 							cookieValues := map[string]string{}
 							for _, c := range loginCookies {
 								cookieValues[c.Name] = c.Value
@@ -5277,6 +5439,11 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									o.persistFinding(ctx, scanID, assetIDPtr, "deserialization", f.Title, f.Severity, f.Description, f.Evidence, f.URL, false)
 								}
 							}
+							if ctx.Err() == nil {
+								if err := o.st.MarkHostPhaseDone(context.Background(), scanID, postLoginAnalysisTrackingPhase, p.host); err != nil {
+									log.Printf("scan %s: persisting post-login-analysis completion for %s: %v", scanID, p.host, err)
+								}
+							}
 						}
 
 						// ---- Authentication hardening (optional, opt-in): session-
@@ -5290,8 +5457,15 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						// interrupted run) can call the exact same checks -- see that
 						// function's own doc comment for why this used to silently
 						// never run at all for such a host.
-						if hasCred && authScope.EnableAuthHardeningTest && loginURLForHardening != "" {
+						if hasCred && authScope.EnableAuthHardeningTest && loginURLForHardening != "" && !completedAuthHardenHosts[p.host] {
 							o.runAuthHardenTests(ctx, scanID, assetIDPtr, browser, hostCtx, p.host, baseURL, cred, loginPreCookies, loginCookies, loginURLForHardening, pages)
+							if hostCtx.Err() == nil {
+								if err := o.st.MarkHostPhaseDone(context.Background(), scanID, authHardenTrackingPhase, p.host); err != nil {
+									log.Printf("scan %s: persisting authharden completion for %s: %v", scanID, p.host, err)
+								}
+							}
+						} else if hasCred && authScope.EnableAuthHardeningTest && loginURLForHardening != "" {
+							o.log(scanID, "authharden: "+p.host+": already tested in an earlier attempt of this scan, skipping -- brute-force/lockout testing never repeats against the same real account")
 						}
 
 						// Recorded only now, at the true end of this host's work
@@ -5338,9 +5512,21 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					for _, c := range authScope.BOLACredentials {
 						bolaHosts[c.Host] = append(bolaHosts[c.Host], c)
 					}
+					// See bolaCheckTrackingPhase's own doc comment: without
+					// this, every host here redid its full (real, write-
+					// capable) cross-account battery on every resume.
+					completedBOLAHosts, bcErr := o.st.CompletedHostsForPhase(ctx, scanID, bolaCheckTrackingPhase)
+					if bcErr != nil {
+						log.Printf("scan %s: reading bolacheck host progress: %v", scanID, bcErr)
+						completedBOLAHosts = nil
+					}
 					for host, creds := range bolaHosts {
 						if ctx.Err() != nil {
 							break
+						}
+						if completedBOLAHosts[host] {
+							o.log(scanID, fmt.Sprintf("bolacheck: %s: already fully tested in an earlier attempt of this scan, skipping", host))
+							continue
 						}
 						if len(creds) < 2 {
 							o.log(scanID, fmt.Sprintf("bolacheck: %s: only one role configured, need at least two to cross-test, skipping", host))
@@ -5557,6 +5743,11 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 										o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "graphqlscan:mutation-bola", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 									}
 								}
+							}
+						}
+						if ctx.Err() == nil {
+							if err := o.st.MarkHostPhaseDone(context.Background(), scanID, bolaCheckTrackingPhase, host); err != nil {
+								log.Printf("scan %s: persisting bolacheck completion for %s: %v", scanID, host, err)
 							}
 						}
 					}
@@ -5884,8 +6075,31 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		} else if len(liveHosts.items) == 0 {
 			o.log(scanID, "paramdiscover: no live hosts to check, skipping")
 		} else {
-			o.log(scanID, fmt.Sprintf("paramdiscover: probing for hidden/unlinked GET parameters across %d host(s)", len(liveHosts.items)))
-			o.forEachProbed(ctx, liveHosts.items, paramDiscoverConcurrency, func(p probeResult) {
+			// See paramDiscoverTrackingPhase's own doc comment.
+			completedParamDiscoverHosts, pdErr := o.st.CompletedHostsForPhase(ctx, scanID, paramDiscoverTrackingPhase)
+			if pdErr != nil {
+				log.Printf("scan %s: reading paramdiscover host progress: %v", scanID, pdErr)
+				completedParamDiscoverHosts = nil
+			}
+			var paramDiscoverTargets []probeResult
+			for _, p := range liveHosts.items {
+				if completedParamDiscoverHosts[p.host] {
+					continue
+				}
+				paramDiscoverTargets = append(paramDiscoverTargets, p)
+			}
+			if skipped := len(liveHosts.items) - len(paramDiscoverTargets); skipped > 0 {
+				o.log(scanID, fmt.Sprintf("paramdiscover: %d host(s) already fully probed in an earlier attempt of this scan, skipping them", skipped))
+			}
+			o.log(scanID, fmt.Sprintf("paramdiscover: probing for hidden/unlinked GET parameters across %d host(s)", len(paramDiscoverTargets)))
+			o.forEachProbed(ctx, paramDiscoverTargets, paramDiscoverConcurrency, func(p probeResult) {
+				defer func() {
+					if ctx.Err() == nil {
+						if err := o.st.MarkHostPhaseDone(context.Background(), scanID, paramDiscoverTrackingPhase, p.host); err != nil {
+							log.Printf("scan %s: persisting paramdiscover completion for %s: %v", scanID, p.host, err)
+						}
+					}
+				}()
 				hostPages.mu.Lock()
 				pages := hostPages.m[p.host]
 				var page string
@@ -7624,7 +7838,21 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		} else if len(liveHosts.items) == 0 {
 			o.log(scanID, "uploadtest: no live hosts to check, skipping")
 		} else {
-			uploadTargets := liveHosts.items
+			completedUploadHosts, utErr := o.st.CompletedHostsForPhase(ctx, scanID, uploadTestTrackingPhase)
+			if utErr != nil {
+				log.Printf("scan %s: reading uploadtest host progress: %v", scanID, utErr)
+				completedUploadHosts = nil
+			}
+			var uploadTargets []probeResult
+			for _, p := range liveHosts.items {
+				if completedUploadHosts[p.host] {
+					continue
+				}
+				uploadTargets = append(uploadTargets, p)
+			}
+			if skipped := len(liveHosts.items) - len(uploadTargets); skipped > 0 {
+				o.log(scanID, fmt.Sprintf("uploadtest: %d host(s) already fully checked in an earlier attempt of this scan, skipping them", skipped))
+			}
 			if len(uploadTargets) > maxUploadTestHosts {
 				o.systemFinding(scanID, "File-upload test host list truncated",
 					fmt.Sprintf("%d live host(s), which exceeds the file-upload-test cap of %d; only the first %d were "+
@@ -7642,6 +7870,21 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				if ok {
 					assetIDPtr = &id
 				}
+				// Marks this host done on EVERY exit path (no form found,
+				// form found and tested, zip slip tested) via defer, not
+				// just the happy path -- see uploadTestTrackingPhase's own
+				// doc comment. Skipped if the scan itself was cancelled
+				// mid-host (ctx.Err() != nil): that host's single lightweight
+				// pass did NOT genuinely finish, so a resume must retry it,
+				// same ctx.Err() guard every other MarkHostPhaseDone call
+				// in this file already uses.
+				defer func() {
+					if ctx.Err() == nil {
+						if err := o.st.MarkHostPhaseDone(context.Background(), scanID, uploadTestTrackingPhase, p.host); err != nil {
+							log.Printf("scan %s: persisting uploadtest completion for %s: %v", scanID, p.host, err)
+						}
+					}
+				}()
 
 				hostAuthClient.mu.Lock()
 				uploadClient, hasAuth := hostAuthClient.m[p.host]
@@ -7737,7 +7980,26 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		} else if len(liveHosts.items) == 0 {
 			o.log(scanID, "autoregister: no live hosts to check, skipping")
 		} else {
-			registerTargets := liveHosts.items
+			// See autoRegisterTrackingPhase's own doc comment: without
+			// this, a host already fully checked (an account already
+			// successfully created, OR confirmed no registration form
+			// exists) got another real registration attempt on every
+			// resume that re-entered this still-"authcrawl"-phase section.
+			completedRegisterHosts, arErr := o.st.CompletedHostsForPhase(ctx, scanID, autoRegisterTrackingPhase)
+			if arErr != nil {
+				log.Printf("scan %s: reading autoregister host progress: %v", scanID, arErr)
+				completedRegisterHosts = nil
+			}
+			var registerTargets []probeResult
+			for _, p := range liveHosts.items {
+				if completedRegisterHosts[p.host] {
+					continue
+				}
+				registerTargets = append(registerTargets, p)
+			}
+			if skipped := len(liveHosts.items) - len(registerTargets); skipped > 0 {
+				o.log(scanID, fmt.Sprintf("autoregister: %d host(s) already fully checked in an earlier attempt of this scan, skipping them", skipped))
+			}
 			if len(registerTargets) > maxAutoRegisterHosts {
 				o.systemFinding(scanID, "Auto-registration test host list truncated",
 					fmt.Sprintf("%d live host(s), which exceeds the auto-registration-test cap of %d; only the first %d were "+
@@ -7755,6 +8017,15 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				if ok {
 					assetIDPtr = &id
 				}
+				// See uploadTestTrackingPhase's defer comment just above --
+				// identical reasoning, for autoRegisterTrackingPhase instead.
+				defer func() {
+					if ctx.Err() == nil {
+						if err := o.st.MarkHostPhaseDone(context.Background(), scanID, autoRegisterTrackingPhase, p.host); err != nil {
+							log.Printf("scan %s: persisting autoregister completion for %s: %v", scanID, p.host, err)
+						}
+					}
+				}()
 
 				hostAuthClient.mu.Lock()
 				regClient, hasAuth := hostAuthClient.m[p.host]

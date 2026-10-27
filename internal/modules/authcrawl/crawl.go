@@ -50,6 +50,34 @@ func NetworkCookieParams(cookies []*http.Cookie, forURL string) []*proto.Network
 // point.
 var dangerousLinkRe = regexp.MustCompile(`(?i)log[_-]?out|sign[_-]?out|/delete|/remove|/destroy|/deactivate|/uninstall|/cancel|/unsubscribe|/purge`)
 
+// staticAssetExtensions are file types with no HTML/DOM/form surface at
+// all -- navigating the crawl's own browser to one just shows a bare
+// image/media viewer (or raw CSS/font bytes), so queuing it as a "page"
+// wastes a full page load plus the entire domxss/JS-rendered-forms/
+// upload-test battery against something that structurally can never
+// have any of those. Found live (2026-10-26, 37.27.30.183): a
+// /images/ directory listing, reached via the directory-fuzz worklist,
+// linked to dozens of plain .jpg files -- every one of them got the
+// full per-page vulnerability battery run against it, each sub-check
+// burning real time for a page that's just a photo. Same vetted list
+// wayback.go already uses for the identical reason, kept identical
+// here for consistency rather than drifting into a second list.
+var staticAssetExtensions = map[string]bool{
+	".css": true, ".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".svg": true,
+	".webp": true, ".ico": true, ".bmp": true, ".woff": true, ".woff2": true, ".ttf": true,
+	".eot": true, ".otf": true, ".mp4": true, ".mp3": true, ".webm": true, ".avi": true,
+	".mov": true, ".wav": true, ".ogg": true,
+}
+
+func isStaticAssetPath(p string) bool {
+	p = strings.ToLower(p)
+	idx := strings.LastIndex(p, ".")
+	if idx == -1 {
+		return false
+	}
+	return staticAssetExtensions[p[idx:]]
+}
+
 // dangerousActionWordRe is dangerousLinkRe's counterpart for a
 // clickable element's visible TEXT rather than a URL path (no leading
 // "/" required, since "Delete Account" or "Log Out" as button text
@@ -982,6 +1010,9 @@ func (b *Browser) Crawl(ctx context.Context, startURL string, maxPages int, logi
 		u, err := url.Parse(resolved)
 		if err != nil || u.Host != effectiveHost {
 			return // stay on the same host this session was authenticated against
+		}
+		if isStaticAssetPath(u.Path) {
+			return // see staticAssetExtensions' own doc comment
 		}
 		if dangerousLinkRe.MatchString(u.Path) || dangerousLinkRe.MatchString(u.RawQuery) {
 			return
