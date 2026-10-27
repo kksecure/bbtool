@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,6 +205,144 @@ func cleanHandler(conn net.Conn) {
 	writeOK(conn)
 }
 
+// strictExactMatchVulnHandler emulates a CL.TE-vulnerable chain (same
+// front/back roles as clteVulnHandler) whose Transfer-Encoding
+// recognition is strict and line-exact: a header line counts ONLY if it
+// is precisely "Transfer-Encoding: chunked" (nothing else on the line,
+// correct capitalization-insensitive header NAME, exactly one space,
+// exact value), and exactly one such line -- any OTHER Transfer-
+// Encoding-named line present at all (even with a different value) is
+// treated as ambiguous and rejected outright, same as a real RFC 7230-
+// compliant parser refusing a duplicate. None of this package's TE.TE
+// obfuscation probes should be mistaken for the canonical header by
+// this fixture -- proving they don't produce a false positive against a
+// correctly-implemented hop.
+func strictExactMatchVulnHandler(conn net.Conn) {
+	defer conn.Close()
+	all := readAvailable(conn, 200*time.Millisecond)
+	idx := bytes.Index(all, []byte("\r\n\r\n"))
+	if idx < 0 {
+		return
+	}
+	headerBlock := string(all[:idx])
+	body := all[idx+4:]
+
+	var anyTECount, exactChunkedCount int
+	for _, line := range strings.Split(headerBlock, "\r\n") {
+		if strings.HasPrefix(strings.ToLower(line), "transfer-encoding:") {
+			anyTECount++
+		}
+		if line == "Transfer-Encoding: chunked" {
+			exactChunkedCount++
+		}
+	}
+	if anyTECount != 1 || exactChunkedCount != 1 || !strings.Contains(strings.ToLower(headerBlock), "content-length:") {
+		writeOK(conn) // not recognized as unambiguous chunked -- safe fallback, no hang
+		return
+	}
+	declaredCL := parseContentLength(headerBlock)
+	if len(body) > declaredCL {
+		body = body[:declaredCL]
+	}
+	if _, ok := chunkedComplete(body); ok {
+		writeOK(conn)
+		return
+	}
+	hangThenClose(conn)
+}
+
+// poisonedPoolHandler simulates the REAL mechanism
+// attemptDifferentialPoC's differential-response technique exploits: a
+// reverse proxy's single pooled backend connection being reused across
+// genuinely separate client connections. This fixture directly plays
+// that shared backend connection's role: whatever bytes are left over
+// after processing one accepted connection's own request (trusting
+// Transfer-Encoding over Content-Length, the CL.TE-family role) are
+// PREPENDED onto the NEXT accepted connection's own bytes before
+// parsing -- exactly what a shared, reused backend connection does
+// after a CL.TE desync leaves a dangling fragment behind. Returns 404
+// for any request whose request-line path contains
+// "bbtool-smuggling-poc-" (the smuggled, nonexistent path), 200 for
+// anything else -- the differential signal attemptDifferentialPoC looks
+// for.
+func poisonedPoolHandler() func(net.Conn) {
+	var mu sync.Mutex
+	var pending []byte
+	return func(conn net.Conn) {
+		defer conn.Close()
+		all := readAvailable(conn, 300*time.Millisecond)
+		mu.Lock()
+		combined := append(append([]byte{}, pending...), all...)
+		pending = nil
+		mu.Unlock()
+
+		idx := bytes.Index(combined, []byte("\r\n\r\n"))
+		if idx < 0 {
+			writeOK(conn)
+			return
+		}
+		headerBlock := string(combined[:idx])
+		body := combined[idx+4:]
+		requestLine := strings.SplitN(headerBlock, "\r\n", 2)[0]
+
+		if strings.Contains(strings.ToLower(headerBlock), "transfer-encoding:") {
+			if consumed, complete := chunkedComplete(body); complete {
+				mu.Lock()
+				pending = append([]byte{}, body[consumed:]...)
+				mu.Unlock()
+			}
+		}
+
+		if strings.Contains(strings.ToLower(requestLine), "bbtool-smuggling-poc-") {
+			conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			return
+		}
+		writeOK(conn)
+	}
+}
+
+// poisonedPoolHandlerTECL is poisonedPoolHandler's TE.CL-family
+// counterpart: this fixture's simulated backend trusts Content-Length
+// instead, so whatever comes after the declared length (rather than
+// after the chunk terminator) is what gets stashed for the next
+// connection.
+func poisonedPoolHandlerTECL() func(net.Conn) {
+	var mu sync.Mutex
+	var pending []byte
+	return func(conn net.Conn) {
+		defer conn.Close()
+		all := readAvailable(conn, 300*time.Millisecond)
+		mu.Lock()
+		combined := append(append([]byte{}, pending...), all...)
+		pending = nil
+		mu.Unlock()
+
+		idx := bytes.Index(combined, []byte("\r\n\r\n"))
+		if idx < 0 {
+			writeOK(conn)
+			return
+		}
+		headerBlock := string(combined[:idx])
+		body := combined[idx+4:]
+		requestLine := strings.SplitN(headerBlock, "\r\n", 2)[0]
+
+		if strings.Contains(strings.ToLower(headerBlock), "content-length:") {
+			declaredCL := parseContentLength(headerBlock)
+			if declaredCL <= len(body) {
+				mu.Lock()
+				pending = append([]byte{}, body[declaredCL:]...)
+				mu.Unlock()
+			}
+		}
+
+		if strings.Contains(strings.ToLower(requestLine), "bbtool-smuggling-poc-") {
+			conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			return
+		}
+		writeOK(conn)
+	}
+}
+
 func startFixture(t *testing.T, handler func(net.Conn)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -225,9 +364,10 @@ func startFixture(t *testing.T, handler func(net.Conn)) string {
 
 func withTightBudget(t *testing.T) {
 	t.Helper()
-	origMin, origMax := minBudget, maxBudget
+	origMin, origMax, origDial := minBudget, maxBudget, dialTimeout
 	minBudget, maxBudget = 800*time.Millisecond, 2*time.Second
-	t.Cleanup(func() { minBudget, maxBudget = origMin, origMax })
+	dialTimeout = 2 * time.Second
+	t.Cleanup(func() { minBudget, maxBudget, dialTimeout = origMin, origMax, origDial })
 }
 
 func TestTest_CLTEVulnerableFixtureFlagsOnlyCLTE(t *testing.T) {
@@ -249,7 +389,13 @@ func TestTest_CLTEVulnerableFixtureFlagsOnlyCLTE(t *testing.T) {
 		if f.RawRequest == "" {
 			t.Errorf("finding %q has no captured raw request", f.Title)
 		}
-		if !strings.Contains(f.RawRequest, "Transfer-Encoding: chunked") {
+		// Case-insensitive substring, not the exact literal spelling --
+		// several TE.TE obfuscation variants (xchunked, tab-after-colon,
+		// a comma-list, ...) deliberately carry a DIFFERENTLY-SPELLED
+		// Transfer-Encoding header, by design (see probes' own doc
+		// comments), so the raw request can't be expected to always
+		// contain the one canonical "Transfer-Encoding: chunked" string.
+		if !strings.Contains(strings.ToLower(f.RawRequest), "transfer-encoding") {
 			t.Errorf("expected the raw request to be the actual crafted desync probe, got: %q", f.RawRequest)
 		}
 	}
@@ -296,7 +442,13 @@ func TestTest_TETEVulnerableFixtureFlagsOnlyTETE(t *testing.T) {
 			if !f.Exploited {
 				t.Errorf("finding %q not marked Exploited", f.Title)
 			}
-			if strings.Count(f.RawRequest, "Transfer-Encoding: chunked") != 2 {
+			// Only the specific exact-duplicate variant's raw request is
+			// expected to carry the literal header twice -- the fixture
+			// also legitimately fires for the "differing duplicate
+			// values" variant (teCount >= 2 either way), whose second
+			// occurrence is deliberately spelled differently (see that
+			// probe's own doc comment).
+			if strings.Contains(f.Title, "duplicate Transfer-Encoding") && strings.Count(f.RawRequest, "Transfer-Encoding: chunked") != 2 {
 				t.Errorf("expected the raw request to carry the duplicated header twice, got: %q", f.RawRequest)
 			}
 		case strings.Contains(f.Title, "TE.CL"):
@@ -391,7 +543,7 @@ func TestMeasureBaseline_BailsOutWhenVolatile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsing test server URL: %v", err)
 	}
-	if _, err := measureBaseline(context.Background(), u); err == nil {
+	if _, _, err := measureBaseline(context.Background(), u); err == nil {
 		t.Error("expected measureBaseline to error when two samples disagree by more than baselineVarianceFloor")
 	}
 }
@@ -408,7 +560,178 @@ func TestMeasureBaseline_AgreeingSamplesSucceed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parsing test server URL: %v", err)
 	}
-	if _, err := measureBaseline(context.Background(), u); err != nil {
+	if _, _, err := measureBaseline(context.Background(), u); err != nil {
 		t.Errorf("expected no error for two agreeing samples, got %v", err)
+	}
+}
+
+// TestMeasureBaseline_BailsOutOnVolatileStatus locks in the new
+// status-code stability check attemptDifferentialPoC's own baseline
+// comparison depends on: a page whose status code isn't even stable
+// across two independent plain requests (a rotating A/B test, a flaky
+// backend) can't be trusted to judge a post-attack status CHANGE as
+// meaningful.
+func TestMeasureBaseline_BailsOutOnVolatileStatus(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 2 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parsing test server URL: %v", err)
+	}
+	if _, _, err := measureBaseline(context.Background(), u); err == nil {
+		t.Error("expected measureBaseline to error when two samples disagree on status code")
+	}
+}
+
+// TestTest_StrictImplementationRejectsAllTEObfuscationVariants proves
+// the TE.TE obfuscation probes added for the 2026-10-27 request-
+// smuggling gap audit don't produce a false positive against a
+// correctly-implemented, strict hop: only the canonical, unobfuscated
+// CL.TE probe should ever flag against strictExactMatchVulnHandler.
+func TestTest_StrictImplementationRejectsAllTEObfuscationVariants(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, strictExactMatchVulnHandler)
+	findings := Test(context.Background(), "http://"+addr+"/", nil)
+
+	var sawCLTE bool
+	for _, f := range findings {
+		if f.Title == "" {
+			continue
+		}
+		if strings.Contains(f.Title, "CL.TE") && !strings.Contains(f.Title, "TE.TE") {
+			sawCLTE = true
+			continue
+		}
+		t.Errorf("expected no finding other than the canonical CL.TE one against a strict, correctly-implemented hop, got %q", f.Title)
+	}
+	if !sawCLTE {
+		t.Errorf("expected the canonical CL.TE finding to still fire against strictExactMatchVulnHandler, got %+v", findings)
+	}
+}
+
+// TestAttemptDifferentialPoC_CLTEPoisonedPoolProducesEvidence proves
+// the CL.TE-family differential-response proof-of-concept (see
+// cltePoCRequest's own doc comment) works end to end against a fixture
+// that genuinely reproduces the real mechanism (a shared backend
+// connection poisoned by one client connection's leftover fragment,
+// then reused by a separate one) -- the standard, industry-accepted
+// confirmation technique this project chose over touching real
+// bystander traffic.
+func TestAttemptDifferentialPoC_CLTEPoisonedPoolProducesEvidence(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, poisonedPoolHandler())
+	u, err := url.Parse("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("parsing fixture URL: %v", err)
+	}
+	_, baselineStatus, err := measureBaseline(context.Background(), u)
+	if err != nil {
+		t.Fatalf("measureBaseline: %v", err)
+	}
+	if baselineStatus != 200 {
+		t.Fatalf("expected a 200 baseline, got %d", baselineStatus)
+	}
+
+	evidence, rawReq, ok := attemptDifferentialPoC(context.Background(), u, probes[0] /* CL.TE */, baselineStatus)
+	if !ok {
+		t.Fatal("expected attemptDifferentialPoC to succeed against a genuinely poisoned-pool fixture")
+	}
+	if !strings.Contains(evidence, "404") {
+		t.Errorf("expected evidence to mention the hijacked 404 status, got %q", evidence)
+	}
+	if !strings.Contains(rawReq, "bbtool-smuggling-poc-") {
+		t.Errorf("expected the raw attack request to carry the smuggled marker path, got %q", rawReq)
+	}
+}
+
+// TestAttemptDifferentialPoC_TECLPoisonedPoolProducesEvidence is
+// TestAttemptDifferentialPoC_CLTEPoisonedPoolProducesEvidence's TE.CL-
+// family counterpart (see teclPoCRequest's own doc comment).
+func TestAttemptDifferentialPoC_TECLPoisonedPoolProducesEvidence(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, poisonedPoolHandlerTECL())
+	u, err := url.Parse("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("parsing fixture URL: %v", err)
+	}
+	_, baselineStatus, err := measureBaseline(context.Background(), u)
+	if err != nil {
+		t.Fatalf("measureBaseline: %v", err)
+	}
+
+	evidence, _, ok := attemptDifferentialPoC(context.Background(), u, probes[1] /* TE.CL */, baselineStatus)
+	if !ok {
+		t.Fatal("expected attemptDifferentialPoC to succeed against a genuinely poisoned-pool TE.CL fixture")
+	}
+	if !strings.Contains(evidence, "404") {
+		t.Errorf("expected evidence to mention the hijacked 404 status, got %q", evidence)
+	}
+}
+
+// TestAttemptDifferentialPoC_CleanFixtureProducesNoEvidence is the
+// false-positive guard: a fixture whose connections are genuinely
+// independent (no pooling/leftover-fragment reuse at all, exactly like
+// a real non-vulnerable server) must never report differential-response
+// evidence, however the attack request happens to be shaped.
+func TestAttemptDifferentialPoC_CleanFixtureProducesNoEvidence(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, cleanHandler)
+	u, err := url.Parse("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("parsing fixture URL: %v", err)
+	}
+	_, baselineStatus, err := measureBaseline(context.Background(), u)
+	if err != nil {
+		t.Fatalf("measureBaseline: %v", err)
+	}
+
+	for _, p := range []probe{probes[0], probes[1]} { // CL.TE, TE.CL
+		if _, _, ok := attemptDifferentialPoC(context.Background(), u, p, baselineStatus); ok {
+			t.Errorf("expected no differential-response evidence against a clean, non-pooled fixture for %s", p.name)
+		}
+	}
+}
+
+// TestAttemptDifferentialPoCTwice_RequiresBothAttemptsToSucceed proves
+// the "reproduce twice" discipline attemptDifferentialPoCTwice applies:
+// a fixture that only poisons the pool on its FIRST poisoning cycle (a
+// stand-in for a one-off coincidence, not a real, deterministic
+// desync) must not be trusted.
+func TestAttemptDifferentialPoCTwice_RequiresBothAttemptsToSucceed(t *testing.T) {
+	withTightBudget(t)
+	real := poisonedPoolHandler()
+	// The first attack+confirm PAIR (2 connections) goes through the
+	// real, poisoning-aware handler; everything after that (the second
+	// pair) is answered by a plain, unrelated 200 -- simulating a
+	// one-off fluke that doesn't reproduce on the second, independent
+	// attempt. baselineStatus is a known, hardcoded 200 (matching both
+	// handlers' own plain-GET behavior) rather than measured through
+	// this same connection-counting fixture, so measureBaseline's own
+	// two samples don't consume connections this test needs to count
+	// precisely.
+	var cycles int32
+	addr := startFixture(t, func(conn net.Conn) {
+		n := atomic.AddInt32(&cycles, 1)
+		if n <= 2 {
+			real(conn)
+			return
+		}
+		cleanHandler(conn)
+	})
+	u, err := url.Parse("http://" + addr + "/")
+	if err != nil {
+		t.Fatalf("parsing fixture URL: %v", err)
+	}
+
+	if _, _, ok := attemptDifferentialPoCTwice(context.Background(), u, probes[0], 200, nil); ok {
+		t.Error("expected attemptDifferentialPoCTwice to reject a signal that didn't reproduce on the second attempt")
 	}
 }
