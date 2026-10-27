@@ -191,26 +191,50 @@ func runSubfinder(ctx context.Context, domain string, add func(host string)) err
 		return fmt.Errorf("subfinder: start: %w", err)
 	}
 
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		host := strings.TrimSpace(scanner.Text())
-		if host != "" {
-			add(host)
+	// Scanning runs on its own goroutine, raced against ctx via select
+	// below, rather than this function blocking on scanner.Scan()
+	// directly -- see runAmass's own doc comment (amass.go) for the live
+	// incident this guards against: an external tool's client process
+	// can leave behind a reparented child holding the stdout pipe's
+	// write end open indefinitely even after exec.CommandContext kills
+	// the direct child it tracks, which would otherwise hang this
+	// function (and the whole recon phase) forever past ctx's own
+	// deadline. The scanning goroutine itself may still leak/block
+	// forever on a truly stuck pipe in that case -- an accepted, bounded
+	// cost against hanging the whole scan.
+	type scanResult struct{ err error }
+	done := make(chan scanResult, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			host := strings.TrimSpace(scanner.Text())
+			if host != "" {
+				add(host)
+			}
 		}
-	}
-	scanErr := scanner.Err()
+		done <- scanResult{scanner.Err()}
+	}()
 
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
+	select {
+	case res := <-done:
+		waitErr := cmd.Wait()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if waitErr != nil {
+			return fmt.Errorf("subfinder: %w", waitErr)
+		}
+		if res.err != nil {
+			return fmt.Errorf("subfinder: reading output: %w", res.err)
+		}
+		return nil
+	case <-ctx.Done():
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		go func() { _ = cmd.Wait() }()
 		return ctx.Err()
 	}
-	if waitErr != nil {
-		return fmt.Errorf("subfinder: %w", waitErr)
-	}
-	if scanErr != nil {
-		return fmt.Errorf("subfinder: reading output: %w", scanErr)
-	}
-	return nil
 }
 
 // normalizeHost lowercases host, strips a leading wildcard label and any
