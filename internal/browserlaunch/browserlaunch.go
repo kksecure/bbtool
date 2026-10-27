@@ -24,5 +24,27 @@ func New() *launcher.Launcher {
 	if os.Geteuid() == 0 {
 		l = l.NoSandbox(true)
 	}
+	// Own the profile directory explicitly with a brand-new, never-
+	// before-used temp dir on every single launch, rather than trusting
+	// go-rod's own internal default (os.TempDir()/rod/user-data/<8
+	// random chars> -- already unique per launch too, in principle).
+	// Found live on a Kali install: a go-rod-launched Chromium failed
+	// with "Failed to create /home/kali/.config/chromium/SingletonLock:
+	// File exists" -- the REAL system default Chromium profile, which
+	// go-rod's own default never points at on its own. A directory this
+	// package creates itself, right here, can never have a pre-existing
+	// SingletonLock in it (MkdirTemp guarantees a fresh, unused path),
+	// so this makes that exact failure mode structurally impossible
+	// regardless of how it happened. It does NOT help if the installed
+	// `chromium` binary is itself snap-packaged: snap's AppArmor
+	// confinement can silently reject writes to a path like this one
+	// (anywhere outside the snap's own data directory) and fall back to
+	// Chromium's real default profile no matter what --user-data-dir
+	// was requested -- if this error still recurs after this fix, check
+	// for that specific case with `snap list | grep -i chrom`; the real
+	// fix there is installing a non-snap Chromium/Chrome instead.
+	if dir, err := os.MkdirTemp("", "bbtool-chromium-profile-*"); err == nil {
+		l = l.UserDataDir(dir)
+	}
 	return l
 }
