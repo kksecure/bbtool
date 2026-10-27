@@ -3370,6 +3370,33 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		// against the whole host, the same shape of gap wayback mining
 		// had (see that phase's own doc comment).
 		o.log(scanID, "webenum: single-page mode is on, skipping -- this phase enumerates sensitive paths/certificates/APIs across the whole host, not the one page being tested")
+
+		// NARROW EXCEPTION: when the single page the user pointed at is
+		// itself a Spring Boot Actuator endpoint, assessing the rest of
+		// that actuator surface is not host-wide discovery -- it is the
+		// thing they aimed at. Skipping it here is actively backwards:
+		// found live (2026-10-27), a scan whose single-page URL was
+		// literally ".../actuator/health" never ran the actuator
+		// assessment at all, because this phase (where it lives) is
+		// skipped wholesale in single-page mode. Only the actuator
+		// module runs here -- the curated-path/certificate/fuzz sweep
+		// this branch exists to prevent stays skipped.
+		if base, ok := singlePageActuatorBase(matcher.Scope().SinglePageURL); ok {
+			host := hostOfURL(matcher.Scope().SinglePageURL)
+			assetIDs.mu.Lock()
+			id, haveID := assetIDs.m[host]
+			assetIDs.mu.Unlock()
+			var assetIDPtr *int64
+			if haveID {
+				assetIDPtr = &id
+			}
+			o.log(scanID, "actuator: "+host+": single-page URL is itself an Actuator endpoint -- assessing the actuator surface at "+base+" (and nothing else on this host)")
+			for _, f := range actuator.Test(ctx, client, base, func(msg string) {
+				o.log(scanID, "actuator: "+host+": "+msg)
+			}) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "actuator", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+		}
 	} else {
 		o.setPhase(ctx, scanID, PhaseWebEnum)
 
@@ -9842,6 +9869,48 @@ func shouldTestBlindSQLi(pageURL, body string) bool {
 // itself has no scope awareness at all -- it doesn't import
 // internal/scope -- which is exactly why this check has to live here,
 // on the receiving end of everything it returns).
+// hostOfURL returns rawURL's host (including any port), or "" if it
+// can't be parsed.
+func hostOfURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
+
+// singlePageActuatorBase reports whether single-page mode's own target
+// URL is itself a Spring Boot Actuator endpoint, and if so returns the
+// URL PREFIX the actuator surface sits under -- the part before the
+// "/actuator" segment, which is what internal/modules/actuator's own
+// Test appends its candidate management base paths to. A URL of
+// "https://h/actuator/health" yields "https://h"; one of
+// "https://h/svc/actuator/env" yields "https://h/svc". Any other URL
+// returns ok=false, so single-page mode's "touch nothing but this one
+// page" rule is untouched everywhere else -- see the one call site's
+// own comment for why this narrow exception exists at all.
+func singlePageActuatorBase(singlePageURL string) (string, bool) {
+	if strings.TrimSpace(singlePageURL) == "" {
+		return "", false
+	}
+	u, err := url.Parse(singlePageURL)
+	if err != nil || u.Host == "" || u.Scheme == "" {
+		return "", false
+	}
+	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
+	for i, s := range segs {
+		if !strings.EqualFold(s, "actuator") {
+			continue
+		}
+		base := u.Scheme + "://" + u.Host
+		if i > 0 {
+			base += "/" + strings.Join(segs[:i], "/")
+		}
+		return base, true
+	}
+	return "", false
+}
+
 func pageBelongsToHost(matcher *scope.Matcher, pageURL, host string) bool {
 	u, err := url.Parse(pageURL)
 	if err != nil || u.Hostname() == "" {
