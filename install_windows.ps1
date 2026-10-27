@@ -464,16 +464,21 @@ Invoke-RequiredStep "Starting bbtool-server (also creates the empty database's s
                 -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
     Set-Content -Path (Join-Path $RepoRoot 'server.pid') -Value $proc.Id
 
-    # 90s, not 30s: a cold first run does a nuclei template update, a
+    # 180s, not 30s: a cold first run does a nuclei template update (its
+    # own internal timeout in main.go is 2 minutes by itself), a
     # webanalyze database fetch, and the first-ever MariaDB schema
     # creation, all before the port binds -- a slow network/disk can
-    # legitimately take longer than 30s for that.
+    # legitimately take longer than 30s for that. Found live: an
+    # earlier 90s wait here was SHORTER than nuclei's own 2-minute
+    # update budget, so this step falsely reported failure on a normal
+    # slow-connection run where the server was healthy and about to
+    # come up fine.
     $tries = 0
-    while (-not (Test-TcpPort -Port $Port) -and $tries -lt 90) { Start-Sleep -Seconds 1; $tries++ }
+    while (-not (Test-TcpPort -Port $Port) -and $tries -lt 180) { Start-Sleep -Seconds 1; $tries++ }
     if (Test-TcpPort -Port $Port) { return $true }
 
     if (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue) {
-        Write-Fail "    bbtool-server.exe (pid $($proc.Id)) is still running but hasn't bound port $Port after 90s."
+        Write-Fail "    bbtool-server.exe (pid $($proc.Id)) is still running but hasn't bound port $Port after 180s."
         Write-Fail "    It may just need more time on a slow connection -- check manually: curl -I http://localhost:$Port"
     } else {
         Write-Fail "    bbtool-server.exe exited before binding port $Port."

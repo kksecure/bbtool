@@ -617,17 +617,21 @@ start_server() {
   nohup "$REPO_ROOT/bbtool-server" > "$REPO_ROOT/bbtool.log" 2>&1 &
   local server_pid=$!
   disown
-  # 90s, not 30s: a cold first run does a nuclei template update, a
+  # 180s, not 30s: a cold first run does a nuclei template update (its
+  # own internal timeout in main.go is 2 minutes by itself), a
   # webanalyze database fetch, and the first-ever MariaDB schema
   # creation, all before the port binds -- a slow network/disk can
-  # legitimately take longer than 30s for that.
+  # legitimately take longer than 30s for that. Found live: an earlier
+  # 90s wait here was SHORTER than nuclei's own 2-minute update budget,
+  # so this step falsely reported failure on a normal slow-connection
+  # run where the server was healthy and about to come up fine.
   local tries=0
-  until port_in_use "$PORT" || [ "$tries" -ge 90 ]; do
+  until port_in_use "$PORT" || [ "$tries" -ge 180 ]; do
     sleep 1; tries=$((tries + 1))
   done
   if port_in_use "$PORT"; then return 0; fi
   if kill -0 "$server_pid" 2>/dev/null; then
-    fail "bbtool-server (pid $server_pid) is still running but hasn't bound port $PORT after 90s."
+    fail "bbtool-server (pid $server_pid) is still running but hasn't bound port $PORT after 180s."
     fail "It may just need more time on a slow connection -- check manually: curl -I http://localhost:$PORT"
   else
     fail "bbtool-server exited before binding port $PORT."
