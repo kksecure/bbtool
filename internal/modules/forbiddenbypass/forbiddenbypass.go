@@ -115,6 +115,71 @@ func isBlocked(status int) bool {
 	return status == http.StatusForbidden || status == http.StatusUnauthorized
 }
 
+// siblingRandomURL returns a random, guaranteed-nonexistent URL sharing
+// targetURL's own PARENT directory -- e.g. for ".../recovery/.env.example"
+// this returns ".../recovery/bbtool-nonexistent-<hex>", not a root-level
+// path. Used by techniqueSucceedsAgainstSibling below to tell a genuine
+// per-resource bypass apart from a path-prefix-wide catch-all.
+func siblingRandomURL(targetURL string) (string, bool) {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return "", false
+	}
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		return "", false
+	}
+	siblingPath := path.Join(path.Dir(u.Path), "bbtool-nonexistent-"+hex.EncodeToString(b))
+	return u.Scheme + "://" + u.Host + siblingPath, true
+}
+
+// techniqueSucceedsAgainstSibling re-applies a's own exact technique
+// (found via its label, rebuilt fresh from buildAttempts so the
+// transformation logic is never duplicated) against a random path that
+// demonstrably does NOT exist, under the SAME parent directory as the
+// real target -- not root, not even sharing just its extension (both
+// already covered by baseline/extBaseline above).
+//
+// Found live (2026-10-28, login.innogames.de): a 403'd
+// "/recovery/.env.example" "bypassed" via the backslash-separator
+// technique into a 200 with real, distinct-looking content -- the
+// site's own account-recovery page, NOT .env.example's content. The
+// EXACT same technique against "/recovery\<anything-random>" (proven
+// nonexistent) landed on that identical page too, and so did
+// "/recovery\<a-different-random-string>" tried independently --
+// proving the backslash immediately after "recovery" collapses the
+// framework's own routing to the same parent page for ANY following
+// text, a path-prefix-wide routing quirk having nothing to do with
+// .env.example specifically. baseline/extBaseline (root-level) and
+// homeBaseline (the real homepage, a DIFFERENT page on this host)
+// never had a chance to catch this, because none of them probe the
+// one thing that actually matters: this same parent directory, with
+// this same technique.
+func techniqueSucceedsAgainstSibling(ctx context.Context, targetURL string, a attemptSpec) bool {
+	siblingURL, ok := siblingRandomURL(targetURL)
+	if !ok {
+		return false
+	}
+	siblingAttempts, err := buildAttempts(siblingURL)
+	if err != nil {
+		return false
+	}
+	for _, sa := range siblingAttempts {
+		if sa.label != a.label {
+			continue
+		}
+		resp, ferr := fetchWithHost(ctx, sa.method, sa.url, sa.headers, sa.hostHeader)
+		if ferr != nil {
+			return false
+		}
+		return resp.status == http.StatusOK && resp.bodyLen > 0 &&
+			!looksLikeMethodListBody(resp.body) &&
+			!httpcheck.LooksLikeBlockPage(resp.body) &&
+			!httpcheck.LooksLikeClientRedirect(resp.body)
+	}
+	return false
+}
+
 // fetchOwnBaseline requests a random nonexistent path under rootURL
 // through THIS package's own fetch() (32KB cap) rather than
 // httpcheck.FetchBaseline (16KB cap) -- see the doc comment at this
@@ -439,6 +504,16 @@ func Confirm(ctx context.Context, targetURL string) Finding {
 			// genuinely reaching what was blocked; that's not a bypass.
 			continue
 		}
+		if techniqueSucceedsAgainstSibling(ctx, targetURL, a) {
+			// This exact technique also "succeeds" against a sibling path
+			// under the same parent directory that is guaranteed not to
+			// exist -- a path-prefix-wide catch-all/routing quirk, not a
+			// bypass specific to the actually-blocked resource. See
+			// techniqueSucceedsAgainstSibling's own doc comment for the
+			// live false positive this closes.
+			continue
+		}
+
 		// Re-verify the PLAIN (un-bypassed) request one more time, right
 		// now, before trusting this candidate. baseline/extBaseline/
 		// homeBaseline were all sampled once, up front, before this whole

@@ -376,3 +376,44 @@ func TestConfirm_DoesNotFalsePositiveOnMethodDiscoveryOptionsResponse(t *testing
 		t.Fatalf("expected an empty Finding -- OPTIONS' 200 response is just the framework's own Allow-header echo, never the real resource, got: %+v", f)
 	}
 }
+
+// pathPrefixCatchAllServer reproduces the live false positive that
+// motivated techniqueSucceedsAgainstSibling (2026-10-28,
+// login.innogames.de): the framework's own routing collapses ANY path
+// starting with "/recovery\" (exactly what the backslash-separator
+// technique produces) to the same real account-recovery page,
+// regardless of what follows the backslash -- a path-prefix-wide
+// routing quirk, not a bypass specific to the actually-blocked
+// ".env.example" file. The root homepage and a random root-level path
+// are both DIFFERENT content from it, so neither baseline nor
+// homeBaseline alone would have caught this.
+func pathPrefixCatchAllServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/recovery/.env.example" {
+			w.WriteHeader(http.StatusForbidden)
+			w.Write([]byte("Forbidden"))
+			return
+		}
+		if r.URL.Path == "/" {
+			w.Write([]byte("<html><body>real distinct homepage</body></html>"))
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, `/recovery\`) {
+			w.Write([]byte("<html><body>InnoGames-style account recovery page, identical for ANY backslash continuation</body></html>"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte("<html><body>Not found</body></html>"))
+	}))
+}
+
+func TestConfirm_DoesNotFalsePositiveOnPathPrefixCatchAll(t *testing.T) {
+	srv := pathPrefixCatchAllServer(t)
+	defer srv.Close()
+
+	f := Confirm(context.Background(), srv.URL+"/recovery/.env.example")
+	if f.Title != "" {
+		t.Fatalf("expected an empty Finding -- the backslash technique lands on the same page for ANY path under /recovery, not a real per-resource bypass, got: %+v", f)
+	}
+}
