@@ -2987,8 +2987,33 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						takeoverFinding.Description, takeoverFinding.Evidence, takeoverFinding.URL, takeoverFinding.Exploited, takeoverFinding.RawRequest)
 				}
 
+				// Header-based fingerprint extraction, and the precise,
+				// hand-verified php2shell version-range check built on top
+				// of it, both ALWAYS run -- independent of EnableCVELookup
+				// below. Neither makes any network call of its own (pure
+				// parsing of headers this probe already fetched, then a
+				// local version-range comparison; see php2shell's own
+				// package doc comment), so there's no real cost to gate
+				// behind the opt-in flag that exists specifically to bound
+				// NVD API call volume. Found live (2026-10-30): a scan
+				// with EnableCVELookup off (the field's own default)
+				// against a real PHP2Shell CTF target never even
+				// extracted the PHP version fingerprint, let alone ran
+				// php2shell.Check on it -- a scan-config toggle for an
+				// unrelated, genuinely costly feature silently skipped a
+				// free, always-safe check that has nothing to do with
+				// NVD lookups. Never attempts exploitation.
+				fps := cvematch.ExtractFingerprints(res.Headers)
+				for _, fp := range fps {
+					if fp.Product == "PHP" {
+						if f := php2shell.Check(fp.Version, res.FinalURL, res.RawRequest); f != nil {
+							o.persistFindingWithRequest(ctx, scanID, &assetID, "php2shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+						}
+					}
+				}
+
 				if matcher.Scope().EnableCVELookup {
-					for _, fp := range cvematch.ExtractFingerprints(res.Headers) {
+					for _, fp := range fps {
 						key := fp.Product + "@" + fp.Version
 						cveLookupsTested.mu.Lock()
 						alreadyOrFull := cveLookupsTested.tested[key] || len(cveLookupsTested.tested) >= maxCVELookupsPerScan
@@ -3003,19 +3028,6 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							o.log(scanID, "cvematch: "+host+": "+msg)
 						}) {
 							o.persistFindingWithRequest(ctx, scanID, &assetID, "cvematch", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
-						}
-						// Precise, hand-verified version-range check for
-						// CVE-2026-109618/CVE-2026-109619 ("PHP2Shell") --
-						// see php2shell's own package doc comment for why
-						// this is a dedicated check rather than relying on
-						// cvematch.Lookup's own NVD free-text keyword
-						// search (which deliberately caps itself at Medium
-						// severity for exactly this kind of imprecision).
-						// Never attempts exploitation.
-						if fp.Product == "PHP" {
-							if f := php2shell.Check(fp.Version, res.FinalURL, res.RawRequest); f != nil {
-								o.persistFindingWithRequest(ctx, scanID, &assetID, "php2shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
-							}
 						}
 					}
 					// webanalyze's own body-content-based detections (CMS,

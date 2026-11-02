@@ -532,6 +532,26 @@ export default function ScanDetail() {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
+    // Reset every piece of state that carries the PREVIOUS scan's own
+    // identity/content before this scan's own data has even been
+    // fetched yet -- found live: navigating client-side from one scan's
+    // detail page straight to another's (a link/back-button, no full
+    // page reload) left the old scan's target domain, findings, assets
+    // and logs fully rendered on screen, under the NEW scan's URL, for
+    // as long as this effect's own fetch below took to resolve -- a
+    // real, not just cosmetic, mix-up (e.g. one scan's target domain
+    // shown while the page is actually about a completely different
+    // one). Resetting `scan` to null alone is enough to re-trigger the
+    // existing "Loading..." guard immediately; the rest are reset
+    // alongside it so nothing stale is left to flash once it resolves.
+    setScan(null);
+    setAssets([]);
+    setFindings([]);
+    setLogs([]);
+    setPhaseInfo(null);
+    setProgress(null);
+    setError(null);
+
     // loadInitialData is retried on its own (never falls through to the
     // permanent error-box render) when the failure looks like the
     // backend's own store.ErrDatabaseUnavailable text -- a database
