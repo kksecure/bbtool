@@ -3222,6 +3222,41 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						}
 						isCancel()
 					}
+
+					// middlewarebypass: CVE-2025-29927 (Next.js middleware
+					// auth/redirect gating skipped via a spoofed
+					// x-middleware-subrequest header). Previously ONLY
+					// ever triggered by a nuclei template match first
+					// (isMiddlewareBypassMatch, below) -- found live
+					// (2026-11-02, the same audit that found the
+					// php2shell/actuator gaps): a vulnerable Next.js app
+					// whose nuclei template simply never fired (nuclei not
+					// installed, template corpus stale, or the specific
+					// route nuclei happened to probe wasn't gated) never
+					// got checked at all, with no independent fallback --
+					// unlike forbiddenbypass, which has exactly this same
+					// nuclei-triggered path PLUS an independent one off
+					// CheckSensitivePaths. Gated on webanalyze's own
+					// Next.js fingerprint purely as a request-saving
+					// filter, same reasoning as nextcachepoison/imagessrf
+					// above -- middlewarebypass.Confirm still independently
+					// re-verifies real gating via two baselines before
+					// trusting anything, and only ever reports
+					// Exploited=true on a genuinely reproduced bypass.
+					if hostIsNextJS(tech) {
+						o.log(scanID, "middlewarebypass: "+host+": checking for Next.js middleware auth bypass (CVE-2025-29927)")
+						var assetIDPtr *int64
+						if err == nil {
+							assetIDPtr = &assetID
+						}
+						mbCtx, mbCancel := context.WithTimeout(ctx, 60*time.Second)
+						mf := middlewarebypass.Confirm(mbCtx, res.FinalURL)
+						mbCancel()
+						if mf.Title != "" {
+							o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "middlewarebypass", mf.Title, mf.Severity, mf.Description, mf.Evidence, mf.URL, mf.Exploited, mf.RawRequest)
+							o.log(scanID, fmt.Sprintf("middlewarebypass: %s (exploited=%v)", mf.Title, mf.Exploited))
+						}
+					}
 				}
 			} else {
 				reason := res.Error
