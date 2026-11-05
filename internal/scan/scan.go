@@ -410,6 +410,22 @@ const (
 	// triggering exactly that kind of ban, not just wasted time.
 	paramDiscoverTrackingPhase = "paramdiscover"
 
+	// nucleiTrackingPhase records that the vuln phase's own nuclei scan
+	// (two passes -- default templates then DAST/fuzzing -- against EVERY
+	// live host + crawl-discovered target) already finished once. nuclei
+	// runs at the START of the vuln phase, before the per-page formchecks
+	// battery, and has NO per-target progress of its own -- so without this
+	// marker, every resume of a scan that was stopped anywhere in the vuln
+	// phase (even deep into formchecks, long after nuclei finished) re-ran
+	// the ENTIRE nuclei scan against all targets from scratch, which on a
+	// large target set (5000+ URLs x two passes) dominates the whole
+	// resume and makes it look like the scan "restarts" instead of
+	// continuing. Found live (salesflare.com, 2026-11-05). Keyed on a
+	// single scan-wide sentinel host, not per-host, since nuclei is one
+	// bulk invocation over all targets at once.
+	nucleiTrackingPhase = "nuclei"
+	nucleiDoneSentinel  = "urn:bbtool:nuclei-done"
+
 	// sessionCookieSampleCount is how many real logins
 	// runAuthHardenTests' own session-cookie-predictability check
 	// performs in a row -- small and bounded for the same real-side-
@@ -667,6 +683,15 @@ func (o *Orchestrator) Resume(scanID string, newScope *scope.Scope) error {
 					}
 					if err := o.st.ClearHostPhaseProgress(ctx, scanID, paramDiscoverTrackingPhase); err != nil {
 						log.Printf("scan %s: resume: clearing paramdiscover host progress after an edit: %v", scanID, err)
+					}
+				}
+				// An edit that forces the vuln phase to re-run must also
+				// clear the "nuclei already done" marker, so nuclei actually
+				// re-runs under the new settings instead of being skipped as
+				// done-under-the-old-ones (see nucleiTrackingPhase).
+				if phase == PhaseVuln {
+					if err := o.st.ClearHostPhaseProgress(ctx, scanID, nucleiTrackingPhase); err != nil {
+						log.Printf("scan %s: resume: clearing nuclei-done marker after an edit: %v", scanID, err)
 					}
 				}
 				if err := o.st.ClearAllPageProgress(ctx, scanID, phase); err != nil {
@@ -8580,6 +8605,13 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		} else if !nuclei.Available() {
 			o.systemFinding(scanID, "Vulnerability scan skipped", "nuclei is not installed; template-based vulnerability scanning was not performed.")
 			o.log(scanID, "vuln: nuclei not installed, skipping")
+		} else if o.nucleiAlreadyDone(ctx, scanID) {
+			// Resume: nuclei finished in a prior attempt of this scan -- do
+			// NOT re-run the whole two-pass scan over every target again (that
+			// dominates a resume and makes it look like the scan restarted).
+			// See nucleiTrackingPhase's doc comment. The per-page formchecks
+			// battery above already resumed page-by-page.
+			o.log(scanID, "vuln: nuclei already completed in an earlier attempt of this scan -- skipping its full re-run on resume")
 		} else {
 			targets := make([]string, 0, len(liveHosts.items))
 			for _, p := range liveHosts.items {
@@ -8737,6 +8769,14 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						o.log(scanID, fmt.Sprintf("vuln: nuclei exited with an error after %s: %v", elapsed, err))
 					} else {
 						o.log(scanID, fmt.Sprintf("vuln: nuclei finished in %s, %d finding(s)", elapsed, atomic.LoadInt32(&matchCount)))
+						if ctx.Err() == nil {
+							// nuclei genuinely completed (not cancelled mid-run)
+							// -- record it so a later resume skips its full
+							// re-run. See nucleiTrackingPhase's doc comment.
+							if merr := o.st.MarkHostPhaseDone(ctx, scanID, nucleiTrackingPhase, nucleiDoneSentinel); merr != nil {
+								log.Printf("scan %s: marking nuclei phase done: %v", scanID, merr)
+							}
+						}
 					}
 					break heartbeat
 				case <-ticker.C:

@@ -150,3 +150,13 @@ func (o *Orchestrator) markCheckDone(ctx context.Context, scanID, host, pageURL,
 		log.Printf("scan %s: persisting check progress %s/%s for %s: %v", scanID, checkName, pageURL, host, err)
 	}
 }
+
+// nucleiAlreadyDone reports whether the vuln phase's nuclei scan already
+// completed in an earlier attempt of this scan (recorded via the
+// nucleiDoneSentinel in the nucleiTrackingPhase namespace) -- so a resume
+// can skip its full, expensive two-pass re-run over every target. See
+// nucleiTrackingPhase's own doc comment for the live case this fixes.
+func (o *Orchestrator) nucleiAlreadyDone(ctx context.Context, scanID string) bool {
+	done, err := o.st.CompletedHostsForPhase(ctx, scanID, nucleiTrackingPhase)
+	return err == nil && done[nucleiDoneSentinel]
+}
