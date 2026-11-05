@@ -3134,9 +3134,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						fps = append(fps, wf)
 					}
 				}
+				var phpCorrob *php2shell.Corroboration // computed at most once per host
 				for _, fp := range fps {
 					if fp.Product == "PHP" {
 						if f := php2shell.Check(fp.Version, res.FinalURL, res.RawRequest); f != nil {
+							// SAFE, non-destructive corroboration (one benign probe
+							// per host): confirm this version banner is backed by a
+							// genuine live PHP interpreter (not a spoofed/CDN header)
+							// and surface display_errors / the session.upload_progress
+							// attack surface -- WITHOUT triggering the OOM the bug
+							// needs (which would crash a PHP-FPM worker). Never
+							// changes Exploited. See php2shell/corroborate.go.
+							if phpCorrob == nil {
+								c := php2shell.CorroborateGenuinePHP(ctx, client, res.FinalURL)
+								phpCorrob = &c
+							}
+							phpCorrob.EnrichFinding(f)
 							o.persistFindingWithRequest(ctx, scanID, &assetID, "php2shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 						}
 					}
