@@ -4,6 +4,7 @@ package report
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"html"
 	"sort"
@@ -109,7 +110,7 @@ func Markdown(scan store.Scan, assets []store.Asset, findings []store.Finding, s
 		if a.HTTPStatus > 0 {
 			status = fmt.Sprintf("%d", a.HTTPStatus)
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", a.Subdomain, a.ResolvedIPs, status, a.Title, a.TechJSON)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n", a.Subdomain, a.ResolvedIPs, status, a.Title, reportTech(a))
 	}
 	b.WriteString("\n")
 
@@ -203,7 +204,7 @@ pre{padding:10px;overflow-x:auto}
 			status = fmt.Sprintf("%d", a.HTTPStatus)
 		}
 		fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>",
-			esc(a.Subdomain), esc(a.ResolvedIPs), esc(status), esc(a.Title), esc(a.TechJSON))
+			esc(a.Subdomain), esc(a.ResolvedIPs), esc(status), esc(a.Title), esc(reportTech(a)))
 	}
 	b.WriteString("</table>")
 
@@ -238,4 +239,30 @@ pre{padding:10px;overflow-x:auto}
 
 	b.WriteString("</body></html>")
 	return b.String()
+}
+
+// reportTech renders an asset's full fingerprint, versions included
+// ("Next.js 14.2.3, nginx 1.25.3"), falling back to the bare-name list
+// for scans recorded before tech_detail_json existed.
+func reportTech(a store.Asset) string {
+	var detail []struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if json.Unmarshal([]byte(a.TechDetailJSON), &detail) == nil && len(detail) > 0 {
+		parts := make([]string, 0, len(detail))
+		for _, t := range detail {
+			if t.Version != "" {
+				parts = append(parts, t.Name+" "+t.Version)
+			} else {
+				parts = append(parts, t.Name)
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
+	var names []string
+	if json.Unmarshal([]byte(a.TechJSON), &names) == nil {
+		return strings.Join(names, ", ")
+	}
+	return a.TechJSON
 }

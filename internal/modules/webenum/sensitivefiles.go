@@ -423,6 +423,36 @@ func isComposerJSONBody(body string) bool {
 	return strings.Contains(body, `"require"`) || strings.Contains(body, `"autoload"`)
 }
 
+// LaravelFrameworkVersion extracts the exact resolved laravel/framework
+// version from an exposed Composer lockfile -- the only remote source
+// that reveals a Laravel application's precise version (Laravel exposes
+// it nowhere else: not in headers, not on the welcome page, not in any
+// cookie). Returns "" unless fileURL is a composer.lock whose JSON names
+// the laravel/framework package. A composer.json carries only a version
+// CONSTRAINT ("^11.0"), never an exact version, so it is deliberately
+// not used here -- showing an approximate constraint as an exact version
+// would be misleading.
+func LaravelFrameworkVersion(fileURL, body string) string {
+	if !strings.HasSuffix(strings.ToLower(fileURL), "/composer.lock") {
+		return ""
+	}
+	var lock struct {
+		Packages []struct {
+			Name    string `json:"name"`
+			Version string `json:"version"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal([]byte(body), &lock); err != nil {
+		return ""
+	}
+	for _, p := range lock.Packages {
+		if strings.EqualFold(strings.TrimSpace(p.Name), "laravel/framework") {
+			return strings.TrimPrefix(strings.TrimSpace(p.Version), "v")
+		}
+	}
+	return ""
+}
+
 func isComposerLockBody(body string) bool {
 	if !json.Valid([]byte(body)) {
 		return false

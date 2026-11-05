@@ -119,6 +119,28 @@ func TestTestAPIEndpoint_AlwaysSucceedsServerNotFlagged(t *testing.T) {
 	}
 }
 
+// TestTestAPIEndpoint_AuthRedirectNotFlagged is the exact live false
+// positive this rewrite fixes: an auth-gated endpoint that 307-redirects
+// an unauthenticated POST to a login page. The old code followed the
+// redirect, read the login page's 200 as "baseline success", and fired.
+// With no redirect following and a "baseline must be a real 2xx at THIS
+// endpoint" gate, the 307 is seen for what it is and the endpoint skipped.
+func TestTestAPIEndpoint_AuthRedirectNotFlagged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/login") {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("<title>Login</title>"))
+			return
+		}
+		http.Redirect(w, r, "/login", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	if f := TestAPIEndpoint(context.Background(), srv.Client(), srv.URL, contactEndpoint(), nil); f != nil {
+		t.Errorf("expected no finding against an auth-gated endpoint that redirects to login, got %+v", f)
+	}
+}
+
 func TestTestAPIEndpoint_GetMethodNeverAttempts(t *testing.T) {
 	srv := decodingServer(t)
 	defer srv.Close()

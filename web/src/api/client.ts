@@ -61,6 +61,7 @@ export interface Asset {
   httpStatus: number;
   title: string;
   techJson: string;
+  techDetailJson?: string;
   finalUrl: string;
   portsJson: string;
   createdAt: string;

@@ -646,7 +646,7 @@ export default function ScanDetail() {
         setProgress(ev.data as ProgressEventData);
       } else if (ev.type === "asset") {
         const a = ev.data as {
-          id: number; host: string; ips?: string[]; status?: number; title?: string; finalUrl?: string; portsJson?: string;
+          id: number; host: string; ips?: string[]; status?: number; title?: string; finalUrl?: string; portsJson?: string; tech?: string[] | null; techDetail?: TechDetail[] | null;
         };
         setAssets((prev) => {
           const others = prev.filter((x) => x.id !== a.id);
@@ -660,7 +660,11 @@ export default function ScanDetail() {
               resolvedIps: a.ips?.join(", ") ?? existing?.resolvedIps ?? "",
               httpStatus: a.status ?? existing?.httpStatus ?? 0,
               title: a.title ?? existing?.title ?? "",
-              techJson: existing?.techJson ?? "[]",
+              // The probe phase's asset event carries the detected tech list as
+              // "tech" (a plain array) -- it used to be ignored here, so the Tech
+              // column stayed empty on a live scan until a full page reload.
+              techJson: Array.isArray(a.tech) && a.tech.length > 0 ? JSON.stringify(a.tech) : existing?.techJson ?? "[]",
+              techDetailJson: Array.isArray(a.techDetail) && a.techDetail.length > 0 ? JSON.stringify(a.techDetail) : existing?.techDetailJson ?? "[]",
               finalUrl: a.finalUrl ?? existing?.finalUrl ?? "",
               portsJson: a.portsJson ?? existing?.portsJson ?? "[]",
               createdAt: existing?.createdAt ?? new Date().toISOString(),
@@ -1351,7 +1355,7 @@ export default function ScanDetail() {
                     <td className="muted">{a.resolvedIps}</td>
                     <td className="muted">{describeStatus(a.httpStatus)}</td>
                     <td className="muted">{a.title}</td>
-                    <td className="muted">{safeTechList(a.techJson).join(", ")}</td>
+                    <td className="muted">{formatTech(a)}</td>
                     <td className="muted">{formatPorts(a.portsJson)}</td>
                   </tr>
                 ))}
@@ -1619,6 +1623,25 @@ function describeStatus(httpStatus: number): string {
   if (httpStatus === 404) return "404 Not Found";
   if (httpStatus >= 500) return `${httpStatus} Server Error`;
   return String(httpStatus);
+}
+
+type TechDetail = { name: string; version?: string; source?: string };
+
+// Every detected product, with its version whenever any source revealed
+// one ("Next.js 14.2.3"), never truncated. Falls back to the bare-name
+// list for scans recorded before tech_detail_json existed.
+function formatTech(a: { techJson: string; techDetailJson?: string }): string {
+  let detail: TechDetail[] = [];
+  try {
+    const parsed = JSON.parse(a.techDetailJson || "[]");
+    if (Array.isArray(parsed)) detail = parsed;
+  } catch {
+    detail = [];
+  }
+  if (detail.length > 0) {
+    return detail.map((t) => (t.version ? `${t.name} ${t.version}` : t.name)).join(", ");
+  }
+  return safeTechList(a.techJson).join(", ");
 }
 
 function safeTechList(techJson: string): string[] {

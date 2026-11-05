@@ -1050,6 +1050,40 @@ func (v *Verifier) ConfirmGlobalPrototypeMutation(ctx context.Context, targetURL
 	return res.Value.Bool()
 }
 
+// ConfirmObjectPrototypePollution navigates to targetURL (which carries a
+// prototype-pollution SOURCE payload in its query/fragment, e.g.
+// `?__proto__[key]=value`) and checks, in the real loaded page, whether a
+// freshly-created empty object `({})` has acquired that exact key with
+// that exact value. If it has, the page's OWN client-side JavaScript
+// unsafely merged attacker-controlled URL input into Object.prototype --
+// a confirmed client-side prototype-pollution source, independent of any
+// specific gadget. FP-safe: key and value are unique per call and the
+// check reads a brand-new object's inherited property via real JS
+// execution, so only a genuine Object.prototype mutation satisfies it (an
+// ordinary app can never make `({})[randomKey]` equal a random value).
+func (v *Verifier) ConfirmObjectPrototypePollution(ctx context.Context, targetURL, key, value string) bool {
+	if v == nil || targetURL == "" || key == "" || value == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, perCallBudget)
+	defer cancel()
+	page, release, err := v.openPage(ctx)
+	if err != nil {
+		return false
+	}
+	defer release()
+	v.applyCookies(page, targetURL)
+	if err := page.Timeout(navigateTimeout).Navigate(targetURL); err != nil {
+		return false
+	}
+	_ = page.Timeout(settleTimeout).WaitStable(300 * time.Millisecond)
+	res, err := page.Timeout(evalTimeout).Eval(`(k, val) => { try { return ({})[k] === val; } catch (e) { return false; } }`, key, value)
+	if err != nil || res == nil {
+		return false
+	}
+	return res.Value.Bool()
+}
+
 // ConfirmFormSubmit performs an actual GET or POST submission of
 // fields to actionURL exactly the way a victim's browser would if
 // lured into a crafted page -- a real, auto-submitting cross-origin

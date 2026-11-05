@@ -98,6 +98,52 @@ func TestInsertFinding_RoundTripsExploitedFlag(t *testing.T) {
 	}
 }
 
+// TestInsertFinding_SuppressesExactDuplicate locks in the scan-wide
+// exact-duplicate guard: a byte-identical finding (same source/title/URL/
+// severity/evidence/description/exploited) is not re-inserted, but a
+// finding that differs in any identifying field (here, the URL) still is.
+func TestInsertFinding_SuppressesExactDuplicate(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+
+	scanID := "scan-dedup"
+	if err := st.CreateScan(ctx, Scan{ID: scanID, TargetDomain: "example.com", ScopeJSON: "{}", Status: StatusCompleted, CreatedAt: time.Now()}); err != nil {
+		t.Fatalf("CreateScan: %v", err)
+	}
+	f := Finding{ScanID: scanID, Source: "ratelimitcheck", Title: "No rate limiting", Severity: "medium",
+		Description: "burst of 10", Evidence: "10 identical requests, statuses: [200...]", URL: "https://x/api/s", Exploited: false}
+
+	id1, err := st.InsertFinding(ctx, f)
+	if err != nil {
+		t.Fatalf("insert1: %v", err)
+	}
+	id2, err := st.InsertFinding(ctx, f) // byte-identical -> must be suppressed, returning the existing id
+	if err != nil {
+		t.Fatalf("insert2: %v", err)
+	}
+	if id2 != id1 {
+		t.Errorf("exact-duplicate finding inserted as a new row (id=%d), want the existing id=%d", id2, id1)
+	}
+
+	f2 := f
+	f2.URL = "https://x/api/other" // a different URL is a different finding
+	id3, err := st.InsertFinding(ctx, f2)
+	if err != nil {
+		t.Fatalf("insert3: %v", err)
+	}
+	if id3 == id1 || id3 == 0 {
+		t.Errorf("a finding at a different URL must be its own row, got id=%d", id3)
+	}
+
+	var n int
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM findings WHERE scan_id=?", scanID).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("expected 2 findings after 3 inserts (one exact duplicate suppressed), got %d", n)
+	}
+}
+
 // TestFindingScreenshot_RoundTripsAndReportsHasScreenshot locks in
 // that a finding's proof-of-execution screenshot survives a real
 // database round trip byte-for-byte, that ListFindings' computed

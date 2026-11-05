@@ -4,8 +4,11 @@ package scope
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Scope describes the authorized boundary for a single scan job.
@@ -649,12 +652,53 @@ func (s Scope) CookieCredentialFor(host string) (CookieCredential, bool) {
 // in-scope check in that scan's lifetime.
 type Matcher struct {
 	scope Scope
+	// enumRoot is the registrable apex of RootDomain (e.g. RootDomain
+	// "www.edutech.zone" -> "edutech.zone"), or == RootDomain when it is
+	// already the apex. It is the host subtree the scan actually covers:
+	// when a user targets a subdomain (most commonly "www.X"), the real
+	// attack surface lives across the WHOLE apex (api.X, pre-prod.X,
+	// ...), not just under the one label they happened to type. Found
+	// live (www.edutech.zone): enumerating subdomains of the literal
+	// "www.edutech.zone" found only www itself and missed the apex's
+	// entire pre-prod API/chat/socket surface. Not applied under
+	// SingleHostOnly (that option means exactly one host, by design).
+	enumRoot string
 }
 
 // New compiles a Matcher from a Scope. Callers should call Validate
 // first; New does not itself return an error.
 func New(s Scope) *Matcher {
-	return &Matcher{scope: s.Normalized()}
+	ns := s.Normalized()
+	return &Matcher{scope: ns, enumRoot: RegistrableApex(ns.RootDomain)}
+}
+
+// RegistrableApex returns host's registrable domain (eTLD+1), e.g.
+// "www.edutech.zone" -> "edutech.zone", "a.b.co.uk" -> "b.co.uk". It
+// returns host unchanged when host already IS the apex or when no apex
+// can be derived (an unknown TLD, an IP, an empty string), so callers
+// can always use the result as a root without a nil/empty check.
+func RegistrableApex(host string) string {
+	h := normalizeHost(host)
+	if h == "" || net.ParseIP(h) != nil {
+		return host
+	}
+	apex, err := publicsuffix.EffectiveTLDPlusOne(h)
+	if err != nil || apex == "" {
+		return host
+	}
+	return apex
+}
+
+// EnumerationRoot is the host subtree this scan covers -- the apex when
+// the target is a subdomain, else RootDomain itself. Recon enumerates
+// subdomains of THIS, so it discovers the whole apex surface. Under
+// SingleHostOnly it is just RootDomain (that option is deliberately one
+// host only).
+func (m *Matcher) EnumerationRoot() string {
+	if m.scope.SingleHostOnly || m.enumRoot == "" {
+		return m.scope.RootDomain
+	}
+	return m.enumRoot
 }
 
 // Allowed reports whether host is authorized for this scan. Host may
@@ -681,6 +725,13 @@ func (m *Matcher) Allowed(host string) bool {
 	}
 
 	if matchPattern(m.scope.RootDomain, h) || isSubdomainOf(h, m.scope.RootDomain) {
+		return true
+	}
+	// The target's whole registrable apex is in scope (see enumRoot's own
+	// doc comment): a user who targets www.X, or any single label of X,
+	// means the site X -- whose real surface is spread across the apex's
+	// other subdomains, not confined to the one label typed.
+	if m.enumRoot != "" && m.enumRoot != m.scope.RootDomain && isSubdomainOf(h, m.enumRoot) {
 		return true
 	}
 

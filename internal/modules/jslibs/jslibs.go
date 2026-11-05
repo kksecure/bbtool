@@ -233,6 +233,117 @@ func ScanScript(scriptURL string, content []byte, rawReq string) []Finding {
 	return out
 }
 
+// LibVersion is one library+version identified in a script, exported by
+// DetectLibraries below.
+type LibVersion struct {
+	Name    string // display name, e.g. "nextjs", "react"
+	NpmName string // npm package name used for CVE correlation, e.g. "next"
+	Version string // e.g. "13.5.6"
+}
+
+// DetectLibraries returns every library+version the Retire.js extractor
+// chain identifies in a script -- WHETHER OR NOT any known
+// vulnerability affects that version. ScanScript only ever surfaces a
+// detection that lands in a vuln range (it is a known-vulnerability
+// reporter), so a current-but-outdated framework whose version carries
+// a CVE that Retire's bundled DB simply doesn't track yet (e.g.
+// Next.js 13.5.6 / CVE-2025-29927, far past Retire's stale nextjs
+// entries) is detected internally and then silently dropped. This
+// exposes that same detection so the caller can (a) show the exact
+// version in the tech fingerprint and (b) correlate it against live
+// CVE data via cvematch. Only well-formed semver-ish versions (a digit
+// then dot/digit/pre-release chars) are returned, so a garbled capture
+// can never masquerade as a real version -- FP-safe by design.
+func DetectLibraries(scriptURL string, content []byte) []LibVersion {
+	var out []LibVersion
+	seen := map[string]bool{}
+	addLib := func(component, npm, v string) {
+		v = strings.TrimSpace(v)
+		if !looksLikeVersion(v) {
+			return
+		}
+		if npm == "" {
+			npm = component
+		}
+		key := component + "@" + v
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, LibVersion{Name: component, NpmName: npm, Version: v})
+	}
+	for _, d := range detect(scriptURL, content) {
+		addLib(d.component, d.npmName, d.version)
+	}
+	// Retire's bundled nextjs extractors can't identify a modern Next.js
+	// build's version (one of its two patterns uses a {1,1500} repeat
+	// RE2 rejects, the other's gap is too tight for current webpack
+	// output), so a current Next.js version is never caught above. This
+	// dedicated, runtime-anchored extractor fills that gap -- see
+	// detectNextVersion for why it's FP-safe.
+	if !seen["nextjs@"] { // cheap guard; real check is per-version below
+		if v := detectNextVersion(content); v != "" {
+			addLib("nextjs", "next", v)
+		}
+	}
+	return out
+}
+
+// nextVersionRe captures a semver assigned immediately before the
+// Next.js client runtime's own error-boundary class
+// (`...Component{componentDidCatch`). That class, with the version
+// literal sitting just ahead of it, is a structural fingerprint of the
+// Next.js main chunk specifically -- it does not occur in an arbitrary
+// React app -- so requiring it (rather than matching a bare version
+// string) is what makes this FP-safe. The non-greedy bounded gap keeps
+// the captured version the one actually adjacent to that class.
+var nextVersionRe = regexp.MustCompile(`="([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)"[\s\S]{10,400}?Component\s*\{\s*componentDidCatch`)
+
+// nextDataVersionRe is the second, independent anchor: Next.js's own
+// `version="X"....getElementById("__NEXT_DATA__")` runtime marker. RE2
+// caps repeat counts at 1000, so the window is bounded at 1000 (Retire's
+// own 1500 is what makes its equivalent pattern fail to compile here).
+var nextDataVersionRe = regexp.MustCompile(`version="([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)"[\s\S]{1,1000}getElementById\("__NEXT_DATA__"\)`)
+
+// detectNextVersion extracts a Next.js framework version from a main
+// chunk, anchored on the Next.js runtime's own structure so it never
+// fires on a non-Next bundle. Returns "" when no anchored version is
+// present.
+func detectNextVersion(content []byte) string {
+	s := string(content)
+	if m := nextVersionRe.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	if m := nextDataVersionRe.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// looksLikeVersion rejects anything that isn't a real dotted version
+// (at least "N.N"), so a mangled/partial extractor capture is never
+// reported as a version. Retire's extractors can over-capture on a
+// minified bundle; this is the guardrail against that becoming a false
+// "detected X 0" tech entry or a bogus CVE lookup key.
+func looksLikeVersion(v string) bool {
+	if v == "" {
+		return false
+	}
+	dots := 0
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+		case r == '.':
+			dots++
+		case r == '-' || r == '+' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'):
+		default:
+			return false
+		}
+	}
+	// Need a leading digit and at least one dot (major.minor minimum).
+	return dots >= 1 && v[0] >= '0' && v[0] <= '9'
+}
+
 func detect(scriptURL string, content []byte) []detection {
 	seen := map[string]bool{}
 	var out []detection

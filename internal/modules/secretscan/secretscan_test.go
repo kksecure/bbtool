@@ -189,6 +189,15 @@ func TestScan_GenericSecretPattern_NoFalsePositiveOnBenignNames(t *testing.T) {
 		// leaves the authenticator hardware. Same shape as the CSRF-
 		// token false positive this session already fixed.
 		{"WebAuthn credentialId", `const credentialId = "AVGrdmGYrWW4Hc0AU7XF7wYvPFcAR1Ks2RdcC5eF8g3Yz6j4N1tU2wQ5rT8xM0kP";`},
+		// Found live (edutech.zone, 2026-11-05): the value is a JS/TS type
+		// keyword a schema field declares as its type, flagged only because
+		// the identifier contains "token".
+		{"schema field type, number", `const promptTokens = "number"`},
+		{"schema field type, string", `tokenKind: "string"`},
+		// Found live (edutech.zone, 2026-11-05): the value just restates a
+		// fragment of its own identifier's name -- a label constant, not a
+		// secret. Generalizes the exact-echo self-referential case.
+		{"value is a fragment of its own name", `const SCRIPT_TOKEN_PROP = "scriptToken"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

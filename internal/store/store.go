@@ -394,14 +394,31 @@ func (s *Store) migrate() error {
 	PRIMARY KEY (scan_id, host, url_hash),
 	CONSTRAINT fk_page_skip_scan FOREIGN KEY (scan_id) REFERENCES scans(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// Added after the assets table's initial release. Checked via
+	// information_schema rather than "ADD COLUMN IF NOT EXISTS", which
+	// MariaDB supports but plain MySQL does not.
+	if err := s.ensureColumn("assets", "tech_detail_json", "LONGTEXT NULL"); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, column, def string) error {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`, table, column).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := s.db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + def)
+	return err
 }
 
 // ---- Scans ----
@@ -1132,16 +1149,20 @@ func scanRowToScan(row rowScanner) (Scan, error) {
 // ---- Assets ----
 
 type Asset struct {
-	ID          int64     `json:"id"`
-	ScanID      string    `json:"scanId"`
-	Subdomain   string    `json:"subdomain"`
-	ResolvedIPs string    `json:"resolvedIps"`
-	HTTPStatus  int       `json:"httpStatus"`
-	Title       string    `json:"title"`
-	TechJSON    string    `json:"techJson"`
-	FinalURL    string    `json:"finalUrl"`
-	PortsJSON   string    `json:"portsJson"`
-	CreatedAt   time.Time `json:"createdAt"`
+	ID          int64  `json:"id"`
+	ScanID      string `json:"scanId"`
+	Subdomain   string `json:"subdomain"`
+	ResolvedIPs string `json:"resolvedIps"`
+	HTTPStatus  int    `json:"httpStatus"`
+	Title       string `json:"title"`
+	TechJSON    string `json:"techJson"`
+	// TechDetailJSON is the display-grade fingerprint: a JSON array of
+	// {name, version, source} with every version that was detected.
+	// TechJSON stays the bare-name list internal checks match against.
+	TechDetailJSON string    `json:"techDetailJson"`
+	FinalURL       string    `json:"finalUrl"`
+	PortsJSON      string    `json:"portsJson"`
+	CreatedAt      time.Time `json:"createdAt"`
 }
 
 // UpsertAsset inserts a discovered subdomain, or updates it in place if
@@ -1149,16 +1170,17 @@ type Asset struct {
 // arriving after the initial subfinder insert).
 func (s *Store) UpsertAsset(ctx context.Context, a Asset) (int64, error) {
 	_, err := s.db.ExecContext(ctx, `
-INSERT INTO assets (scan_id, subdomain, resolved_ips, http_status, title, tech_json, final_url, ports_json, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO assets (scan_id, subdomain, resolved_ips, http_status, title, tech_json, tech_detail_json, final_url, ports_json, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
 	resolved_ips = CASE WHEN VALUES(resolved_ips) != '' THEN VALUES(resolved_ips) ELSE resolved_ips END,
 	http_status  = CASE WHEN VALUES(http_status) != 0 THEN VALUES(http_status) ELSE http_status END,
 	title        = CASE WHEN VALUES(title) != '' THEN VALUES(title) ELSE title END,
 	tech_json    = CASE WHEN VALUES(tech_json) != '[]' THEN VALUES(tech_json) ELSE tech_json END,
+	tech_detail_json = CASE WHEN VALUES(tech_detail_json) IS NOT NULL AND VALUES(tech_detail_json) != '[]' THEN VALUES(tech_detail_json) ELSE tech_detail_json END,
 	final_url    = CASE WHEN VALUES(final_url) != '' THEN VALUES(final_url) ELSE final_url END,
 	ports_json   = CASE WHEN VALUES(ports_json) != '[]' THEN VALUES(ports_json) ELSE ports_json END
-`, a.ScanID, a.Subdomain, a.ResolvedIPs, a.HTTPStatus, a.Title, a.TechJSON, a.FinalURL, a.PortsJSON, formatTime(time.Now()))
+`, a.ScanID, a.Subdomain, a.ResolvedIPs, a.HTTPStatus, a.Title, a.TechJSON, nullIfEmpty(a.TechDetailJSON), a.FinalURL, a.PortsJSON, formatTime(time.Now()))
 	if err != nil {
 		return 0, err
 	}
@@ -1173,9 +1195,16 @@ ON DUPLICATE KEY UPDATE
 	return id, err
 }
 
+func nullIfEmpty(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
 func (s *Store) ListAssets(ctx context.Context, scanID string) ([]Asset, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, scan_id, subdomain, resolved_ips, http_status, title, tech_json, final_url, ports_json, created_at FROM assets WHERE scan_id = ? ORDER BY subdomain`, scanID)
+		`SELECT id, scan_id, subdomain, resolved_ips, http_status, title, tech_json, COALESCE(tech_detail_json, '[]'), final_url, ports_json, created_at FROM assets WHERE scan_id = ? ORDER BY subdomain`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -1185,13 +1214,30 @@ func (s *Store) ListAssets(ctx context.Context, scanID string) ([]Asset, error) 
 	for rows.Next() {
 		var a Asset
 		var createdAt string
-		if err := rows.Scan(&a.ID, &a.ScanID, &a.Subdomain, &a.ResolvedIPs, &a.HTTPStatus, &a.Title, &a.TechJSON, &a.FinalURL, &a.PortsJSON, &createdAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.ScanID, &a.Subdomain, &a.ResolvedIPs, &a.HTTPStatus, &a.Title, &a.TechJSON, &a.TechDetailJSON, &a.FinalURL, &a.PortsJSON, &createdAt); err != nil {
 			return nil, err
 		}
 		a.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// GetAssetTechDetail returns one asset's stored tech_detail_json (the
+// display-grade fingerprint), or "[]" if the row has none yet. Used to
+// merge late-arriving JS-bundle library versions into the fingerprint
+// the probe phase already recorded, without re-deriving the rest of it.
+func (s *Store) GetAssetTechDetail(ctx context.Context, scanID, host string) (string, error) {
+	var td sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT tech_detail_json FROM assets WHERE scan_id = ? AND subdomain = ?`, scanID, host).Scan(&td)
+	if err != nil {
+		return "", err
+	}
+	if !td.Valid || td.String == "" {
+		return "[]", nil
+	}
+	return td.String, nil
 }
 
 // ---- Findings ----
@@ -1224,6 +1270,32 @@ type Finding struct {
 }
 
 func (s *Store) InsertFinding(ctx context.Context, f Finding) (int64, error) {
+	// Exact-duplicate suppression (scan-wide). Several checks legitimately
+	// re-run against the same target across one scan -- the documented-API-
+	// endpoint battery re-executes once per crawled page, a leaked secret/
+	// token can appear in many JS bundles, a header weakness repeats on
+	// every path -- and a BYTE-IDENTICAL finding (same source, title, URL,
+	// severity, evidence, description AND exploited flag) adds no
+	// information, only noise in the client's report. Found systemically
+	// across historical scans (one AWS key ID reported 116x, one endpoint's
+	// "no rate limiting" 8x, a confirmed injection 7x). The URL is part of
+	// the identity, so two DIFFERENT pages that each genuinely load the same
+	// vulnerable script, or the same class of bug at two distinct URLs, stay
+	// two findings by design -- this only ever collapses findings a human
+	// could not tell apart. Best-effort and index-backed (idx_findings_scan):
+	// on the rare concurrent-insert race both rows may still land, which is
+	// no worse than the pre-dedup behaviour, and a query error never blocks
+	// recording the finding.
+	var existingID int64
+	derr := s.db.QueryRowContext(ctx, `
+SELECT id FROM findings
+WHERE scan_id = ? AND source = ? AND title = ? AND url = ? AND severity = ? AND exploited = ?
+  AND evidence = ? AND description = ?
+LIMIT 1`,
+		f.ScanID, f.Source, f.Title, f.URL, f.Severity, f.Exploited, f.Evidence, f.Description).Scan(&existingID)
+	if derr == nil && existingID != 0 {
+		return existingID, nil // an identical finding is already recorded for this scan
+	}
 	res, err := s.db.ExecContext(ctx, `
 INSERT INTO findings (scan_id, asset_id, source, title, severity, description, evidence, url, exploited, raw_request, created_at)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,

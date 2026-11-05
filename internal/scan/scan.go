@@ -40,10 +40,12 @@ import (
 	"bbtool/internal/modules/bolacheck"
 	"bbtool/internal/modules/cachedeception"
 	"bbtool/internal/modules/cachepoison"
+	"bbtool/internal/modules/clientproto"
 	"bbtool/internal/modules/cloudstorage"
 	"bbtool/internal/modules/cmdinjection"
 	"bbtool/internal/modules/couponabuse"
 	"bbtool/internal/modules/cspinject"
+	"bbtool/internal/modules/csvinjection"
 	"bbtool/internal/modules/cvematch"
 	"bbtool/internal/modules/dataexposure"
 	"bbtool/internal/modules/demobrowser"
@@ -58,6 +60,8 @@ import (
 	"bbtool/internal/modules/fuzz"
 	"bbtool/internal/modules/gitsecrets"
 	"bbtool/internal/modules/graphqlscan"
+	"bbtool/internal/modules/grpcscan"
+	"bbtool/internal/modules/h2smuggling"
 	"bbtool/internal/modules/headerxss"
 	"bbtool/internal/modules/hostheader"
 	"bbtool/internal/modules/hpp"
@@ -1232,7 +1236,11 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 	var inScope []string
 	if resumeIdx <= phaseIndex(PhaseRecon) {
 		o.setPhase(ctx, scanID, PhaseRecon)
-		root := matcher.Scope().RootDomain
+		root := matcher.EnumerationRoot()
+		entered := matcher.Scope().RootDomain
+		if root != entered {
+			o.log(scanID, fmt.Sprintf("recon: target %s is a subdomain -- enumerating the whole %s apex (its real attack surface lives across the apex's other subdomains, not just under %s)", entered, root, entered))
+		}
 
 		hosts := []string{root}
 		if matcher.Scope().SingleHostOnly {
@@ -1267,6 +1275,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			} else {
 				hosts = discovered
 				o.log(scanID, fmt.Sprintf("recon: subdomain discovery finished, %d unique host(s) found", len(hosts)))
+			}
+			// The explicitly-entered host must never be dropped just
+			// because enumeration keyed off its apex (e.g. target
+			// www.edutech.zone, enumeration root edutech.zone) and no
+			// source happened to echo that exact label back.
+			if entered != root {
+				seen := false
+				for _, h := range hosts {
+					if h == entered {
+						seen = true
+						break
+					}
+				}
+				if !seen {
+					hosts = append(hosts, entered)
+				}
 			}
 		}
 		if ctx.Err() != nil {
@@ -1368,9 +1392,19 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		// content COULD differ between www/apex; the user's explicit ask
 		// here overrides that for the whole scan, not just port
 		// scanning.
-		if apexDeduped, wwwSkipped := dedupeWWWApex(inScope); len(wwwSkipped) > 0 {
+		hostResolves := func(h string) bool {
+			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			defer cancel()
+			ips, err := probe.Resolve(rctx, h)
+			return err == nil && len(ips) > 0
+		}
+		if apexDeduped, wwwSkipped := dedupeWWWApex(inScope, hostResolves); len(wwwSkipped) > 0 {
 			inScope = apexDeduped
 			for _, s := range wwwSkipped {
+				if s.keptWWW {
+					o.log(scanID, fmt.Sprintf("recon: skipping %s (bare apex) -- it has no DNS address record while %s does, so %s is the real site and is scanned instead", s.apex, s.www, s.www))
+					continue
+				}
 				o.log(scanID, fmt.Sprintf("recon: skipping %s -- %s (its apex domain) is already in scope; scanning both would just duplicate every phase's work against the same site", s.www, s.apex))
 			}
 		}
@@ -2076,7 +2110,12 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			// captured logout/account-deletion-shaped GET must never be
 			// re-fetched with injected payloads later.
 			if (strings.EqualFold(req.Method, http.MethodGet) || strings.EqualFold(req.Method, http.MethodHead)) &&
-				!authcrawl.IsDangerousURL(req.URL) && !authcrawl.IsRealtimeTransportURL(req.URL) {
+				!authcrawl.IsDangerousURL(req.URL) && !authcrawl.IsRealtimeTransportURL(req.URL) &&
+				inScopeURL(matcher, req.URL) {
+				// inScopeURL gate: a captured request can point at a third-
+				// party OAuth/SSO/CDN host the login flow touched -- it must
+				// never enter the per-page battery (addExtraTargets below has
+				// its own scope check, but this hostPages write bypassed it).
 				hostPages.mu.Lock()
 				hostPages.m[host] = appendNewStrings(hostPages.m[host], []string{req.URL})
 				hostPages.mu.Unlock()
@@ -2286,6 +2325,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		eps map[string][]string
 	}{eps: map[string][]string{}}
 
+	// hostJSLibs accumulates every library+exact-version identified
+	// inside a host's JS bundles (jslibs.DetectLibraries), regardless of
+	// whether any KNOWN vulnerability affects that version. Two reasons
+	// this is kept separately rather than folded into the jslibs finding
+	// loop: (1) it feeds the host's tech fingerprint so the Tech column/
+	// report shows the EXACT version (e.g. "Next.js 13.5.6"), which a
+	// bare X-Powered-By header never carries; (2) it's correlated
+	// against live CVE data via cvematch below -- found live
+	// (citytechinnsg.com, Next.js 13.5.6 / CVE-2025-29927): the version
+	// only lives in the bundle, so header-only and webanalyze-only CVE
+	// correlation never saw it at all.
+	hostJSLibs := struct {
+		mu   sync.Mutex
+		libs map[string][]jslibs.LibVersion
+	}{libs: map[string][]jslibs.LibVersion{}}
+
 	// jsEndpointsWithMethodTested is jsEndpointsTested's counterpart for
 	// checkJSEndpoints' own ExtractEndpoints call further down, keyed by
 	// METHOD+URL rather than URL alone -- the same URL called with two
@@ -2363,6 +2418,9 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			jsEndpointsTested.mu.Unlock()
 			if already {
 				continue
+			}
+			if !inScopeURL(matcher, epURL) {
+				continue // a JS-referenced endpoint on a third-party host -- never add it to the test battery
 			}
 			o.log(scanID, "jsendpoints: found API endpoint "+epURL+" referenced in "+scriptURL+", adding to scan targets")
 			addExtraTargets(epURL)
@@ -2848,9 +2906,16 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				// hostPages.m's own consumers) would NEVER actually run
 				// against a single Wayback-Machine-discovered URL, only
 				// nuclei would (via the separate extraTargets list).
-				hostPages.mu.Lock()
-				hostPages.m[a.Subdomain] = appendNewStrings(hostPages.m[a.Subdomain], filterSinglePage(a.Subdomain, []string{a.FinalURL}))
-				hostPages.mu.Unlock()
+				// inScopeURL gate: a host whose probe FOLLOWED an off-site
+				// redirect (e.g. an in-scope host that just 302s to a
+				// third-party OAuth/SSO login) has a FinalURL on that other
+				// host -- never seed the per-page battery with it; the host's
+				// own in-scope pages still arrive via persistedExtraTargets.
+				if inScopeURL(matcher, a.FinalURL) {
+					hostPages.mu.Lock()
+					hostPages.m[a.Subdomain] = appendNewStrings(hostPages.m[a.Subdomain], filterSinglePage(a.Subdomain, []string{a.FinalURL}))
+					hostPages.mu.Unlock()
+				}
 
 				if hostIsWordPress(res, tech) {
 					wpHosts.mu.Lock()
@@ -2919,6 +2984,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			// live page for that -- merged in here rather than replacing
 			// fingerprint()'s output, since the two draw from different
 			// signal sources and neither subsumes the other.
+			var waDetailedForDisplay []webanalyze.TechMatch
 			if res.Live {
 				// probeConcurrency is 10 -- a webanalyze call with no
 				// bound of its own beyond the whole-scan ctx could still
@@ -2932,7 +2998,10 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					o.log(scanID, "webanalyze: "+host+": "+msg)
 				})
 				waCancel()
-				if err == nil {
+				if err != nil {
+					o.log(scanID, "webanalyze: "+host+": fingerprinting failed, Tech column will only show header/cookie-derived tech: "+err.Error())
+				} else {
+					waDetailedForDisplay = waDetailed
 					waNames := make([]string, 0, len(waDetailed))
 					for _, m := range waDetailed {
 						waNames = append(waNames, m.Name)
@@ -2943,21 +3012,53 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					hostWebanalyzeTech.mu.Unlock()
 				}
 			}
+			// Laravel, detected robustly from its encrypted-cookie
+			// envelope / XSRF-TOKEN cookie / default welcome title --
+			// catches it even when the session cookie is renamed, which
+			// both webenum's cookie signatures and webanalyze (each keyed
+			// only on the literal `laravel_session` name) otherwise miss.
+			var laravelVer, phpVer string
+			if laravelDetected(res.Cookies, res.Title) {
+				tech = mergeTech(tech, []string{"Laravel"})
+				// The default Laravel welcome page (v8 and earlier) prints
+				// "Laravel vX.Y.Z (PHP vA.B.C)" in its footer -- the one
+				// spot a Laravel app's EXACT version, and the PHP runtime
+				// version, are exposed client-side with no file exposure or
+				// debug mode. Pull both straight from the page body.
+				if body, _, ferr := fetchPageBody(ctx, client, res.FinalURL); ferr == nil {
+					if lv, pv := laravelWelcomeVersions(body); lv != "" {
+						laravelVer, phpVer = lv, pv
+						if pv != "" {
+							tech = mergeTech(tech, []string{"PHP"})
+						}
+					}
+				}
+			}
 			techJSON, _ := json.Marshal(tech)
+			techDetail := buildTechDetail(tech, waDetailedForDisplay, res.Headers)
+			if laravelVer != "" {
+				pairs := []struct{ Name, Version string }{{"Laravel", laravelVer}}
+				if phpVer != "" {
+					pairs = append(pairs, struct{ Name, Version string }{"PHP", phpVer})
+				}
+				techDetail = mergeLibsIntoDetail(techDetail, pairs)
+			}
+			techDetailJSON, _ := json.Marshal(techDetail)
 
 			hostTech.mu.Lock()
 			hostTech.m[host] = tech
 			hostTech.mu.Unlock()
 
 			assetID, err := o.st.UpsertAsset(ctx, store.Asset{
-				ScanID:      scanID,
-				Subdomain:   host,
-				ResolvedIPs: strings.Join(res.IPs, ", "),
-				HTTPStatus:  res.StatusCode,
-				Title:       res.Title,
-				TechJSON:    string(techJSON),
-				FinalURL:    res.FinalURL,
-				PortsJSON:   "[]",
+				ScanID:         scanID,
+				Subdomain:      host,
+				ResolvedIPs:    strings.Join(res.IPs, ", "),
+				HTTPStatus:     res.StatusCode,
+				Title:          res.Title,
+				TechJSON:       string(techJSON),
+				TechDetailJSON: string(techDetailJSON),
+				FinalURL:       res.FinalURL,
+				PortsJSON:      "[]",
 			})
 			if err != nil {
 				log.Printf("scan %s: update asset %s: %v", scanID, host, err)
@@ -2967,7 +3068,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				assetIDs.mu.Unlock()
 
 				o.hub.Publish(scanID, sse.Event{Type: "asset", Data: map[string]any{
-					"id": assetID, "host": host, "ips": res.IPs, "status": res.StatusCode, "title": res.Title, "tech": tech, "finalUrl": res.FinalURL,
+					"id": assetID, "host": host, "ips": res.IPs, "status": res.StatusCode, "title": res.Title, "tech": tech, "techDetail": techDetail, "finalUrl": res.FinalURL,
 				}})
 				for _, f := range findings {
 					o.persistFindingWithRequest(ctx, scanID, &assetID, "webenum", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -3004,6 +3105,35 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				// free, always-safe check that has nothing to do with
 				// NVD lookups. Never attempts exploitation.
 				fps := cvematch.ExtractFingerprints(res.Headers)
+				// Versions pulled from the Laravel welcome-page banner
+				// (laravelVer/phpVer above) feed the SAME correlation paths
+				// as the header fingerprints: the always-on php2shell range
+				// check (for PHP) and, under EnableCVELookup, cvematch.Lookup
+				// against NVD. The welcome footer is the ONLY client-side
+				// source of this exact Laravel/PHP build -- ExtractFingerprints
+				// sees no version-bearing header and webanalyze reports Laravel
+				// with no version -- so without this a real CVE on this precise
+				// build (e.g. EOL Laravel 8.x, an outdated PHP) is never
+				// surfaced. Deduped so a version a header already exposed isn't
+				// correlated (or php2shell-checked) twice.
+				for _, wf := range []cvematch.Fingerprint{
+					{Product: "Laravel", Version: laravelVer, Source: "welcome-page banner"},
+					{Product: "PHP", Version: phpVer, Source: "welcome-page banner"},
+				} {
+					if wf.Version == "" {
+						continue
+					}
+					dup := false
+					for _, fp := range fps {
+						if strings.EqualFold(fp.Product, wf.Product) && fp.Version == wf.Version {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						fps = append(fps, wf)
+					}
+				}
 				for _, fp := range fps {
 					if fp.Product == "PHP" {
 						if f := php2shell.Check(fp.Version, res.FinalURL, res.RawRequest); f != nil {
@@ -3539,6 +3669,34 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				// crawl seed for the authcrawl phase below.
 				addDiscoverySeed(p.host, f.URL)
 
+				// An exposed Composer lockfile names Laravel's exact
+				// resolved framework version -- the only remote source for
+				// it. Merge that version into the host's Tech column,
+				// upgrading the bare "Laravel" the probe phase already
+				// detected from the app's cookies/welcome page. Not gated
+				// on EnableCVELookup: this is local tech enrichment, no
+				// outbound CVE-database lookup.
+				var composerLaravelVer string
+				if strings.HasSuffix(strings.ToLower(f.URL), "/composer.lock") {
+					if body, _, ferr := fetchPageBody(ctx, client, f.URL); ferr == nil {
+						if ver := webenum.LaravelFrameworkVersion(f.URL, body); ver != "" {
+							composerLaravelVer = ver
+							if existingJSON, gerr := o.st.GetAssetTechDetail(ctx, scanID, p.host); gerr == nil {
+								var existing []TechDetail
+								_ = json.Unmarshal([]byte(existingJSON), &existing)
+								merged := mergeLibsIntoDetail(existing, []struct{ Name, Version string }{{"Laravel", ver}})
+								mergedJSON, _ := json.Marshal(merged)
+								if string(mergedJSON) != existingJSON {
+									if _, uerr := o.st.UpsertAsset(ctx, store.Asset{ScanID: scanID, Subdomain: p.host, TechDetailJSON: string(mergedJSON)}); uerr == nil && assetIDPtr != nil {
+										o.hub.Publish(scanID, sse.Event{Type: "asset", Data: map[string]any{"id": *assetIDPtr, "host": p.host, "techDetail": merged}})
+									}
+									o.log(scanID, fmt.Sprintf("laravel: %s: resolved exact Laravel version %s from exposed composer.lock", p.host, ver))
+								}
+							}
+						}
+					}
+				}
+
 				// An exposed dependency manifest names exact runtime/library
 				// versions bbtool otherwise has no way to observe -- feed
 				// them through the same NVD correlation every other
@@ -3564,6 +3722,13 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						if body, _, err := fetchPageBody(ctx, client, f.URL); err == nil {
 							manifestBody, haveManifestBody = body, true
 						}
+					}
+					// The exact Laravel framework version already resolved from
+					// this same composer.lock (above, for Tech enrichment) is
+					// correlated against NVD here too -- reusing the parsed
+					// version so the lockfile isn't fetched a second time.
+					if composerLaravelVer != "" {
+						fps = append(fps, cvematch.Fingerprint{Product: "Laravel", Version: composerLaravelVer, Source: "composer.lock: laravel/framework " + composerLaravelVer})
 					}
 					for _, fp := range fps {
 						key := fp.Product + "@" + fp.Version
@@ -3789,6 +3954,41 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			corsFindings := webenum.CheckCORS(ctx, client, baseURL)
 			for _, f := range corsFindings {
 				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "webenum:cors", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+
+			// Does the host trust a client-supplied forwarded-for header
+			// (spoofable source IP)? See CheckForwardedForTrust's own doc
+			// comment -- FP-safe via an inert marker + baseline guard.
+			for _, f := range webenum.CheckForwardedForTrust(ctx, client, baseURL) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "webenum:xfftrust", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+			// Is there an exposed, unauthenticated Socket.IO/Engine.IO
+			// real-time endpoint? See CheckSocketIO's own doc comment.
+			for _, f := range webenum.CheckSocketIO(ctx, client, baseURL) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "webenum:socketio", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+			// Is a WebDAV handler enabled (PROPFIND 207 Multi-Status)?
+			// Confirmed via the protocol's own response shape, never the
+			// OPTIONS Allow header alone -- see CheckWebDAV's doc comment.
+			for _, f := range webenum.CheckWebDAV(ctx, client, baseURL) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "webenum:webdav", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+			// SAML/SSO attack surface (recon only -- XSW/assertion bugs
+			// need a valid signed assertion). See CheckSAML's doc comment.
+			for _, f := range webenum.CheckSAML(ctx, client, baseURL) {
+				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "webenum:saml", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+			}
+			// HTTP/2 smuggling surface: h2c prior-knowledge on the cleartext
+			// port, and h2 header-value CRLF injection. Both confirmed via
+			// the raw h2 framer (internal/h2raw) -- see h2smuggling's doc.
+			for _, f := range h2smuggling.Test(ctx, baseURL, func(msg string) { o.log(scanID, "h2smuggling: "+p.host+": "+msg) }) {
+				o.persistFinding(ctx, scanID, assetIDPtr, "h2smuggling", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited)
+			}
+			// gRPC service + Server Reflection (unauth API-surface dump).
+			// See grpcscan's own doc comment -- FP-safe via application/grpc
+			// + grpc-status, never a plain-200 guess.
+			for _, f := range grpcscan.Test(ctx, baseURL, func(msg string) { o.log(scanID, "grpcscan: "+p.host+": "+msg) }) {
+				o.persistFinding(ctx, scanID, assetIDPtr, "grpcscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited)
 			}
 			// Same check, now also against this host's own documented API
 			// routes -- see hostAPIFuzzableURLs' own doc comment above for
@@ -5952,6 +6152,11 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					o.log(scanID, fmt.Sprintf("jslibs: %s: found script reference %s but could not fetch it (%v) -- skipping", host, scriptURL, err))
 				} else {
 					findings = jslibs.ScanScript(scriptURL, []byte(body), jsRaw)
+					if libs := jslibs.DetectLibraries(scriptURL, []byte(body)); len(libs) > 0 {
+						hostJSLibs.mu.Lock()
+						hostJSLibs.libs[host] = append(hostJSLibs.libs[host], libs...)
+						hostJSLibs.mu.Unlock()
+					}
 					checkCloudRefs(body, scriptURL, jsRaw, assetIDPtr)
 					checkDeserialization(body, scriptURL, "script body", jsRaw, assetIDPtr)
 					checkWebSockets(body, scriptURL, assetIDPtr, client)
@@ -6103,6 +6308,102 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "jslibs", f.Title, f.Severity, f.Description+pagesNote, f.Evidence, f.URL, false, f.RawRequest)
 				}
 			})
+
+			// Fold every exact library version mined out of each host's
+			// JS bundles into (a) that host's tech fingerprint, so the
+			// Tech column/report shows e.g. "Next.js 13.5.6" rather than
+			// a version-less "Next.js", and (b) live CVE correlation, so
+			// a version that ONLY appears in the bundle (never in a
+			// header or webanalyze's body scan) still gets checked --
+			// found live (citytechinnsg.com): Next.js 13.5.6 is in the
+			// CVE-2025-29927 affected range, but header/webanalyze-only
+			// correlation never saw the version at all.
+			hostJSLibs.mu.Lock()
+			jsLibsSnapshot := make(map[string][]jslibs.LibVersion, len(hostJSLibs.libs))
+			for h, l := range hostJSLibs.libs {
+				jsLibsSnapshot[h] = l
+			}
+			hostJSLibs.mu.Unlock()
+			for host, libs := range jsLibsSnapshot {
+				// Dedup (name@version) -- the same chunk version can be
+				// seen across several pages' script references.
+				seenLib := map[string]bool{}
+				var uniq []jslibs.LibVersion
+				for _, l := range libs {
+					k := strings.ToLower(l.Name) + "@" + l.Version
+					if seenLib[k] {
+						continue
+					}
+					seenLib[k] = true
+					uniq = append(uniq, l)
+				}
+				if len(uniq) == 0 {
+					continue
+				}
+
+				assetIDs.mu.Lock()
+				id, hasID := assetIDs.m[host]
+				assetIDs.mu.Unlock()
+
+				// (a) Merge versions into the stored tech fingerprint.
+				existingJSON, err := o.st.GetAssetTechDetail(ctx, scanID, host)
+				if err != nil {
+					o.log(scanID, fmt.Sprintf("jslibs: %s: could not read stored tech detail to merge JS-bundle versions (%v)", host, err))
+				} else {
+					var existing []TechDetail
+					_ = json.Unmarshal([]byte(existingJSON), &existing)
+					pairs := make([]struct{ Name, Version string }, 0, len(uniq))
+					for _, l := range uniq {
+						pairs = append(pairs, struct{ Name, Version string }{l.Name, l.Version})
+					}
+					merged := mergeLibsIntoDetail(existing, pairs)
+					mergedJSON, _ := json.Marshal(merged)
+					if string(mergedJSON) != existingJSON {
+						if _, uerr := o.st.UpsertAsset(ctx, store.Asset{
+							ScanID: scanID, Subdomain: host, TechDetailJSON: string(mergedJSON),
+						}); uerr != nil {
+							o.log(scanID, fmt.Sprintf("jslibs: %s: could not persist merged tech detail (%v)", host, uerr))
+						} else if hasID {
+							o.hub.Publish(scanID, sse.Event{Type: "asset", Data: map[string]any{
+								"id": id, "host": host, "techDetail": merged,
+							}})
+						}
+						var labels []string
+						for _, l := range uniq {
+							labels = append(labels, jsLibDisplayName(l.Name)+" "+l.Version)
+						}
+						o.log(scanID, fmt.Sprintf("jslibs: %s: identified exact framework/library version(s) from JS bundle: %s", host, strings.Join(labels, ", ")))
+					}
+				}
+
+				// (b) CVE-correlate each JS-derived version.
+				if matcher.Scope().EnableCVELookup {
+					var assetIDPtr *int64
+					if hasID {
+						assetIDPtr = &id
+					}
+					cveClient := authcrawl.HTTPClient(ctx, nil, "", "")
+					for _, l := range uniq {
+						product := jsLibDisplayName(l.Name)
+						fp := cvematch.Fingerprint{Product: product, Version: l.Version, Source: "js-bundle: " + product + " " + l.Version}
+						key := fp.Product + "@" + fp.Version
+						cveLookupsTested.mu.Lock()
+						alreadyOrFull := cveLookupsTested.tested[key] || len(cveLookupsTested.tested) >= maxCVELookupsPerScan
+						if !alreadyOrFull {
+							cveLookupsTested.tested[key] = true
+						}
+						cveLookupsTested.mu.Unlock()
+						if alreadyOrFull {
+							continue
+						}
+						for _, f := range cvematch.Lookup(ctx, cveClient, fp, "https://"+host, "", func(msg string) {
+							o.log(scanID, "cvematch: "+host+": "+msg)
+						}) {
+							o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "cvematch", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+						}
+					}
+				}
+			}
 
 			// Hand the user back the actual discovered API surface --
 			// see jsEndpointsByHost's own doc comment for the real gap
@@ -6384,6 +6685,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					for _, pageURL := range pages {
 						if ctx.Err() != nil {
 							return
+						}
+						// Never run the vulnerability battery against an
+						// OUT-OF-SCOPE URL, no matter which in-scope host it was
+						// filed under. A crawl that follows an OAuth/SSO redirect
+						// off-site (confirmed live, salesflare.com: the login
+						// flow redirects to github.com/login/oauth/authorize, and
+						// every hidden-param-discovery variant of that third-party
+						// page got filed under the originating in-scope host) must
+						// never have injection payloads (SSRF/SQLi/XSS/...) sent to
+						// that third party, and testing hundreds of such variants
+						// also makes the phase run effectively forever. The host-
+						// level scope check that admits pages elsewhere can't catch
+						// this -- the OWNING host is in scope -- so this per-URL
+						// gate on the page's ACTUAL hostname is the backstop.
+						if !inScopeURL(matcher, pageURL) {
+							continue
 						}
 						if completedFormCheckPages[pageURL] {
 							continue
@@ -7019,6 +7336,37 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 
 						addExtraTargets(formQueryURLs(pageURL, body)...)
 
+						// CSV / spreadsheet formula injection: a query parameter
+						// or form field reflected un-neutralised into a CSV/
+						// spreadsheet export response. FP-safe by design -- needs
+						// a real spreadsheet Content-Type AND the formula trigger
+						// still intact (see csvinjection's own doc comment). Not
+						// gated on a scope flag -- read-only, same risk class as
+						// the always-on blindsqli/nosqli checks above.
+						if o.runCheck(scanID, p.host, pageURL, "csvinjection", completedChecks) {
+							csvLog := func(msg string) { o.log(scanID, "csvinjection: "+p.host+": "+msg) }
+							for _, f := range csvinjection.TestURL(ctx, formClient, pageURL, csvLog) {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "csvinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+							for _, form := range htmlform.Parse(body) {
+								for _, f := range csvinjection.TestForm(ctx, formClient, pageURL, form, csvLog) {
+									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "csvinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+								}
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "csvinjection", completedChecks)
+						}
+
+						// Client-side prototype pollution: does the page's own JS
+						// merge a crafted URL query/fragment into Object.prototype?
+						// Confirmed in a real headless browser (see clientproto),
+						// so it only runs when the verifier launched. Read-only.
+						if xssVerify != nil && o.runCheck(scanID, p.host, pageURL, "clientproto", completedChecks) {
+							for _, f := range clientproto.Test(ctx, xssVerify, pageURL, func(msg string) { o.log(scanID, "clientproto: "+p.host+": "+msg) }) {
+								o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "clientproto", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, "", f.Screenshot)
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "clientproto", completedChecks)
+						}
+
 						if authScope.EnableStoredXSSTest && o.runCheck(scanID, p.host, pageURL, "storedxss", completedChecks) {
 							for _, form := range htmlform.Parse(body) {
 								if len(form.Inputs) == 0 {
@@ -7486,10 +7834,30 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						// itself -- that's the dedicated brute-force
 						// module's job) -- see ratelimitcheck's own package
 						// doc comment. Bounded, polite burst only.
+						// Two documented endpoints that differ ONLY in their
+						// declared param set resolve to the same method+URL, and
+						// ratelimitcheck sends a fixed burst to that URL (it never
+						// varies the request by param) -- so without deduping on
+						// the resolved request here, each param-variant yields a
+						// byte-identical "no rate limiting" finding AND its own
+						// 10-request burst. Found live (edutech.zone, 2026-11-04):
+						// 8 param-variants of one POST endpoint produced 8
+						// identical findings and 80 requests instead of 10.
+						// DedupeEndpoints deliberately keeps param-variants
+						// distinct (the param-fuzzing checks above genuinely need
+						// them), so this method+URL dedup is local to this check.
+						rlSeen := map[string]bool{}
 						o.log(scanID, fmt.Sprintf("ratelimitcheck: %s: testing %d documented endpoint(s) for rate-limit/anti-automation absence", p.host, len(eps)))
 						for _, ep := range eps {
 							if ctx.Err() != nil {
 								break
+							}
+							if rlURL, rerr := apischema.ResolveURL(apiBaseURL, ep); rerr == nil {
+								rlKey := strings.ToUpper(strings.TrimSpace(ep.Method)) + " " + rlURL
+								if rlSeen[rlKey] {
+									continue
+								}
+								rlSeen[rlKey] = true
 							}
 							findings := ratelimitcheck.TestAPIEndpoint(ctx, formClient, apiBaseURL, ep, func(msg string) {
 								o.log(scanID, "ratelimitcheck: "+p.host+": "+msg)
@@ -8646,6 +9014,9 @@ type ipGroup struct {
 type wwwSkip struct {
 	www  string
 	apex string
+	// keptWWW: the apex was the one dropped (it has no DNS address
+	// while www does) -- only ever set by dedupeWWWApex.
+	keptWWW bool
 }
 
 // dedupeWWWForPortScan drops "www.X" from the port-scan host set when
@@ -8918,15 +9289,38 @@ func combineAutoSqlmapDescription(originalDescription, sqlmapDescription string)
 	return originalDescription + "\n\nsqlmap hand-to-hand exploitation: " + sqlmapDescription
 }
 
-func dedupeWWWApex(hosts []string) (out []string, skipped []wwwSkip) {
+// resolves (may be nil = assume everything resolves) decides WHICH half
+// of a pair survives: the apex by default, but if the apex has no
+// A/AAAA record at all while its www alias does, the www alias is kept
+// and the apex dropped instead. Found live (citytechinnsg.com,
+// 2026-11-03): the apex returned only an SOA (no address) while
+// www.citytechinnsg.com CNAMEd to a live AWS ELB -- blindly keeping the
+// apex dropped the ONLY live host and the whole scan ran against
+// nothing. If neither half resolves (e.g. a proxy-only environment
+// where local DNS is useless) the original apex-wins rule applies.
+func dedupeWWWApex(hosts []string, resolves func(host string) bool) (out []string, skipped []wwwSkip) {
 	present := make(map[string]bool, len(hosts))
 	for _, h := range hosts {
 		present[strings.ToLower(h)] = true
 	}
+	// Decide per pair which side to drop (lowercased hostname -> drop).
+	drop := map[string]bool{}
 	for _, h := range hosts {
 		lower := strings.ToLower(h)
-		if apex, ok := strings.CutPrefix(lower, "www."); ok && present[apex] {
+		apex, ok := strings.CutPrefix(lower, "www.")
+		if !ok || !present[apex] {
+			continue
+		}
+		if resolves != nil && !resolves(apex) && resolves(lower) {
+			drop[apex] = true
+			skipped = append(skipped, wwwSkip{www: h, apex: apex, keptWWW: true})
+		} else {
+			drop[lower] = true
 			skipped = append(skipped, wwwSkip{www: h, apex: apex})
+		}
+	}
+	for _, h := range hosts {
+		if drop[strings.ToLower(h)] {
 			continue
 		}
 		out = append(out, h)
@@ -9956,6 +10350,24 @@ func singlePageActuatorBase(singlePageURL string) (string, bool) {
 		return base, true
 	}
 	return "", false
+}
+
+// inScopeURL reports whether rawURL's own host is admitted by the scan's
+// scope matcher. Used wherever a URL could point at a THIRD-PARTY host --
+// a captured OAuth/SSO request the login flow made, a JS-referenced API
+// endpoint on someone else's CDN -- that must never be fed into the
+// per-page test battery (which would send injection payloads to an
+// unauthorized domain) even though the in-scope host it was discovered
+// under is itself allowed. Found live (salesflare.com): the login flow
+// redirects to github.com/login/oauth/authorize, whose captured request
+// and every hidden-param variant got filed under the in-scope originating
+// host and then SSRF/SQLi-tested against github.com.
+func inScopeURL(matcher *scope.Matcher, rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	return matcher.Allowed(strings.ToLower(u.Hostname()))
 }
 
 func pageBelongsToHost(matcher *scope.Matcher, pageURL, host string) bool {

@@ -364,3 +364,22 @@ func TestNewSensitivePathValidators(t *testing.T) {
 		}
 	})
 }
+
+func TestLaravelFrameworkVersion(t *testing.T) {
+	lock := `{"packages":[{"name":"psr/log","version":"3.0.0"},{"name":"laravel/framework","version":"v11.9.2"},{"name":"symfony/console","version":"v7.1.1"}]}`
+	if v := LaravelFrameworkVersion("https://x/composer.lock", lock); v != "11.9.2" {
+		t.Errorf("composer.lock: got %q want 11.9.2", v)
+	}
+	// composer.json carries only a constraint -> deliberately not used.
+	if v := LaravelFrameworkVersion("https://x/composer.json", `{"require":{"laravel/framework":"^11.0"}}`); v != "" {
+		t.Errorf("composer.json: got %q want empty", v)
+	}
+	// No laravel/framework package -> empty.
+	if v := LaravelFrameworkVersion("https://x/composer.lock", `{"packages":[{"name":"psr/log","version":"3.0.0"}]}`); v != "" {
+		t.Errorf("no-laravel: got %q want empty", v)
+	}
+	// Malformed body -> empty, never panics.
+	if v := LaravelFrameworkVersion("https://x/composer.lock", `not json`); v != "" {
+		t.Errorf("malformed: got %q want empty", v)
+	}
+}

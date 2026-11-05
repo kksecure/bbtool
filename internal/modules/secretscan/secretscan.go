@@ -214,6 +214,40 @@ func looksSelfReferential(name, value string) bool {
 // would also reject real, legitimately-punctuated secret values.
 var secretCodeSyntaxRe = regexp.MustCompile(`[(){}\[\];,<>]`)
 
+// jsTypeOrSchemaWordRe matches a value that is EXACTLY a JavaScript/
+// TypeScript type keyword or a primitive/schema type name -- the kind of
+// string literal that appears constantly as a plain field-TYPE descriptor
+// in validation/schema/prop code (`promptTokens: "number"`,
+// `kind: "string"`, `format: "date-time"`), never a credential. Found
+// live (edutech.zone, 2026-11-05): `promptTokens = "number"` flagged as a
+// "possible hardcoded secret" purely because the identifier contains
+// "token" -- the value "number" is obviously a type label, not a secret.
+// Deliberately a closed, well-known enum (not the credential-ish hint
+// words), so it can never mask a real token/key/password value.
+var jsTypeOrSchemaWordRe = regexp.MustCompile(`(?i)^(?:number|string|boolean|bool|object|function|symbol|bigint|undefined|void|any|unknown|never|array|date|datetime|date-time|timestamp|integer|int|long|float|double|decimal|json|text|email|url|uri|uuid|enum|map|set|list|null|true|false)$`)
+
+// isNameFragment reports whether value, normalized, is a substring of
+// name, normalized -- i.e. the value is just a piece of its own
+// identifier's name (e.g. `SCRIPT_TOKEN_PROP = "scriptToken"`), a self-
+// referential label/key-name reference, never a random secret. Found
+// live (edutech.zone, 2026-11-05). This generalizes looksSelfReferential
+// (which only catches an EXACT echo) to the common "value restates part
+// of its own name" shape. Only the value-in-name direction is checked
+// (never name-in-value), so a real secret that legitimately BEGINS with a
+// hint word -- e.g. a `sessionToken` holding "token_live_ab12..." -- is
+// still reported; a random secret can never itself be a substring of its
+// own (short) variable name.
+func isNameFragment(name, value string) bool {
+	norm := func(s string) string {
+		return strings.NewReplacer("_", "", "-", "", "$", "").Replace(strings.ToLower(s))
+	}
+	nv := norm(value)
+	if len(nv) < 4 {
+		return false
+	}
+	return strings.Contains(norm(name), nv)
+}
+
 func looksLikeRandomSecretValue(name, value string) bool {
 	v := strings.TrimSpace(value)
 	if v == "" || strings.ContainsAny(v, " \t\n") {
@@ -230,6 +264,12 @@ func looksLikeRandomSecretValue(name, value string) bool {
 	}
 	if looksSelfReferential(name, v) {
 		return false // the value is just the identifier's own name echoed back
+	}
+	if jsTypeOrSchemaWordRe.MatchString(v) {
+		return false // a JS/TS type keyword or schema field-type name (e.g. "number"), not a credential
+	}
+	if isNameFragment(name, v) {
+		return false // the value is just a fragment of its own identifier's name -- a label, not a secret
 	}
 	return true
 }
