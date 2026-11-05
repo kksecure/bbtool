@@ -5981,6 +5981,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						apiEndpoints.mu.Lock()
 						eps := apischema.DedupeEndpoints(apiEndpoints.items)
 						apiEndpoints.mu.Unlock()
+						eps = inScopeEndpoints(matcher, apiBaseURL, eps) // never test a third-party/out-of-scope endpoint
 						if len(eps) > 0 {
 							var apibolaSessions []apibola.RoleSession
 							for _, s := range sessions {
@@ -7576,6 +7577,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					apiEndpoints.mu.Lock()
 					eps := apischema.DedupeEndpoints(apiEndpoints.items)
 					apiEndpoints.mu.Unlock()
+					eps = inScopeEndpoints(matcher, apiBaseURL, eps) // never test a third-party/out-of-scope endpoint
 
 					if authScope.EnableMassAssignmentTest {
 						if len(eps) > 0 {
@@ -8383,6 +8385,9 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					if ctx.Err() != nil {
 						return
 					}
+					if !inScopeURL(matcher, pageURL) {
+						continue // never fetch/test an out-of-scope URL (e.g. a third-party OAuth host filed under an in-scope host) -- same scope backstop as the vuln loop
+					}
 					// See clientForPage's own doc comment for why.
 					uploadClient := clientForPage(ctx, uploadClient, loginURL, pageURL)
 					respBody, _, fetchErr := fetchPageBody(ctx, uploadClient, pageURL)
@@ -8520,6 +8525,9 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				for _, pageURL := range pages {
 					if ctx.Err() != nil {
 						return
+					}
+					if !inScopeURL(matcher, pageURL) {
+						continue // never fetch/test an out-of-scope URL (e.g. a third-party OAuth host filed under an in-scope host) -- same scope backstop as the vuln loop
 					}
 					// See clientForPage's own doc comment for why.
 					pageClient := clientForPage(ctx, regClient, loginURL, pageURL)
@@ -10381,6 +10389,24 @@ func inScopeURL(matcher *scope.Matcher, rawURL string) bool {
 		return false
 	}
 	return matcher.Allowed(strings.ToLower(u.Hostname()))
+}
+
+// inScopeEndpoints drops any documented API endpoint whose RESOLVED URL
+// points at an out-of-scope host. The eps list can pick up absolute
+// third-party URLs (a JS-referenced endpoint on a CDN, a captured OAuth
+// call to an SSO provider), and the documented-endpoint battery
+// (massassign/nosqli/apibola/ratelimit/errordisclosure/...) must never
+// send test traffic there -- same backstop as inScopeURL, applied once to
+// the shared eps list so every consumer inherits it. An endpoint whose URL
+// can't be resolved at all is dropped too (it can't be tested anyway).
+func inScopeEndpoints(matcher *scope.Matcher, apiBaseURL string, eps []apischema.Endpoint) []apischema.Endpoint {
+	var out []apischema.Endpoint
+	for _, ep := range eps {
+		if u, err := apischema.ResolveURL(apiBaseURL, ep); err == nil && inScopeURL(matcher, u) {
+			out = append(out, ep)
+		}
+	}
+	return out
 }
 
 func pageBelongsToHost(matcher *scope.Matcher, pageURL, host string) bool {
