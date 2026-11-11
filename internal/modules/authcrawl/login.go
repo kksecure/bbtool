@@ -240,7 +240,20 @@ func Launch(ctx context.Context, maxTabs int, forceVisible bool) (*Browser, erro
 	// deterministically via Browser.Close() and propagate ctx
 	// cancellation, so the extra babysitter isn't needed for normal
 	// operation.
-	l := browserlaunch.New().Headless(!showWindow).Leakless(false)
+	// Headless mode selection: the NEW headless (--headless=new) runs a
+	// near-complete Chrome instead of the old stripped-down headless
+	// shell, exposing far fewer of the fingerprint signals Cloudflare
+	// Turnstile and similar bot-detection read (real WebGL, a full
+	// window.chrome, proper navigator surfaces) -- the practical
+	// difference between a managed Turnstile challenge auto-verifying and
+	// refusing an automated login outright (confirmed live: arken.legal's
+	// login sits behind Turnstile and old headless never got past it).
+	l := browserlaunch.New().Leakless(false)
+	if showWindow {
+		l = l.Headless(false)
+	} else {
+		l = l.HeadlessNew(true)
+	}
 	if bin, ok := launcher.LookPath(); ok {
 		// Prefer an already-installed Chrome/Edge/Chromium over go-rod's
 		// own auto-download: on a machine with no browser cached yet
@@ -345,23 +358,67 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 	}
 	autoDismissDialogs(page)
 	autoDismissFileChoosers(page)
-	hideWebdriverFlag(page)
+	applyStealth(page)
 	return page, func() {
 		_ = page.Close()
 		<-b.sem
 	}, nil
 }
 
-// hideWebdriverFlag patches navigator.webdriver back to undefined on
-// every document this page ever loads -- CDP-controlled Chrome sets it
-// true by default, and it's one of the most common signals a bot-
-// detection/WAF check reads before deciding whether to serve a
-// challenge instead of the real page. Best-effort: a failure here
-// leaves the page working normally, just as fingerprintable as before,
-// never a reason to fail the whole crawl.
-func hideWebdriverFlag(page *rod.Page) {
-	_, _ = page.EvalOnNewDocument(`Object.defineProperty(navigator, 'webdriver', {get: () => undefined})`)
+// applyStealth masks the signals a bot-detection engine or WAF
+// (Cloudflare Turnstile in particular) reads to decide whether to serve a
+// challenge instead of the real page -- applied to every document this
+// page loads, BEFORE the page's own scripts run (EvalOnNewDocument).
+// CDP-controlled Chrome leaks several of these by default: navigator.
+// webdriver=true, no window.chrome object, an empty navigator.plugins
+// list, and a "Google SwiftShader" WebGL renderer under --disable-gpu.
+// Each is individually enough for a managed Turnstile challenge to refuse
+// an automated login (confirmed live, arken.legal: old headless with only
+// the webdriver patch never cleared Turnstile at all). Paired with the
+// new-headless launch above, this is what gives the managed challenge a
+// real chance to auto-verify.
+//
+// Best-effort and defensive: every patch is wrapped so a non-configurable
+// property on some Chrome build can't throw and leave the page broken --
+// a failure just leaves that one signal as before, never a reason to fail
+// the crawl.
+func applyStealth(page *rod.Page) {
+	_, _ = page.EvalOnNewDocument(stealthJS)
 }
+
+// stealthJS is the anti-fingerprint patch applyStealth injects. Kept as a
+// self-invoking function so it runs once per new document with no globals
+// leaked, each individual patch guarded by its own try/catch.
+const stealthJS = `(() => {
+  const def = (obj, prop, val) => { try { Object.defineProperty(obj, prop, {get: () => val, configurable: true}); } catch (e) {} };
+  def(navigator, 'webdriver', undefined);
+  try { if (!window.chrome) window.chrome = {}; if (!window.chrome.runtime) window.chrome.runtime = {}; } catch (e) {}
+  def(navigator, 'languages', ['en-US', 'en']);
+  try { def(navigator, 'plugins', [1, 2, 3, 4, 5]); def(navigator, 'mimeTypes', [1, 2, 3]); } catch (e) {}
+  def(navigator, 'hardwareConcurrency', 8);
+  def(navigator, 'deviceMemory', 8);
+  try {
+    const q = navigator.permissions && navigator.permissions.query;
+    if (q) {
+      navigator.permissions.query = (p) => (p && p.name === 'notifications'
+        ? Promise.resolve({ state: (typeof Notification !== 'undefined' ? Notification.permission : 'default') })
+        : q(p));
+    }
+  } catch (e) {}
+  const spoofGL = (proto) => {
+    try {
+      if (!proto) return;
+      const gp = proto.getParameter;
+      proto.getParameter = function (p) {
+        if (p === 37445) return 'Intel Inc.';
+        if (p === 37446) return 'Intel Iris OpenGL Engine';
+        return gp.apply(this, arguments);
+      };
+    } catch (e) {}
+  };
+  spoofGL(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+  spoofGL(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+})()`
 
 // autoDismissDialogs makes page immediately dismiss any native JS dialog
 // (alert/confirm/prompt/beforeunload) instead of leaving it open. Found
