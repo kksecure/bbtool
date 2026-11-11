@@ -8,6 +8,29 @@ import (
 	"testing"
 )
 
+// TestSessionCookieFingerprint locks in the two properties bolacheck's
+// same-session dedupe relies on: the fingerprint is order-independent (so
+// the same jar in any cookie order collides), and an empty/identity-less
+// jar fingerprints to "" (which callers must NOT treat as a match with
+// another empty one -- two unknown identities are not "the same user").
+func TestSessionCookieFingerprint(t *testing.T) {
+	a := []*http.Cookie{{Name: "sid", Value: "abc"}, {Name: "csrf", Value: "z1"}}
+	b := []*http.Cookie{{Name: "csrf", Value: "z1"}, {Name: "sid", Value: "abc"}} // same jar, reordered
+	if fa, fb := sessionCookieFingerprint(a), sessionCookieFingerprint(b); fa != fb {
+		t.Errorf("same cookies in different order must fingerprint equal: %q vs %q", fa, fb)
+	}
+	c := []*http.Cookie{{Name: "sid", Value: "DIFFERENT"}, {Name: "csrf", Value: "z1"}}
+	if sessionCookieFingerprint(a) == sessionCookieFingerprint(c) {
+		t.Error("a different session-cookie value must change the fingerprint")
+	}
+	if got := sessionCookieFingerprint(nil); got != "" {
+		t.Errorf("no cookies must fingerprint to empty, got %q", got)
+	}
+	if got := sessionCookieFingerprint([]*http.Cookie{{Name: "", Value: "x"}}); got != "" {
+		t.Errorf("only nameless cookies must fingerprint to empty, got %q", got)
+	}
+}
+
 // TestCandidateFuzzDirectories locks in the exact gap the user found
 // manually: shop.tmtfinance.com/usa/.htaccess and .../admin/error_log
 // were both missed because CheckSensitivePaths/fuzz.Fuzz only ever

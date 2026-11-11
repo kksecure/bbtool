@@ -5887,6 +5887,18 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							role   string
 							client *http.Client
 							pages  []string
+							// fp is a stable fingerprint of this role's session
+							// cookies (sorted name=value pairs). Two roles that
+							// resolve to the SAME session -- most commonly because
+							// neither carried its own cookie and both fell back to
+							// the one host-level CookieCredential, but also if a
+							// user pastes the same account's cookie twice -- would
+							// otherwise be "cross-tested" against each other, and
+							// every owner-only page the one account can see it can
+							// trivially see again, reporting a bogus BOLA/IDOR. We
+							// dedupe on fp before cross-testing so same-vs-same is
+							// never compared.
+							fp string
 						}
 						var sessions []roleSession
 						for _, c := range creds {
@@ -5912,14 +5924,33 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							// scripted login would fail at the challenge.
 							var roleCookies []*http.Cookie
 							var rolePostLoginURL, roleLoginURL string
-							if strings.TrimSpace(c.Cookie) != "" {
-								roleCookies = authcrawl.ParseCookieText(c.Cookie)
+							// Resolve this role's session cookie. A per-role cookie
+							// on the BOLA credential wins; failing that, fall back to
+							// the host-level CookieCredential if one was supplied.
+							// The whole point of either is to skip a scripted login
+							// bbtool cannot drive (OTP/2FA, SSO, a Cloudflare-
+							// Turnstile wall): if the user already handed us an
+							// authenticated session for this host, dying at the
+							// challenge instead of using it is just a bug. Sharing
+							// the one host cookie across roles only yields a same-user
+							// comparison, but the fp-dedupe below drops that safely,
+							// so this is strictly better than failing every role.
+							roleCookieText := strings.TrimSpace(c.Cookie)
+							cookieSource := "the role's own supplied session cookie"
+							if roleCookieText == "" {
+								if cc, ok := authScope.CookieCredentialFor(host); ok && strings.TrimSpace(cc.Cookie) != "" {
+									roleCookieText = strings.TrimSpace(cc.Cookie)
+									cookieSource = "the host's session cookie (no per-role cookie was set for this role)"
+								}
+							}
+							if roleCookieText != "" {
+								roleCookies = authcrawl.ParseCookieText(roleCookieText)
 								if len(roleCookies) == 0 {
 									o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q had a session cookie with no parseable name=value pairs, skipping this role", host, c.Role))
 									hostCancel()
 									continue
 								}
-								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using the provided session cookie -- no login attempted", host, c.Role))
+								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using %s -- no login attempted", host, c.Role, cookieSource))
 							} else {
 								result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
 								if !result.Success {
@@ -5963,7 +5994,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								}
 							}
 							crawl.Pages = inScopeRolePages
-							sessions = append(sessions, roleSession{role: c.Role, client: authcrawl.HTTPClient(ctx, roleCookies, baseURL, crawl.CapturedAuthHeader), pages: crawl.Pages})
+							sessions = append(sessions, roleSession{role: c.Role, client: authcrawl.HTTPClient(ctx, roleCookies, baseURL, crawl.CapturedAuthHeader), pages: crawl.Pages, fp: sessionCookieFingerprint(roleCookies)})
 							o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q crawled %d page(s)", host, c.Role, len(crawl.Pages)))
 
 							// Feed these pages into the vulnerability scan's
@@ -5978,8 +6009,32 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							hostCancel()
 						}
 
+						// Drop roles that resolved to an identical session (same
+						// cookie fingerprint) -- keeping only the first. Without
+						// this, two roles backed by the same account would be
+						// cross-tested against each other and every page the one
+						// account can see would read back as a BOLA/IDOR "cross-
+						// account access", a pure false positive. An empty
+						// fingerprint (no identifying cookies at all) is never
+						// treated as a duplicate of another empty one.
+						if len(sessions) > 1 {
+							seenFP := map[string]string{}
+							deduped := sessions[:0:0]
+							for _, s := range sessions {
+								if s.fp != "" {
+									if firstRole, dup := seenFP[s.fp]; dup {
+										o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q resolved to the SAME authenticated session as role %q (identical session cookies) -- dropping it; real cross-account BOLA needs two genuinely different accounts", host, s.role, firstRole))
+										continue
+									}
+									seenFP[s.fp] = s.role
+								}
+								deduped = append(deduped, s)
+							}
+							sessions = deduped
+						}
+
 						if len(sessions) < 2 {
-							o.log(scanID, fmt.Sprintf("bolacheck: %s: fewer than two roles logged in successfully, skipping cross-account testing", host))
+							o.log(scanID, fmt.Sprintf("bolacheck: %s: fewer than two distinct role sessions, skipping cross-account testing", host))
 							continue
 						}
 
@@ -9293,6 +9348,31 @@ func isFrameworkStaticPath(urlOrPath string) bool {
 		}
 	}
 	return false
+}
+
+// sessionCookieFingerprint returns a stable, order-independent fingerprint
+// of a session's cookies (sorted "name=value" pairs joined by ";"). Two
+// role sessions with the same fingerprint are the same authenticated
+// session -- used by bolacheck to avoid cross-testing an account against
+// itself, which would report every page it can see as a bogus BOLA/IDOR.
+// Returns "" when there are no cookies at all, which callers must treat as
+// "unknown identity", never as a match with another empty one.
+func sessionCookieFingerprint(cookies []*http.Cookie) string {
+	if len(cookies) == 0 {
+		return ""
+	}
+	pairs := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		pairs = append(pairs, c.Name+"="+c.Value)
+	}
+	if len(pairs) == 0 {
+		return ""
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, ";")
 }
 
 func candidateFuzzDirectories(pages []string) []string {
