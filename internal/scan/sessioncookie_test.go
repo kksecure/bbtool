@@ -298,6 +298,49 @@ func TestWaitForFreshCookieOrGiveUp_TimesOutAndResumesWithStaleSession(t *testin
 	default:
 		t.Error("expected the resolve channel to be closed (releasing any paused request) after giving up")
 	}
+
+	// After giving up, the host is latched gaveUp so a later dead-session
+	// response must NOT re-arm the 15-minute wait again -- otherwise one
+	// permanently dead cookie re-pauses the whole phase every time.
+	w.mu.Lock()
+	gaveUp := w.gaveUp
+	w.mu.Unlock()
+	if !gaveUp {
+		t.Fatal("expected gaveUp to latch true after the wait timed out with no fresh cookie")
+	}
+	deadResp := &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/html"}}, Body: io.NopCloser(strings.NewReader(loginPageBody))}
+	o.handlePossibleSessionExpiry(context.Background(), scanID, nil, host, w, deadResp)
+	w.mu.Lock()
+	reArmed := w.waiting
+	w.mu.Unlock()
+	if reArmed {
+		t.Error("a dead-session response after give-up must not re-arm the wait (gaveUp must suppress it)")
+	}
+}
+
+// TestSubmitSessionCookie_ClearsGaveUp proves a freshly pasted cookie
+// un-latches gaveUp, so expiry watching is re-enabled and THIS cookie
+// dying is noticed again rather than staying permanently muted.
+func TestSubmitSessionCookie_ClearsGaveUp(t *testing.T) {
+	o, scanID := newSessionCookieTestOrchestrator(t)
+	host := "example.com"
+	client := authcrawl.HTTPClient(context.Background(), nil, "http://example.invalid", "")
+	w := &sessionWatch{client: client, baseURL: "http://example.invalid"}
+	w.gaveUp = true
+	w.resolve = make(chan struct{})
+	o.sessionWatchesMu.Lock()
+	o.sessionWatches[scanID+"|"+host] = w
+	o.sessionWatchesMu.Unlock()
+
+	if err := o.SubmitSessionCookie(scanID, host, "session=fresh123"); err != nil {
+		t.Fatalf("SubmitSessionCookie returned error: %v", err)
+	}
+	w.mu.Lock()
+	gaveUp := w.gaveUp
+	w.mu.Unlock()
+	if gaveUp {
+		t.Error("expected gaveUp cleared after a fresh cookie was submitted")
+	}
 }
 
 // TestSubmitSessionCookie_UnknownHostReturnsError proves submitting for

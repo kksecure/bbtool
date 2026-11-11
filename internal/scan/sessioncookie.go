@@ -73,6 +73,19 @@ type sessionWatch struct {
 	waiting bool          // true from the moment expiry is first detected until resolved or given up
 	resolve chan struct{} // closed to release every request currently paused on this host
 
+	// gaveUp latches true once a cookie-popup wait has timed out with no
+	// fresh cookie supplied and no auto-relogin available (a dead
+	// CookieCredential session on a login bbtool cannot automate). Once
+	// set, handlePossibleSessionExpiry stops re-arming the 15-minute wait
+	// for this host: without it, every subsequent authenticated request
+	// that still sees the same dead session would start a brand-new expiry
+	// incident and pause another full 15 minutes, so a single permanently-
+	// dead cookie stalls the whole vuln phase for hours (found live on
+	// arken.legal: 9 back-to-back 15-min pauses on one expired cookie). A
+	// human-pasted fresh cookie (SubmitSessionCookie) or a successful
+	// auto-relogin clears it, so recovery still works.
+	gaveUp bool
+
 	// lastRecoveredAt is when this host's session was last successfully
 	// fixed (auto-relogin, or a human-pasted fresh cookie) -- zero if
 	// never recovered yet. Read by handlePossibleSessionExpiry's own
@@ -210,6 +223,10 @@ func (o *Orchestrator) handlePossibleSessionExpiry(ctx context.Context, scanID s
 		w.mu.Unlock()
 		return // another concurrent request already caught this same incident
 	}
+	if w.gaveUp {
+		w.mu.Unlock()
+		return // already waited the full timeout once with no fresh cookie; don't re-pause the host for every later request (see gaveUp's doc comment)
+	}
 	// See sessionRecoveryGracePeriod's own doc comment: a "looks dead"
 	// response arriving shortly after a successful recovery is
 	// overwhelmingly likely a stale echo of the SAME incident (a
@@ -243,6 +260,7 @@ func (o *Orchestrator) resolveExpiredSessionViaRelogin(ctx context.Context, scan
 	if o.attemptAutoRelogin(ctx, scanID, host, w) {
 		w.mu.Lock()
 		w.waiting = false
+		w.gaveUp = false
 		w.lastRecoveredAt = time.Now()
 		close(w.resolve)
 		w.mu.Unlock()
@@ -349,10 +367,11 @@ func (o *Orchestrator) waitForFreshCookieOrGiveUp(ctx context.Context, scanID st
 		return // resolved in the tiny window between the select above and this lock
 	}
 	w.waiting = false
+	w.gaveUp = true
 	close(w.resolve)
 	w.mu.Unlock()
 
-	o.log(scanID, "authcrawl: "+host+": no fresh session cookie arrived, continuing with the stale session -- authenticated findings for this host may be incomplete for the rest of the scan")
+	o.log(scanID, "authcrawl: "+host+": no fresh session cookie arrived, continuing with the stale session -- authenticated checks on this host will no longer pause to wait (any that need a live session simply find nothing further) unless a fresh cookie is submitted")
 	o.persistFindingWithRequest(ctx, scanID, assetID, "authcrawl", "Continuing without a fresh session",
 		webenum.SeverityInfo,
 		"No fresh session cookie was supplied for "+host+" within "+timeout.String()+
@@ -409,6 +428,10 @@ func (o *Orchestrator) SubmitSessionCookie(scanID, host, cookieText string) erro
 		w.waiting = false
 		close(w.resolve)
 	}
+	// Clear a prior give-up so expiry watching is re-enabled for this host
+	// -- a freshly pasted cookie means we want to notice and react if THIS
+	// one dies too, not stay permanently muted from the earlier timeout.
+	w.gaveUp = false
 	w.lastRecoveredAt = time.Now()
 	w.mu.Unlock()
 
