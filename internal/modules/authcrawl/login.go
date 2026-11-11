@@ -844,6 +844,17 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		return false, "couldn't type into the password field: " + err.Error(), "", CapturedRequest{}
 	}
 
+	// A Cloudflare Turnstile challenge sitting on the login form blocks
+	// the submission until its token is produced: the form's own onSubmit
+	// reads the hidden cf-turnstile-response field, so clicking "Log in"
+	// with an unsolved widget silently does nothing and the password
+	// field never leaves -- which this module used to misreport as
+	// "credentials likely rejected" (confirmed live, 2026-11-11, a real
+	// React/Next.js login behind Turnstile). Make a best-effort attempt
+	// to clear it BEFORE submitting; a still-unsolved widget at failure
+	// time is reported honestly as a Turnstile wall, not bad credentials.
+	solveTurnstileIfPresent(page)
+
 	// Capture the real login submission off the page's own network
 	// traffic: the first non-GET/OPTIONS request to fire after
 	// submitting is, in every real case tested, the actual login API
@@ -970,6 +981,15 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		if detail != "" {
 			return false, detail, raw, reqOut
 		}
+		// Distinguish a Turnstile wall from genuinely-wrong credentials:
+		// if a Cloudflare Turnstile widget is still present and unsolved
+		// at this point, the form was never actually submitted (its
+		// onSubmit short-circuits on the missing token), so "credentials
+		// likely rejected" would send the operator chasing the wrong
+		// problem -- the credentials may be perfectly correct.
+		if present, solved := turnstileState(page); present && !solved {
+			return false, "a Cloudflare Turnstile challenge on the login page could not be solved automatically (the widget stayed unverified), so the login was never actually submitted -- this is NOT a credentials problem; re-run this host with the visible browser mode (BBTOOL_VISIBLE_BROWSER / \"Watch it happen\") so the challenge can be cleared, or supply a session cookie for this host instead", raw, reqOut
+		}
 		return false, fmt.Sprintf("login form still present after submitting and waiting up to %s -- credentials likely rejected", pageTimeout), raw, reqOut
 	}
 
@@ -979,6 +999,107 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		}
 	}
 	return true, "logged in (login form no longer present after submitting)", raw, reqOut
+}
+
+// turnstileSolveTimeout bounds how long solveTurnstileIfPresent waits,
+// after clicking a Cloudflare Turnstile widget's checkbox, for the
+// widget to emit its response token. Turnstile's own managed-challenge
+// solve (the spinner that runs after a click) routinely takes several
+// seconds; 20s covers a slow real one without letting a permanently-
+// failing challenge stall the login step indefinitely.
+const turnstileSolveTimeout = 20 * time.Second
+
+// turnstileState reports whether a Cloudflare Turnstile widget is present
+// on the page right now and whether it has already produced a response
+// token -- the hidden <input name="cf-turnstile-response"> Turnstile
+// writes into the host form on success (some integrations rename it to a
+// "*-response" suffix). Read-only and best-effort: any error is reported
+// as "not present", which simply means no Turnstile handling is
+// attempted, never a reason to fail the login.
+func turnstileState(page *rod.Page) (present, solved bool) {
+	res, err := page.Timeout(5 * time.Second).Eval(`() => {
+		const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]');
+		const container = document.querySelector('.cf-turnstile, [data-testid*="turnstile" i], [id*="turnstile" i], [class*="turnstile" i]');
+		const resp = document.querySelector('input[name="cf-turnstile-response"], input[name$="turnstile-response"], textarea[name="cf-turnstile-response"]');
+		const token = (resp && resp.value) ? resp.value : '';
+		return JSON.stringify({present: !!(iframe || container || resp), solved: token.length > 0});
+	}`)
+	if err != nil {
+		return false, false
+	}
+	var out struct {
+		Present bool `json:"present"`
+		Solved  bool `json:"solved"`
+	}
+	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
+		return false, false
+	}
+	return out.Present, out.Solved
+}
+
+// solveTurnstileIfPresent makes a best-effort attempt to clear a
+// Cloudflare Turnstile challenge on the login form before it is
+// submitted. The widget's interactive checkbox lives inside Cloudflare's
+// own cross-origin iframe that page JS can't reach into, so the click is
+// dispatched by screen coordinate (via the real browser's mouse) rather
+// than a DOM .click(): the checkbox renders on the LEFT of the widget
+// (~30px in), vertically centered -- the iframe's geometric center would
+// land in dead space on the standard (wide) widget. A managed (non-
+// interactive) widget is given a short grace period to verify on its own
+// first, since clicking mid-verification can reset it.
+//
+// Deliberately best-effort and honest: Turnstile exists specifically to
+// stop automated clients, so a challenge that decides this browser is a
+// bot (or demands a harder interactive puzzle) simply won't solve, and
+// this returns having changed nothing -- the caller then reports the
+// unsolved wall plainly rather than pretending the credentials were
+// wrong. Never fails or blocks the surrounding login beyond its own
+// bounded timeout.
+func solveTurnstileIfPresent(page *rod.Page) {
+	present, solved := turnstileState(page)
+	if !present || solved {
+		return
+	}
+	grace := time.Now().Add(3 * time.Second)
+	for time.Now().Before(grace) {
+		if _, s := turnstileState(page); s {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	iframe, err := page.Timeout(5 * time.Second).Element(`iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]`)
+	if err != nil || iframe == nil {
+		return // widget wrapped so no reachable iframe -- nothing safe to click by coordinate
+	}
+	if err := iframe.ScrollIntoView(); err != nil {
+		return
+	}
+	shape, err := iframe.Shape()
+	if err != nil || shape == nil || len(shape.Quads) == 0 {
+		return
+	}
+	box := shape.Box()
+	if box == nil || box.Width <= 0 || box.Height <= 0 {
+		return
+	}
+	offsetX := 30.0
+	if box.Width < 60 { // a compact widget -- its checkbox fills most of the width, so aim center
+		offsetX = box.Width / 2
+	}
+	if err := page.Mouse.MoveTo(proto.Point{X: box.X + offsetX, Y: box.Y + box.Height/2}); err != nil {
+		return
+	}
+	_ = page.Mouse.Click(proto.InputMouseButtonLeft, 1)
+	deadline := time.Now().Add(turnstileSolveTimeout)
+	for {
+		if _, s := turnstileState(page); s {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
 }
 
 // captureLoginRequest builds a raw HTTP/1.1 request (the same shape
