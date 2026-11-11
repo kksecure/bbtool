@@ -99,6 +99,29 @@ func TestIsAPITreePath(t *testing.T) {
 	}
 }
 
+func TestIsFrameworkStaticPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"https://arkenone.arken.legal/_next/", true},
+		{"https://arkenone.arken.legal/_next/static/chunks/x.js", true},
+		{"https://arkenone.arken.legal/_NEXT/CVS/Entries", true}, // case-insensitive
+		{"https://example.com/_nuxt/", true},
+		{"https://example.com/_astro/", true},
+		{"https://example.com/cdn-cgi/l/email-protection", true},
+		{"https://example.com/nextcloud/", false}, // substring must not match a different real dir
+		{"https://example.com/assets/app", false},
+		{"https://example.com/admin", false},
+		{"https://example.com/", false},
+	}
+	for _, c := range cases {
+		if got := isFrameworkStaticPath(c.path); got != c.want {
+			t.Errorf("isFrameworkStaticPath(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
 // TestLooksLikeAlreadyAFile_ContentNegotiatedCSS locks in the exact
 // real-world case found live (2026-09-24, 37.27.30.183):
 // "/css/style" has no extension in its URL (candidateFuzzDirectories'

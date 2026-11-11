@@ -5588,12 +5588,16 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							if dirURL == "" || dirProcessed[dirURL] || len(dirProcessed)+len(dirQueue) >= maxDiscoveredDirectories {
 								return
 							}
-							if isAPITreePath(dirURL) {
+							if isAPITreePath(dirURL) || isFrameworkStaticPath(dirURL) {
 								// Never recursed, but not silently dropped either
 								// -- dirProcessed still gets marked so a later
 								// candidateFuzzDirectories pass over the same
 								// URL doesn't keep re-evaluating (and re-
-								// logging, if that's ever added) it.
+								// logging, if that's ever added) it. isFrameworkStaticPath
+								// keeps a framework build dir (/_next/, /_nuxt/, ...)
+								// out of the recursive directory-fuzz worklist -- see
+								// frameworkStaticSegments for why fuzzing into it is
+								// pure waste that can stall a whole scan.
 								dirProcessed[dirURL] = true
 								return
 							}
@@ -9251,6 +9255,40 @@ var apiTreeSegments = map[string]bool{
 func isAPITreePath(urlOrPath string) bool {
 	for _, seg := range strings.Split(urlOrPath, "/") {
 		if apiTreeSegments[strings.ToLower(seg)] {
+			return true
+		}
+	}
+	return false
+}
+
+// frameworkStaticSegments are the build-output / static-asset directories
+// of common web frameworks and CDNs. They hold only machine-generated,
+// content-hashed, immutable build artifacts (JS/CSS chunks, fonts, images)
+// at generated paths -- never user-reachable application routes -- so
+// recursively crawling and directory-FUZZING into them is pure waste:
+// every wordlist guess under e.g. /_next/ is a guaranteed 404, and one such
+// directory can burn a scan's entire runtime on tens of thousands of
+// miss-only requests. Found live (arkenone.arken.legal, a Next.js app): the
+// recursive directory-fuzz worklist seeded /_next/ and kept fuzzing it
+// (/_next/CVS, /_next/ChangeLog, ... the whole content-discovery wordlist)
+// for over an hour, so the scan never progressed past webenum to the
+// authcrawl/bolacheck/vuln phases at all. The real assets under these dirs
+// are still fetched/recorded during normal page crawling; this only stops
+// the directory itself from being seeded as its own recursive fuzz target
+// (same treatment, and same rationale, as apiTreeSegments above).
+var frameworkStaticSegments = map[string]bool{
+	"_next":   true, // Next.js build output
+	"_nuxt":   true, // Nuxt.js
+	"_astro":  true, // Astro
+	"_svelte": true, // SvelteKit
+	"cdn-cgi": true, // Cloudflare internal (all paths are CF-managed, never app routes)
+}
+
+// isFrameworkStaticPath reports whether urlOrPath has any path segment
+// matching frameworkStaticSegments, case-insensitively.
+func isFrameworkStaticPath(urlOrPath string) bool {
+	for _, seg := range strings.Split(urlOrPath, "/") {
+		if frameworkStaticSegments[strings.ToLower(seg)] {
 			return true
 		}
 	}
