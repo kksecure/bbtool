@@ -5897,24 +5897,48 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							// at the end of each iteration (not deferred,
 							// since this is a loop body, not its own call).
 							hostCtx, hostCancel := context.WithTimeout(ctx, hostHangCircuitBreaker)
-							result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
-							if !result.Success {
-								o.log(scanID, fmt.Sprintf("bolacheck: %s: login as role %q did not succeed (%s), skipping this role", host, c.Role, result.Reason))
-								hostCancel()
-								continue
+							// A supplied per-role session cookie wins over a
+							// scripted username/password login and skips it
+							// entirely -- the same escape hatch the main authcrawl
+							// phase's CookieCredential branch gives, for exactly the
+							// logins bbtool cannot automate (OTP/2FA, SSO, a
+							// Cloudflare-Turnstile wall). Without it, a
+							// Turnstile-protected app could never have its
+							// cross-account BOLA tested at all, since every role's
+							// scripted login would fail at the challenge.
+							var roleCookies []*http.Cookie
+							var rolePostLoginURL, roleLoginURL string
+							if strings.TrimSpace(c.Cookie) != "" {
+								roleCookies = authcrawl.ParseCookieText(c.Cookie)
+								if len(roleCookies) == 0 {
+									o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q had a session cookie with no parseable name=value pairs, skipping this role", host, c.Role))
+									hostCancel()
+									continue
+								}
+								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using the provided session cookie -- no login attempted", host, c.Role))
+							} else {
+								result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
+								if !result.Success {
+									o.log(scanID, fmt.Sprintf("bolacheck: %s: login as role %q did not succeed (%s), skipping this role", host, c.Role, result.Reason))
+									hostCancel()
+									continue
+								}
+								roleCookies = result.Cookies
+								rolePostLoginURL = result.PostLoginURL
+								roleLoginURL = result.LoginURL
 							}
 							var roleExtraSeeds []string
-							if result.PostLoginURL != "" {
-								roleExtraSeeds = []string{result.PostLoginURL}
+							if rolePostLoginURL != "" {
+								roleExtraSeeds = []string{rolePostLoginURL}
 							}
-							crawl := browser.Crawl(hostCtx, baseURL, maxAuthCrawlPages, result.Cookies, func(pageURL string) {
+							crawl := browser.Crawl(hostCtx, baseURL, maxAuthCrawlPages, roleCookies, func(pageURL string) {
 								o.log(scanID, fmt.Sprintf("bolacheck: %s (role %s): crawling %s", host, c.Role, pageURL))
 							}, func(livePage *rod.Page, loadedURL string) {
 								// Same JS-rendered-form-to-nuclei-target wiring as the
 								// main crawl above -- a BOLA-role login often reaches
 								// pages the public/main-credential crawl never does.
 								addExtraTargets(formsToQueryURLs(loadedURL, authcrawl.RenderedForms(livePage))...)
-							}, authcrawl.ReloginCredentials{Username: c.Username, Password: c.Password, LoginURL: result.LoginURL}, authcrawl.CrawlResumeState{}, roleExtraSeeds...)
+							}, authcrawl.ReloginCredentials{Username: c.Username, Password: c.Password, LoginURL: roleLoginURL}, authcrawl.CrawlResumeState{}, roleExtraSeeds...)
 							// Same scope check mergeCrawlResult applies to every
 							// OTHER crawl's result -- this role-login crawl manages
 							// its own page list outside hostPages entirely, so it
@@ -5935,7 +5959,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								}
 							}
 							crawl.Pages = inScopeRolePages
-							sessions = append(sessions, roleSession{role: c.Role, client: authcrawl.HTTPClient(ctx, result.Cookies, baseURL, crawl.CapturedAuthHeader), pages: crawl.Pages})
+							sessions = append(sessions, roleSession{role: c.Role, client: authcrawl.HTTPClient(ctx, roleCookies, baseURL, crawl.CapturedAuthHeader), pages: crawl.Pages})
 							o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q crawled %d page(s)", host, c.Role, len(crawl.Pages)))
 
 							// Feed these pages into the vulnerability scan's

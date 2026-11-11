@@ -1492,8 +1492,20 @@ func ParseCookieText(raw string) []*http.Cookie {
 		if line == "" {
 			continue
 		}
-		if idx := strings.IndexByte(line, ':'); idx != -1 && strings.EqualFold(strings.TrimSpace(line[:idx]), "cookie") {
-			line = strings.TrimSpace(line[idx+1:])
+		if idx := strings.IndexByte(line, ':'); idx != -1 {
+			// Strip a leading "Cookie:" (request header) OR "Set-Cookie:"
+			// (response header) label. Both are common copy sources -- the
+			// trailing Set-Cookie attributes (Path/Expires/HttpOnly/
+			// SameSite) that ride along are already dropped below via
+			// cookieAttributeNames; without stripping the "Set-Cookie"
+			// label too, the first real cookie's NAME would wrongly absorb
+			// it ("Set-Cookie: next-auth.session-token"), so the session
+			// cookie is never actually sent. The IndexByte finds the label
+			// colon, not one inside an Expires date, since the label is
+			// always first on the line.
+			if lbl := strings.TrimSpace(line[:idx]); strings.EqualFold(lbl, "cookie") || strings.EqualFold(lbl, "set-cookie") {
+				line = strings.TrimSpace(line[idx+1:])
+			}
 		}
 		// first marks the one pair per LINE that's the real cookie in a
 		// Set-Cookie response-header-style paste -- every pair after it

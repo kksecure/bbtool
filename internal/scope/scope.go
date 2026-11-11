@@ -434,6 +434,16 @@ type BOLACredential struct {
 	Role     string `json:"role"`
 	Username string `json:"username"`
 	Password string `json:"password"`
+	// Cookie, when set, is a raw pasted session cookie for this role --
+	// used in place of the scripted username/password login (same accepted
+	// shapes as CookieCredential.Cookie / authcrawl.ParseCookieText). It
+	// exists for the same reason CookieCredential does: a role whose login
+	// bbtool cannot automate (OTP/2FA, SSO, a Cloudflare-Turnstile wall)
+	// can still take part in cross-account BOLA/IDOR testing by handing its
+	// already-authenticated session directly. Username/Password may still
+	// be supplied alongside it (they feed relogin on session death), but
+	// Cookie alone is enough.
+	Cookie string `json:"cookie"`
 }
 
 // AuthCredential is one host's login to try during the authcrawl phase.
