@@ -178,6 +178,8 @@ export interface CreateScanInput {
   enableSubdomainBruteforce?: boolean;
   enableAutoRegisterTest?: boolean;
   burpMCPAddr?: string;
+  captchaProvider?: string;
+  captchaKey?: string;
 }
 
 // A scan's scope_json is stored as-is server-side; parse it to read
@@ -236,6 +238,8 @@ export function scopeToRescanInput(scopeJson: string): CreateScanInput | null {
     enableSubdomainBruteforce: Boolean(parsed.enableSubdomainBruteforce),
     enableAutoRegisterTest: Boolean(parsed.enableAutoRegisterTest),
     burpMCPAddr: typeof parsed.burpMCPAddr === "string" ? parsed.burpMCPAddr : "",
+    captchaProvider: typeof parsed.captchaProvider === "string" ? parsed.captchaProvider : "",
+    captchaKey: typeof parsed.captchaKey === "string" ? parsed.captchaKey : "",
   };
 }
 

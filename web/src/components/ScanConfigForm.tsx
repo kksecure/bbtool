@@ -64,6 +64,8 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
   const [enableAutoRegisterTest, setEnableAutoRegisterTest] = useState(initial?.enableAutoRegisterTest ?? false);
   const [autoRegisterAcknowledged, setAutoRegisterAcknowledged] = useState(!!initial?.enableAutoRegisterTest);
   const [burpMCPAddr, setBurpMCPAddr] = useState(initial?.burpMCPAddr ?? "");
+  const [captchaProvider, setCaptchaProvider] = useState(initial?.captchaProvider ?? "");
+  const [captchaKey, setCaptchaKey] = useState(initial?.captchaKey ?? "");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -223,6 +225,8 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableSubdomainBruteforce,
         enableAutoRegisterTest,
         burpMCPAddr: burpMCPAddr.trim(),
+        captchaProvider: captchaProvider.trim(),
+        captchaKey: captchaKey.trim(),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -329,6 +333,38 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             placeholder="127.0.0.1:9876"
             value={burpMCPAddr}
             onChange={(e) => setBurpMCPAddr(e.target.value)}
+          />
+        </fieldset>
+
+        <fieldset>
+          <legend>CAPTCHA solving (optional)</legend>
+
+          <label htmlFor="captchaProvider">
+            CAPTCHA-solving service — lets the authenticated-crawl and BOLA logins get through a
+            Cloudflare Turnstile (or reCAPTCHA/hCaptcha) challenge sitting on the login form, which
+            browser stealth alone cannot beat on a hardened widget. The widget's token is solved via
+            the service and injected into the form exactly as a real solve. Leave blank to skip
+            (falls back to a best-effort click, then reports the wall honestly).
+          </label>
+          <select
+            id="captchaProvider"
+            value={captchaProvider}
+            onChange={(e) => setCaptchaProvider(e.target.value)}
+          >
+            <option value="">— none —</option>
+            <option value="2captcha">2Captcha</option>
+            <option value="capsolver">CapSolver</option>
+          </select>
+          <label htmlFor="captchaKey" style={{ marginTop: "0.5rem" }}>
+            API key for that service
+          </label>
+          <input
+            id="captchaKey"
+            type="password"
+            placeholder="service API key"
+            value={captchaKey}
+            onChange={(e) => setCaptchaKey(e.target.value)}
+            autoComplete="off"
           />
         </fieldset>
 

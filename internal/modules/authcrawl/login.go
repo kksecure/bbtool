@@ -39,6 +39,7 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 
 	"bbtool/internal/browserlaunch"
+	"bbtool/internal/captcha"
 	"bbtool/internal/httpproxy"
 )
 
@@ -384,6 +385,81 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 // the crawl.
 func applyStealth(page *rod.Page) {
 	_, _ = page.EvalOnNewDocument(stealthJS)
+	_, _ = page.EvalOnNewDocument(turnstileHookJS)
+}
+
+// turnstileHookJS is injected before any page script runs (EvalOnNewDocument)
+// to intercept Cloudflare's own turnstile.render call and capture the two
+// things a solving service can't recover from the DOM afterward: the
+// challenge parameters (sitekey/action/cData/chlPageData) and -- crucially
+// -- the site's own success callback. A Turnstile-gated form tracks its
+// token through that callback (it's what enables the submit button / stores
+// the token in framework state), NOT by reading the hidden input at submit
+// time, so injecting a solved token means both setting the input AND
+// invoking this captured callback exactly as a real solve would (see
+// injectTurnstileTokenJS). The wrapper still calls the original render so the
+// real widget (and its hidden response input) is created normally; it just
+// never solves on its own in an automated browser, which is the whole reason
+// a solver is needed. Entirely best-effort and self-contained: any failure
+// leaves rendering untouched.
+const turnstileHookJS = `(() => {
+  try {
+    window.__bbtoolTS = window.__bbtoolTS || { params: null, callback: null };
+    const capture = (params) => {
+      try {
+        if (!params) return;
+        window.__bbtoolTS.params = {
+          sitekey: params.sitekey || '',
+          action: params.action || '',
+          cData: params.cData || '',
+          chlPageData: params.chlPageData || ''
+        };
+        if (typeof params.callback === 'function') window.__bbtoolTS.callback = params.callback;
+      } catch (e) {}
+    };
+    const wrap = (ts) => {
+      try {
+        if (ts && typeof ts.render === 'function' && !ts.__bbtoolWrapped) {
+          const orig = ts.render.bind(ts);
+          ts.render = function (container, params) { capture(params); try { return orig(container, params); } catch (e) { return undefined; } };
+          ts.__bbtoolWrapped = true;
+        }
+      } catch (e) {}
+      return ts;
+    };
+    let _ts = window.turnstile;
+    if (_ts) wrap(_ts);
+    Object.defineProperty(window, 'turnstile', {
+      configurable: true,
+      get() { return _ts; },
+      set(v) { _ts = wrap(v); }
+    });
+  } catch (e) {}
+})()`
+
+// captchaSolver is the optional, process-wide CAPTCHA-solving provider.
+// nil (the default) means no solver is configured, and solveTurnstileIfPresent
+// falls back to its best-effort coordinate-click. Set once at startup (or
+// per scan) via ConfigureCaptcha. Guarded by captchaMu because a scan may
+// reconfigure it while crawls run concurrently.
+var (
+	captchaSolver captcha.Solver
+	captchaMu     sync.RWMutex
+)
+
+// ConfigureCaptcha installs (or clears, with nil) the CAPTCHA-solving
+// provider used to clear a Turnstile wall on a login form. Safe to call
+// while scans run.
+func ConfigureCaptcha(s captcha.Solver) {
+	captchaMu.Lock()
+	captchaSolver = s
+	captchaMu.Unlock()
+}
+
+func currentCaptchaSolver() captcha.Solver {
+	captchaMu.RLock()
+	defer captchaMu.RUnlock()
+	return captchaSolver
 }
 
 // stealthJS is the anti-fingerprint patch applyStealth injects. Kept as a
@@ -1117,6 +1193,145 @@ func solveTurnstileIfPresent(page *rod.Page) {
 	if !present || solved {
 		return
 	}
+	// Preferred path: a configured solving service. A hardened Turnstile
+	// refuses to issue a token to any automated browser, so the coordinate-
+	// click below cannot clear it -- a solver (which mints a real token out
+	// of band and hands it back for injection) is the only reliable, generic
+	// way through. Only when no solver is configured do we fall back to the
+	// best-effort click, after which the caller reports a still-unsolved wall
+	// honestly rather than as bad credentials.
+	if solver := currentCaptchaSolver(); solver != nil {
+		if solveTurnstileViaSolver(page, solver) {
+			return
+		}
+	}
+	solveTurnstileByClick(page)
+}
+
+// solveTurnstileViaSolver extracts the live widget's parameters, asks the
+// configured solver for a token, and injects it (hidden input + the site's
+// own captured callback) so the form accepts it exactly as a real solve
+// would. Returns true only when a token was obtained and injected. Honest
+// and bounded: any failure (no sitekey found, provider error/timeout,
+// injection failure) returns false so the caller falls back and ultimately
+// reports the wall truthfully.
+func solveTurnstileViaSolver(page *rod.Page, solver captcha.Solver) bool {
+	req := extractTurnstileParams(page)
+	if req.SiteKey == "" {
+		return false // can't solve a widget whose sitekey we can't read
+	}
+	ctx := page.GetContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sol, err := solver.SolveTurnstile(ctx, req)
+	if err != nil || sol.Token == "" {
+		return false
+	}
+	if !injectTurnstileToken(page, sol.Token) {
+		return false
+	}
+	// Give the page a moment to reflect the solved token (the host form's
+	// own onToken/callback may asynchronously enable its submit button).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, s := turnstileState(page); s {
+			return true
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	// The token was injected and the callback fired even if the hidden
+	// input's value isn't observable here (a renamed field); treat the
+	// injection as done -- the submit that follows is the real test.
+	return true
+}
+
+// extractTurnstileParams reads everything the solver needs about the live
+// widget: the sitekey (and, for a Cloudflare Challenge page, the
+// action/cData/chlPageData) plus the page URL. It prefers the values
+// captured from the intercepted turnstile.render call (turnstileHookJS),
+// falling back to the widget element's data-* attributes and finally to the
+// sitekey embedded in the Cloudflare challenge iframe's src.
+func extractTurnstileParams(page *rod.Page) captcha.TurnstileRequest {
+	res, err := page.Timeout(5 * time.Second).Eval(`() => {
+		const out = {sitekey:'', action:'', cData:'', chlPageData:'', pageURL: location.href};
+		try {
+			const p = window.__bbtoolTS && window.__bbtoolTS.params;
+			if (p && p.sitekey) { out.sitekey=p.sitekey; out.action=p.action||''; out.cData=p.cData||''; out.chlPageData=p.chlPageData||''; }
+		} catch (e) {}
+		if (!out.sitekey) {
+			try {
+				const el = document.querySelector('[data-sitekey]');
+				if (el) { out.sitekey = el.getAttribute('data-sitekey')||''; out.action = out.action||el.getAttribute('data-action')||''; out.cData = out.cData||el.getAttribute('data-cdata')||''; }
+			} catch (e) {}
+		}
+		if (!out.sitekey) {
+			try {
+				const ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]');
+				if (ifr && ifr.src) { const m = ifr.src.match(/0x[0-9A-Za-z_-]{10,}/); if (m) out.sitekey = m[0]; }
+			} catch (e) {}
+		}
+		return JSON.stringify(out);
+	}`)
+	if err != nil {
+		return captcha.TurnstileRequest{}
+	}
+	var out struct {
+		SiteKey     string `json:"sitekey"`
+		Action      string `json:"action"`
+		CData       string `json:"cData"`
+		ChlPageData string `json:"chlPageData"`
+		PageURL     string `json:"pageURL"`
+	}
+	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
+		return captcha.TurnstileRequest{}
+	}
+	return captcha.TurnstileRequest{
+		SiteKey:  out.SiteKey,
+		PageURL:  out.PageURL,
+		Action:   out.Action,
+		CData:    out.CData,
+		PageData: out.ChlPageData,
+	}
+}
+
+// injectTurnstileToken writes a solved token into the page the way a real
+// solve would: it sets every Turnstile response field (creating one in the
+// first form if the widget rendered none), fires input/change events, and
+// invokes the site's own callback captured by turnstileHookJS -- that
+// callback is what a Turnstile-gated form actually reads to unlock its
+// submit, so setting the hidden input alone is not enough on most real
+// forms.
+func injectTurnstileToken(page *rod.Page, token string) bool {
+	res, err := page.Timeout(5 * time.Second).Eval(`(token) => {
+		try {
+			let set = 0;
+			document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name$="turnstile-response"], textarea[name$="turnstile-response"]').forEach(el => {
+				el.value = token;
+				el.dispatchEvent(new Event('input', {bubbles:true}));
+				el.dispatchEvent(new Event('change', {bubbles:true}));
+				set++;
+			});
+			if (set === 0) {
+				const form = document.querySelector('form');
+				if (form) { const i = document.createElement('input'); i.type='hidden'; i.name='cf-turnstile-response'; i.value=token; form.appendChild(i); }
+			}
+			if (window.__bbtoolTS && typeof window.__bbtoolTS.callback === 'function') { window.__bbtoolTS.callback(token); }
+			return true;
+		} catch (e) { return false; }
+	}`, token)
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
+}
+
+// solveTurnstileByClick is the original best-effort fallback: click the
+// widget's checkbox by screen coordinate and wait briefly for it to verify
+// on its own. Only reaches a successful solve on a soft/non-interactive
+// widget that was going to pass anyway; kept for the no-solver-configured
+// case and documented as such.
+func solveTurnstileByClick(page *rod.Page) {
 	grace := time.Now().Add(3 * time.Second)
 	for time.Now().Before(grace) {
 		if _, s := turnstileState(page); s {

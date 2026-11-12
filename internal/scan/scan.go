@@ -27,6 +27,7 @@ import (
 	"bbtool/internal/correlate"
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpcheck"
+	"bbtool/internal/captcha"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/mcpclient"
 	"bbtool/internal/modules/actuator"
@@ -1017,6 +1018,21 @@ func (o *Orchestrator) run(ctx context.Context, scanID string, sc scope.Scope, r
 	defer o.clearSessionWatches(scanID)
 
 	o.setStatus(bg, scanID, store.StatusRunning, "")
+
+	// Per-scan CAPTCHA solver: if this scan supplied a provider + key, use
+	// it (overriding any server-wide BBTOOL_CAPTCHA_* default) so a login
+	// behind a Cloudflare Turnstile wall on this engagement can be solved
+	// automatically. Process-global like the other authcrawl runtime
+	// settings; applied here at run start so it's in place before the
+	// authcrawl/bolacheck logins fire.
+	if strings.TrimSpace(sc.CaptchaProvider) != "" && strings.TrimSpace(sc.CaptchaKey) != "" {
+		if solver, err := captcha.New(sc.CaptchaProvider, sc.CaptchaKey); err == nil {
+			authcrawl.ConfigureCaptcha(solver)
+			o.log(scanID, fmt.Sprintf("captcha solving enabled for this scan via %s -- a Turnstile/CAPTCHA login wall will be solved automatically", solver.Name()))
+		} else {
+			o.log(scanID, fmt.Sprintf("captcha config ignored: %v", err))
+		}
+	}
 
 	// A dead configured proxy (Burp/ZAP/mitmproxy not actually running)
 	// makes every outbound request this scan sends fail silently -- the

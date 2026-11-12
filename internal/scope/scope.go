@@ -417,6 +417,20 @@ type Scope struct {
 	// scan's target list made that cost severe enough in practice that
 	// it was removed as a scan-level option).
 	BurpMCPAddr string `json:"burpMCPAddr,omitempty"`
+
+	// CaptchaProvider and CaptchaKey optionally configure a CAPTCHA-solving
+	// service for this scan, used to clear a Cloudflare Turnstile (or
+	// reCAPTCHA/hCaptcha) challenge sitting on a login form so the
+	// authenticated-crawl and BOLA logins can actually get through -- the
+	// one thing browser stealth and a coordinate-click cannot beat on a
+	// hardened widget. CaptchaProvider is "2captcha" or "capsolver";
+	// CaptchaKey is that account's API key. Both blank (the default) means
+	// no solver for this scan -- it falls back to the server-wide
+	// BBTOOL_CAPTCHA_* default if one is set, else the best-effort click.
+	// Supplied per-scan because the account/key belongs to the operator
+	// running that engagement, not the machine.
+	CaptchaProvider string `json:"captchaProvider,omitempty"`
+	CaptchaKey      string `json:"captchaKey,omitempty"`
 }
 
 // BOLACredential is one role's login for BOLA/IDOR cross-account
