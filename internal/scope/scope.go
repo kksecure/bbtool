@@ -580,10 +580,17 @@ func (s Scope) Normalized() Scope {
 		host := normalizeHost(c.Host)
 		username := strings.TrimSpace(c.Username)
 		// Password is passed through as-is -- it's case-sensitive.
-		if host == "" || username == "" || c.Password == "" {
-			continue // an incomplete entry can't be used to log in anywhere
+		if host == "" {
+			continue
 		}
-		creds = append(creds, AuthCredential{Host: host, Username: username, Password: c.Password, LoginURL: strings.TrimSpace(c.LoginURL)})
+		// A manual-login credential needs no username/password (a human
+		// logs in by hand); only a scripted login requires both. Dropping a
+		// manual-login entry here for an empty password is exactly the bug
+		// that made "manual login" silently never fire.
+		if !c.ManualLogin && (username == "" || c.Password == "") {
+			continue // an incomplete scripted-login entry can't log in anywhere
+		}
+		creds = append(creds, AuthCredential{Host: host, Username: username, Password: c.Password, LoginURL: strings.TrimSpace(c.LoginURL), ManualLogin: c.ManualLogin})
 	}
 
 	var bolaCreds []BOLACredential
@@ -591,10 +598,19 @@ func (s Scope) Normalized() Scope {
 		host := normalizeHost(c.Host)
 		role := strings.TrimSpace(c.Role)
 		username := strings.TrimSpace(c.Username)
-		if host == "" || role == "" || username == "" || c.Password == "" {
+		cookie := strings.TrimSpace(c.Cookie)
+		if host == "" || role == "" {
 			continue
 		}
-		bolaCreds = append(bolaCreds, BOLACredential{Host: host, Role: role, Username: username, Password: c.Password})
+		// A role authenticates one of three ways: a scripted username/
+		// password, a pasted session cookie, or a manual (human) login.
+		// Only require username+password when it's neither of the others --
+		// otherwise a cookie-only or manual-login role was being dropped,
+		// along with its Cookie and ManualLogin flags.
+		if !c.ManualLogin && cookie == "" && (username == "" || c.Password == "") {
+			continue
+		}
+		bolaCreds = append(bolaCreds, BOLACredential{Host: host, Role: role, Username: username, Password: c.Password, Cookie: cookie, ManualLogin: c.ManualLogin})
 	}
 
 	var cookieCreds []CookieCredential
@@ -646,6 +662,9 @@ func (s Scope) Normalized() Scope {
 		EnableSubdomainBruteforce:   s.EnableSubdomainBruteforce,
 		EnableAutoRegisterTest:      s.EnableAutoRegisterTest,
 		BurpMCPAddr:                 burpMCPAddrOrDefault(s.BurpMCPAddr),
+		CaptchaProvider:             strings.TrimSpace(s.CaptchaProvider),
+		CaptchaKey:                  strings.TrimSpace(s.CaptchaKey),
+		ManualLoginWhenNeeded:       s.ManualLoginWhenNeeded,
 	}
 }
 

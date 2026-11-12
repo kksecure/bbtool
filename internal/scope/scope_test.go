@@ -374,3 +374,51 @@ func TestNormalizeHost_StripsPortAndTrailingDot(t *testing.T) {
 		t.Error("expected a trailing-dot credential Host to match a port-suffixed lookup host")
 	}
 }
+
+// TestNormalized_PreservesManualLoginAndCaptcha locks in the bug that made
+// manual login silently never fire: Normalized() reconstructs the scope
+// field-by-field, and it was dropping ManualLogin (both cred types),
+// BOLACredential.Cookie, and the scan-level CaptchaProvider/CaptchaKey/
+// ManualLoginWhenNeeded entirely -- plus discarding a manual-login or
+// cookie-only credential that had no username/password at all.
+func TestNormalized_PreservesManualLoginAndCaptcha(t *testing.T) {
+	in := Scope{
+		RootDomain:            "example.com",
+		CaptchaProvider:       "2captcha",
+		CaptchaKey:            "k",
+		ManualLoginWhenNeeded: true,
+		AuthCredentials: []AuthCredential{
+			{Host: "app.example.com", ManualLogin: true}, // no username/password
+		},
+		BOLACredentials: []BOLACredential{
+			{Host: "app.example.com", Role: "A", ManualLogin: true},          // manual, no creds
+			{Host: "app.example.com", Role: "B", Cookie: "session=xyz"},      // cookie-only, no creds
+			{Host: "app.example.com", Role: "C", Username: "u", Password: ""}, // genuinely incomplete -> dropped
+		},
+	}
+	out := in.Normalized()
+	if out.CaptchaProvider != "2captcha" || out.CaptchaKey != "k" || !out.ManualLoginWhenNeeded {
+		t.Errorf("scan-level captcha/manual-login fields dropped: %+v", out)
+	}
+	if len(out.AuthCredentials) != 1 || !out.AuthCredentials[0].ManualLogin {
+		t.Fatalf("manual-login AuthCredential dropped or ManualLogin lost: %+v", out.AuthCredentials)
+	}
+	if len(out.BOLACredentials) != 2 {
+		t.Fatalf("expected 2 BOLA creds kept (manual + cookie), got %d: %+v", len(out.BOLACredentials), out.BOLACredentials)
+	}
+	var roleA, roleB *BOLACredential
+	for i := range out.BOLACredentials {
+		switch out.BOLACredentials[i].Role {
+		case "A":
+			roleA = &out.BOLACredentials[i]
+		case "B":
+			roleB = &out.BOLACredentials[i]
+		}
+	}
+	if roleA == nil || !roleA.ManualLogin {
+		t.Errorf("manual-login BOLA role A lost: %+v", out.BOLACredentials)
+	}
+	if roleB == nil || roleB.Cookie != "session=xyz" {
+		t.Errorf("cookie-only BOLA role B lost its cookie: %+v", out.BOLACredentials)
+	}
+}
