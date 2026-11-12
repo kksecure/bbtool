@@ -81,8 +81,11 @@ type Solver interface {
 // Provider identifiers accepted by New and the BBTOOL_CAPTCHA_PROVIDER
 // env var.
 const (
-	Provider2Captcha = "2captcha"
+	Provider2Captcha  = "2captcha"
 	ProviderCapSolver = "capsolver"
+	// ProviderSelfHosted is the free, no-key path: a locally-run
+	// real-browser solver (EzSolver/Theyka/camoufox and their forks).
+	ProviderSelfHosted = "selfhosted"
 )
 
 // ErrNotConfigured is returned by New/FromEnv helpers' callers when no
@@ -99,16 +102,32 @@ var ErrNotConfigured = errors.New("captcha: no solver configured")
 func New(provider, key string) (Solver, error) {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	key = strings.TrimSpace(key)
-	if provider == "" || key == "" {
+	if provider == "" {
 		return nil, ErrNotConfigured
 	}
 	switch provider {
+	// --- Paid solving services: key is the API key (required). ---
 	case Provider2Captcha, "two_captcha", "twocaptcha", "rucaptcha":
+		if key == "" {
+			return nil, ErrNotConfigured
+		}
 		return &twoCaptcha{key: key, http: defaultHTTPClient()}, nil
 	case ProviderCapSolver, "cap_solver", "capsolver_io":
+		if key == "" {
+			return nil, ErrNotConfigured
+		}
 		return &capSolver{key: key, http: defaultHTTPClient()}, nil
+	// --- Free self-hosted solvers: no API key. `key` is reused as the
+	// optional base URL of the local service; blank uses that flavor's
+	// documented default local address. ---
+	case ProviderSelfHosted, "self_hosted", "local", "ezsolver", "nodriver":
+		return newSelfHosted("ezsolver", key)
+	case "theyka", "turnstile-solver", "turnstile_solver", "patchright":
+		return newSelfHosted("theyka", key)
+	case "camoufox":
+		return newSelfHosted("camoufox", key)
 	default:
-		return nil, fmt.Errorf("captcha: unknown provider %q (supported: %s, %s)", provider, Provider2Captcha, ProviderCapSolver)
+		return nil, fmt.Errorf("captcha: unknown provider %q (supported: %s, %s, %s/ezsolver/theyka/camoufox)", provider, Provider2Captcha, ProviderCapSolver, ProviderSelfHosted)
 	}
 }
 
@@ -156,6 +175,31 @@ func postJSON(ctx context.Context, c httpDoer, url string, body any, out any) er
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("captcha: provider returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("captcha: decoding provider response: %w (body: %s)", err, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
+// getJSON issues a GET and decodes the JSON response into out. Used by
+// the self-hosted Theyka-style API (GET submit + GET poll).
+func getJSON(ctx context.Context, c httpDoer, url string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return err

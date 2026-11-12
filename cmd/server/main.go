@@ -171,7 +171,7 @@ func main() {
 		authcrawl.ConfigureCaptcha(solver)
 		log.Printf("captcha solving enabled server-wide (BBTOOL_CAPTCHA_PROVIDER=%s): Turnstile/CAPTCHA login walls will be solved via that service", solver.Name())
 	} else {
-		log.Print("captcha solving disabled: set BBTOOL_CAPTCHA_PROVIDER (2captcha|capsolver) and BBTOOL_CAPTCHA_KEY to auto-solve Turnstile login walls, or supply them per-scan in the New Scan form")
+		log.Print("captcha solving disabled: set BBTOOL_CAPTCHA_PROVIDER (free: selfhosted/theyka/camoufox pointing at a local solver via BBTOOL_CAPTCHA_KEY=URL; paid: 2captcha/capsolver with BBTOOL_CAPTCHA_KEY=apikey) to auto-solve Turnstile login walls, or supply them per-scan in the New Scan form")
 	}
 
 	if err := httpproxy.Configure(os.Getenv("BBTOOL_PROXY")); err != nil {

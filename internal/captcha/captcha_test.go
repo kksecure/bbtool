@@ -15,13 +15,17 @@ import (
 type fakeDoer struct {
 	responses []string
 	bodies    []map[string]any
+	urls      []string
 	i         int
 }
 
 func (f *fakeDoer) Do(req *http.Request) (*http.Response, error) {
-	b, _ := io.ReadAll(req.Body)
+	f.urls = append(f.urls, req.URL.String())
 	var parsed map[string]any
-	_ = json.Unmarshal(b, &parsed)
+	if req.Body != nil {
+		b, _ := io.ReadAll(req.Body)
+		_ = json.Unmarshal(b, &parsed)
+	}
 	f.bodies = append(f.bodies, parsed)
 	resp := f.responses[f.i]
 	if f.i < len(f.responses)-1 {
@@ -51,8 +55,8 @@ func TestNew_UnknownAndBlank(t *testing.T) {
 
 func TestTwoCaptcha_SolveTurnstile_SendsCorrectTaskAndParsesToken(t *testing.T) {
 	f := &fakeDoer{responses: []string{
-		`{"errorId":0,"status":"ready","taskId":123456}`,                  // createTask
-		`{"errorId":0,"status":"processing"}`,                             // first poll
+		`{"errorId":0,"status":"ready","taskId":123456}`,                                  // createTask
+		`{"errorId":0,"status":"processing"}`,                                             // first poll
 		`{"errorId":0,"status":"ready","solution":{"token":"TOKENXYZ","userAgent":"UA"}}`, // second poll
 	}}
 	s := &twoCaptcha{key: "KEY", http: f}
@@ -137,5 +141,67 @@ func TestSolve_MissingSiteKeyErrors(t *testing.T) {
 	s := &twoCaptcha{key: "KEY", http: &fakeDoer{responses: []string{`{}`}}}
 	if _, err := s.SolveTurnstile(context.Background(), TurnstileRequest{PageURL: "https://x/y"}); err == nil {
 		t.Error("missing sitekey must error before any network call")
+	}
+}
+
+func TestSelfHosted_NoKeyRequired_DefaultsToLocalURL(t *testing.T) {
+	// Free self-hosted providers must configure with NO api key.
+	s, err := New("selfhosted", "")
+	if err != nil {
+		t.Fatalf("selfhosted must configure without a key: %v", err)
+	}
+	if !strings.Contains(s.Name(), "ezsolver") {
+		t.Errorf("default selfhosted flavor should be ezsolver, got %s", s.Name())
+	}
+	if th, err := New("theyka", ""); err != nil || !strings.Contains(th.Name(), "theyka") {
+		t.Errorf("theyka flavor failed: %v %v", th, err)
+	}
+}
+
+func TestSelfHosted_EzSolver_SyncSolve(t *testing.T) {
+	f := &fakeDoer{responses: []string{`{"token":"EZTOKEN","elapsed":12.5}`}}
+	s := &selfHosted{flavor: "ezsolver", base: "http://127.0.0.1:8191", http: f}
+	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sol.Token != "EZTOKEN" {
+		t.Errorf("wrong token: %q", sol.Token)
+	}
+	if !strings.HasSuffix(f.urls[0], "/solve") {
+		t.Errorf("ezsolver must POST /solve, got %s", f.urls[0])
+	}
+	if f.bodies[0]["sitekey"] != "0xK" || f.bodies[0]["siteurl"] != "https://x/login" {
+		t.Errorf("ezsolver body wrong: %+v", f.bodies[0])
+	}
+}
+
+func TestSelfHosted_EzSolver_ErrorSurfaces(t *testing.T) {
+	f := &fakeDoer{responses: []string{`{"error":"Turnstile token not obtained within 45s"}`}}
+	s := &selfHosted{flavor: "ezsolver", base: "http://127.0.0.1:8191", http: f}
+	if _, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login"}); err == nil || !strings.Contains(err.Error(), "not obtained") {
+		t.Errorf("solver error must surface, got %v", err)
+	}
+}
+
+func TestSelfHosted_Theyka_AsyncSubmitPoll(t *testing.T) {
+	f := &fakeDoer{responses: []string{
+		`{"task_id":"abc-123"}`,                      // GET /turnstile
+		`{"status":"processing"}`,                    // GET /result (not ready)
+		`{"elapsed_time":7.6,"value":"THEYKATOKEN"}`, // GET /result (ready)
+	}}
+	s := &selfHosted{flavor: "theyka", base: "http://127.0.0.1:5000", http: f}
+	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login", Action: "login"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sol.Token != "THEYKATOKEN" {
+		t.Errorf("wrong token: %q", sol.Token)
+	}
+	if !strings.Contains(f.urls[0], "/turnstile?") || !strings.Contains(f.urls[0], "sitekey=0xK") || !strings.Contains(f.urls[0], "action=login") {
+		t.Errorf("theyka submit URL wrong: %s", f.urls[0])
+	}
+	if !strings.Contains(f.urls[len(f.urls)-1], "/result?id=abc-123") {
+		t.Errorf("theyka poll URL wrong: %s", f.urls[len(f.urls)-1])
 	}
 }

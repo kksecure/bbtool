@@ -341,10 +341,20 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
 
           <label htmlFor="captchaProvider">
             CAPTCHA-solving service — lets the authenticated-crawl and BOLA logins get through a
-            Cloudflare Turnstile (or reCAPTCHA/hCaptcha) challenge sitting on the login form, which
-            browser stealth alone cannot beat on a hardened widget. The widget's token is solved via
-            the service and injected into the form exactly as a real solve. Leave blank to skip
-            (falls back to a best-effort click, then reports the wall honestly).
+            Cloudflare Turnstile challenge sitting on the login form, which browser stealth alone
+            cannot beat on a hardened widget. The widget's token is solved and injected into the form
+            exactly as a real solve. Leave blank to skip (best-effort click, then reports the wall
+            honestly).
+            <br />
+            <strong>Free (self-hosted):</strong> run a local solver once — EzSolver (<code>python
+            service.py</code>, :8191), Theyka/Turnstile-Solver (:5000), or camoufox-turnstile-solver
+            (<code>docker run …</code>, :8193) — and pick it below; the key field then holds its URL
+            (blank = that tool's default localhost port). These use a real stealth browser and clear
+            the common managed/invisible Turnstile for free; a forced-interactive widget may still
+            need a paid service.
+            <br />
+            <strong>Paid:</strong> 2Captcha / CapSolver — most reliable, ~$1–2 per 1000 solves; the
+            key field holds your API key.
           </label>
           <select
             id="captchaProvider"
@@ -352,16 +362,19 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             onChange={(e) => setCaptchaProvider(e.target.value)}
           >
             <option value="">— none —</option>
-            <option value="2captcha">2Captcha</option>
-            <option value="capsolver">CapSolver</option>
+            <option value="selfhosted">Free: EzSolver / nodriver (local)</option>
+            <option value="theyka">Free: Theyka Turnstile-Solver (local)</option>
+            <option value="camoufox">Free: camoufox-turnstile-solver (local)</option>
+            <option value="2captcha">Paid: 2Captcha</option>
+            <option value="capsolver">Paid: CapSolver</option>
           </select>
           <label htmlFor="captchaKey" style={{ marginTop: "0.5rem" }}>
-            API key for that service
+            API key (paid) — or local solver URL (free; blank = default port)
           </label>
           <input
             id="captchaKey"
             type="password"
-            placeholder="service API key"
+            placeholder="API key, or http://127.0.0.1:8191"
             value={captchaKey}
             onChange={(e) => setCaptchaKey(e.target.value)}
             autoComplete="off"
