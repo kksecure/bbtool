@@ -193,18 +193,25 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableDirectoryFuzzing,
         enableHiddenParamDiscovery,
         authCredentials: credentials
-          .filter((r) => r.host.trim() && r.username.trim() && r.password)
+          .filter((r) => r.host.trim() && (r.manualLogin || (r.username.trim() && r.password)))
           .map((r) => ({
             host: r.host.trim(),
             username: r.username.trim(),
             password: r.password,
             ...(r.loginUrl?.trim() ? { loginUrl: r.loginUrl.trim() } : {}),
+            ...(r.manualLogin ? { manualLogin: true } : {}),
           })),
         enableFileUploadTest,
         checkCDNScripts,
         bolaCredentials: bolaCredentials
-          .filter((r) => r.host.trim() && r.role.trim() && r.username.trim() && r.password)
-          .map((r) => ({ host: r.host.trim(), role: r.role.trim(), username: r.username.trim(), password: r.password })),
+          .filter((r) => r.host.trim() && r.role.trim() && (r.manualLogin || (r.username.trim() && r.password)))
+          .map((r) => ({
+            host: r.host.trim(),
+            role: r.role.trim(),
+            username: r.username.trim(),
+            password: r.password,
+            ...(r.manualLogin ? { manualLogin: true } : {}),
+          })),
         cookieCredentials: cookieCredentials
           .filter((r) => r.host.trim() && r.cookie.trim())
           .map((r) => ({ host: r.host.trim(), cookie: r.cookie.trim() })),
@@ -501,6 +508,16 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
                 Leave blank to let bbtool guess the login page (homepage, /login, /wp-login.php, /admin, ...). If
                 authcrawl can't find the real login page on this subdomain, paste its exact URL here instead.
               </p>
+              <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", margin: "0.35rem 0 0" }}>
+                <input
+                  type="checkbox"
+                  style={{ width: "auto", marginBottom: 0 }}
+                  checked={!!row.manualLogin}
+                  onChange={(e) => setCredentials((rows) => rows.map((r) => (r.key === row.key ? { ...r, manualLogin: e.target.checked } : r)))}
+                />
+                Manual login — bbtool opens a browser, <strong>you</strong> log in by hand (solve the Turnstile/OTP/SSO),
+                then it captures your session and crawls as you. Username/password above become optional.
+              </label>
             </div>
           ))}
           <button type="button" className="secondary" onClick={addCredentialRow}>
@@ -621,7 +638,8 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
           </p>
 
           {bolaCredentials.map((row) => (
-            <div key={row.key} style={{ display: "flex", gap: "0.5rem", marginBottom: "0.5rem", alignItems: "flex-start" }}>
+            <div key={row.key} style={{ marginBottom: "0.5rem" }}>
+            <div style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start" }}>
               <input
                 placeholder="app.example.com"
                 aria-label="Subdomain"
@@ -656,6 +674,17 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
               <button type="button" className="secondary" onClick={() => removeBolaRow(row.key)}>
                 Remove
               </button>
+            </div>
+            <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", margin: "0.35rem 0 0" }}>
+                <input
+                  type="checkbox"
+                  style={{ width: "auto", marginBottom: 0 }}
+                  checked={!!row.manualLogin}
+                  onChange={(e) => setBolaCredentials((rows) => rows.map((r) => (r.key === row.key ? { ...r, manualLogin: e.target.checked } : r)))}
+                />
+                Manual login — bbtool opens a browser for this role, <strong>you</strong> log in by hand, then it
+                captures that user's session for cross-account (BOLA) testing. Username/password become optional.
+              </label>
             </div>
           ))}
           <button type="button" className="secondary" onClick={addBolaRow}>

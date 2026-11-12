@@ -458,6 +458,14 @@ type BOLACredential struct {
 	// be supplied alongside it (they feed relogin on session death), but
 	// Cookie alone is enough.
 	Cookie string `json:"cookie"`
+
+	// ManualLogin, when true, makes bbtool open a visible browser and let
+	// a human log in as this role by hand (solving a Turnstile/OTP/SSO it
+	// can't automate), then capture the resulting session -- instead of a
+	// scripted username/password login or a pasted cookie. Username is
+	// still useful as a label/hint for the operator ("log in as this
+	// one"); Password/Cookie may be left blank.
+	ManualLogin bool `json:"manualLogin,omitempty"`
 }
 
 // AuthCredential is one host's login to try during the authcrawl phase.
@@ -475,6 +483,13 @@ type AuthCredential struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	LoginURL string `json:"loginUrl,omitempty"`
+
+	// ManualLogin, when true, makes bbtool open a visible browser at this
+	// host's login page and let a human log in by hand (solving a
+	// Turnstile/OTP/SSO/passkey bbtool can't automate), then capture the
+	// session and crawl authenticated from there. Username/Password become
+	// optional hints for the operator rather than something bbtool types.
+	ManualLogin bool `json:"manualLogin,omitempty"`
 }
 
 // CookieCredential is a pre-authenticated session, supplied directly as
@@ -669,6 +684,24 @@ func (s Scope) CookieCredentialFor(host string) (CookieCredential, bool) {
 		return *wildcard, true
 	}
 	return CookieCredential{}, false
+}
+
+// AnyManualLogin reports whether any auth credential or BOLA role in this
+// scope asked for a human-driven manual login. When true, the scan must
+// launch its authenticated-crawl browser VISIBLE (not headless) so the
+// operator can actually see the window and log in.
+func (s Scope) AnyManualLogin() bool {
+	for _, c := range s.AuthCredentials {
+		if c.ManualLogin {
+			return true
+		}
+	}
+	for _, c := range s.BOLACredentials {
+		if c.ManualLogin {
+			return true
+		}
+	}
+	return false
 }
 
 // Matcher is a compiled, immutable view of a Scope used to test hosts

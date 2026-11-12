@@ -134,6 +134,10 @@ export interface AuthCredential {
   // when the real login page lives somewhere that guessed list doesn't
   // cover.
   loginUrl?: string;
+  // When true, bbtool opens a visible browser and the operator logs in by
+  // hand (solving a Turnstile/OTP/SSO it can't automate); username/password
+  // become optional hints. See the New Scan form's manual-login checkbox.
+  manualLogin?: boolean;
 }
 
 export interface BOLACredential {
@@ -141,6 +145,7 @@ export interface BOLACredential {
   role: string;
   username: string;
   password: string;
+  manualLogin?: boolean;
 }
 
 export interface CookieCredential {
@@ -271,6 +276,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ host, cookie }),
     }),
+  // manualLoginDone answers the "manual login" prompt: the operator has
+  // finished logging in by hand in the browser window bbtool opened for
+  // host, so release the handoff and let the scan capture that session.
+  manualLoginDone: (scanId: string, host: string) =>
+    request<{ status: string }>(`/scans/${scanId}/manual-login-done`, {
+      method: "POST",
+      body: JSON.stringify({ host }),
+    }),
   // skipPage is the Live Activity view's per-page Skip control --
   // stops every further vulnerability check against that exact page
   // (whatever already ran stays recorded) for the rest of the scan. If
@@ -342,7 +355,7 @@ export const api = {
 };
 
 export interface ScanEvent {
-  type: "phase" | "progress" | "asset" | "finding" | "finding-update" | "log" | "done" | "sessionExpired" | "dbUnavailable" | "dbRestored";
+  type: "phase" | "progress" | "asset" | "finding" | "finding-update" | "log" | "done" | "sessionExpired" | "manualLoginRequired" | "manualLoginResolved" | "dbUnavailable" | "dbRestored";
   data: unknown;
 }
 
@@ -368,9 +381,15 @@ export interface SessionExpiredEventData {
   host: string;
 }
 
+export interface ManualLoginRequiredEventData {
+  host: string;
+  loginURL: string;
+  message: string;
+}
+
 export function subscribeToScan(id: string, onEvent: (ev: ScanEvent) => void): () => void {
   const source = new EventSource(`/api/scans/${id}/events`);
-  const types: ScanEvent["type"][] = ["phase", "progress", "asset", "finding", "finding-update", "log", "done", "sessionExpired", "dbUnavailable", "dbRestored"];
+  const types: ScanEvent["type"][] = ["phase", "progress", "asset", "finding", "finding-update", "log", "done", "sessionExpired", "manualLoginRequired", "manualLoginResolved", "dbUnavailable", "dbRestored"];
   for (const type of types) {
     source.addEventListener(type, (e) => {
       const msgEvent = e as MessageEvent<string>;

@@ -532,15 +532,23 @@ type Orchestrator struct {
 	// trip just to ask "was Skip clicked?".
 	skippedPagesMu sync.Mutex
 	skippedPages   map[string]map[string]bool
+
+	// manualLoginWaits tracks, per running scan+host, a channel that is
+	// closed when the operator presses the UI's "I've logged in" button
+	// for a manual-login handoff (see manuallogin.go). Keyed by
+	// scanID+"|"+host.
+	manualLoginMu    sync.Mutex
+	manualLoginWaits map[string]chan struct{}
 }
 
 func New(st *store.Store, hub *sse.Hub) *Orchestrator {
 	return &Orchestrator{
 		st:             st,
 		hub:            hub,
-		cancels:        make(map[string]context.CancelFunc),
-		sessionWatches: make(map[string]*sessionWatch),
-		skippedPages:   make(map[string]map[string]bool),
+		cancels:          make(map[string]context.CancelFunc),
+		sessionWatches:   make(map[string]*sessionWatch),
+		skippedPages:     make(map[string]map[string]bool),
+		manualLoginWaits: make(map[string]chan struct{}),
 	}
 }
 
@@ -4566,7 +4574,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				}
 				return false
 			}(); hasAnyAuthCredTarget {
-				b, err := authcrawl.Launch(ctx, authCrawlConcurrency, authCred.EnableVisibleBrowserDemo)
+				b, err := authcrawl.Launch(ctx, authCrawlConcurrency, authCred.EnableVisibleBrowserDemo || authCred.AnyManualLogin())
 				if err != nil {
 					o.log(scanID, "authcrawl: resume: browser launch failed, could not re-establish password-based sessions: "+err.Error())
 				} else {
@@ -4725,7 +4733,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				// bounded by authCrawlConcurrency, never one process per host)
 				// -- the actual safeguard against this turning into dozens of
 				// Chromium processes and hanging the machine.
-				browser, err := authcrawl.Launch(ctx, authCrawlConcurrency, matcher.Scope().EnableVisibleBrowserDemo)
+				browser, err := authcrawl.Launch(ctx, authCrawlConcurrency, matcher.Scope().EnableVisibleBrowserDemo || matcher.Scope().AnyManualLogin())
 				if err != nil {
 					o.systemFinding(scanID, "Browser-driven crawl unavailable",
 						fmt.Sprintf("Could not launch the headless browser used for login/crawl: %v. Pages beyond each "+
@@ -4876,8 +4884,16 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								o.watchForExpiredSession(ctx, scanID, assetIDPtr, p.host, baseURL, client)
 							}
 						case hasCred:
-							o.log(scanID, "authcrawl: checking "+baseURL+" for a login page")
-							result := browser.Login(hostCtx, baseURL, cred.Username, cred.Password, cred.LoginURL)
+							var result authcrawl.LoginResult
+							if cred.ManualLogin {
+								// Human-in-the-loop: open a visible browser and let the
+								// operator log in by hand (Turnstile/OTP/SSO), then capture
+								// that session -- see manuallogin.go.
+								result = o.runManualLogin(hostCtx, scanID, p.host, baseURL, cred.LoginURL, browser)
+							} else {
+								o.log(scanID, "authcrawl: checking "+baseURL+" for a login page")
+								result = browser.Login(hostCtx, baseURL, cred.Username, cred.Password, cred.LoginURL)
+							}
 							switch {
 							case !result.Attempted:
 								// Only reachable when no LoginURL was given at all --
@@ -5968,7 +5984,16 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								}
 								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using %s -- no login attempted", host, c.Role, cookieSource))
 							} else {
-								result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
+								var result authcrawl.LoginResult
+								if c.ManualLogin {
+									// Human-in-the-loop login for this BOLA role: open a visible
+									// browser, operator logs in as this role by hand, capture its
+									// session. Role-qualified key so two roles on one host prompt
+									// distinctly (see manuallogin.go).
+									result = o.runManualLogin(hostCtx, scanID, host+" (role "+c.Role+")", baseURL, "", browser)
+								} else {
+									result = browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
+								}
 								if !result.Success {
 									o.log(scanID, fmt.Sprintf("bolacheck: %s: login as role %q did not succeed (%s), skipping this role", host, c.Role, result.Reason))
 									hostCancel()

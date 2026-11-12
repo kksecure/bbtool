@@ -665,6 +665,129 @@ func (b *Browser) Login(ctx context.Context, baseURL, username, password, loginU
 	return result
 }
 
+// manualLoginTimeout bounds how long ManualLogin keeps a visible browser
+// open waiting for a human to finish logging in before giving up. Generous
+// -- solving a Turnstile, receiving an OTP/SMS, or completing an SSO
+// round-trip can all take a minute or two of real human time -- but
+// bounded so a walked-away operator can't hang the scan forever.
+const manualLoginTimeout = 10 * time.Minute
+
+// ManualLogin opens a VISIBLE browser at the login page and hands control
+// to a human: they log in themselves, clearing whatever bbtool cannot
+// automate (a Cloudflare Turnstile, an OTP/2FA/SMS step, an SSO redirect,
+// a passkey). It then captures the authenticated session -- cookies,
+// localStorage, and the landing URL -- straight from that browser, so the
+// rest of the scan (the authenticated crawl, every per-page vuln check,
+// BOLA cross-account testing) proceeds exactly as it would from a scripted
+// login or a pasted cookie, with none of the fragility of either.
+//
+// Completion is detected whichever way comes first: the operator pressing
+// the UI's "I've logged in" button (the done channel), or an auto-detect
+// heuristic (a new non-empty cookie appeared AND the page no longer shows
+// a password field, sustained across two polls so a mid-login flash can't
+// trigger it early). Bounded by manualLoginTimeout. onReady is invoked
+// once the window is open and sitting on the login page, so the caller can
+// tell the operator (via SSE) exactly which host to log into.
+func (b *Browser) ManualLogin(ctx context.Context, baseURL, loginURL string, onReady func(openedURL string), done <-chan struct{}) LoginResult {
+	page, release, err := b.openPage(ctx)
+	if err != nil {
+		return LoginResult{Reason: "couldn't open a browser for manual login: " + err.Error()}
+	}
+	defer release()
+
+	target := strings.TrimSpace(loginURL)
+	if target == "" {
+		target = strings.TrimSpace(baseURL)
+	}
+	if err := page.Timeout(pageTimeout).Navigate(target); err != nil {
+		return LoginResult{Attempted: true, LoginURL: target, Reason: "couldn't open the login page for manual login: " + err.Error()}
+	}
+	_ = page.Timeout(pageTimeout).WaitLoad()
+
+	preCookies := map[string]bool{}
+	for _, c := range httpCookies(page) {
+		preCookies[c.Name] = true
+	}
+	if onReady != nil {
+		onReady(currentURL(page, target))
+	}
+
+	ctx2, cancel := context.WithTimeout(ctx, manualLoginTimeout)
+	defer cancel()
+	stableHits := 0
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx2.Done():
+			return b.captureManualSession(page, target, true)
+		case <-done:
+			return b.captureManualSession(page, target, false)
+		case <-ticker.C:
+			if manualLoginLooksComplete(page, preCookies) {
+				stableHits++
+				if stableHits >= 2 {
+					return b.captureManualSession(page, target, false)
+				}
+			} else {
+				stableHits = 0
+			}
+		}
+	}
+}
+
+// captureManualSession reads the authenticated state out of the manual-
+// login browser tab. Success means we genuinely have a session to work
+// with (at least one cookie AND no password field still on screen), not
+// merely that the human clicked done -- so a premature "done" on an
+// unfinished login is reported honestly rather than carried forward as a
+// real session.
+func (b *Browser) captureManualSession(page *rod.Page, target string, timedOut bool) LoginResult {
+	cookies := httpCookies(page)
+	res := LoginResult{
+		Attempted:    true,
+		LoginURL:     target,
+		Cookies:      cookies,
+		LocalStorage: readLocalStorage(page),
+		PostLoginURL: currentURL(page, target),
+	}
+	res.Success = len(cookies) > 0 && !pageHasPasswordField(page)
+	switch {
+	case res.Success:
+		// nothing to explain -- real session captured
+	case timedOut:
+		res.Reason = "manual login timed out after " + manualLoginTimeout.String() + " with no authenticated session detected"
+	default:
+		res.Reason = "manual login ended but no authenticated session was detected (no cookie set, or the password field is still present)"
+	}
+	return res
+}
+
+// manualLoginLooksComplete is the auto-detect heuristic: a new, non-empty
+// cookie that wasn't present on the login page has appeared, and the page
+// no longer shows a password field. Deliberately conservative (both
+// signals, and the caller requires it twice in a row) so it never cuts a
+// human off mid-login; the explicit "done" button is always available
+// regardless.
+func manualLoginLooksComplete(page *rod.Page, preCookies map[string]bool) bool {
+	newCookie := false
+	for _, c := range httpCookies(page) {
+		if c.Value != "" && !preCookies[c.Name] {
+			newCookie = true
+			break
+		}
+	}
+	if !newCookie {
+		return false
+	}
+	return !pageHasPasswordField(page)
+}
+
+func pageHasPasswordField(page *rod.Page) bool {
+	has, _, err := page.Timeout(3 * time.Second).Has(`input[type="password"]`)
+	return err == nil && has
+}
+
 // discoverLoginPageLinks extracts every same-host link (a real <a
 // href>, or a JS-driven "opener" onclick/javascript: href) found on
 // the currently-loaded login page, resolved to an absolute URL against
