@@ -165,6 +165,9 @@ type createScanRequest struct {
 	EnableSubdomainBruteforce     bool                     `json:"enableSubdomainBruteforce"`
 	EnableAutoRegisterTest        bool                     `json:"enableAutoRegisterTest"`
 	BurpMCPAddr                   string                   `json:"burpMCPAddr"`
+	CaptchaProvider               string                   `json:"captchaProvider"`
+	CaptchaKey                    string                   `json:"captchaKey"`
+	ManualLoginWhenNeeded         bool                     `json:"manualLoginWhenNeeded"`
 }
 
 // toScope converts the wire request shape into a scope.Scope -- shared
@@ -202,6 +205,9 @@ func (req createScanRequest) toScope() scope.Scope {
 		EnableSubdomainBruteforce:     req.EnableSubdomainBruteforce,
 		EnableAutoRegisterTest:        req.EnableAutoRegisterTest,
 		BurpMCPAddr:                   req.BurpMCPAddr,
+		CaptchaProvider:               req.CaptchaProvider,
+		CaptchaKey:                    req.CaptchaKey,
+		ManualLoginWhenNeeded:         req.ManualLoginWhenNeeded,
 	}
 }
 
