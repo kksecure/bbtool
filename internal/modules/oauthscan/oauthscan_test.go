@@ -117,3 +117,47 @@ func TestCheckRedirectURIValidation_ProperlyValidated(t *testing.T) {
 		t.Fatalf("expected an info finding (no gap found), got %+v", findings)
 	}
 }
+
+func TestCheckOIDCConfiguration_PlainPKCEFlagged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/openid-configuration" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"issuer":"` + "http://" + r.Host + `","code_challenge_methods_supported":["plain","S256"]}`))
+	}))
+	defer srv.Close()
+
+	authURL := srv.URL + "/connect/authorize?response_type=code&client_id=abc&redirect_uri=" + srv.URL + "/cb"
+	fs := CheckOIDCConfiguration(context.Background(), srv.Client(), authURL)
+	if len(fs) != 1 || !strings.Contains(fs[0].Title, "plain") {
+		t.Fatalf("expected a PKCE-plain finding, got %+v", fs)
+	}
+	if fs[0].Severity != SeverityLow {
+		t.Errorf("expected LOW severity, got %q", fs[0].Severity)
+	}
+}
+
+func TestCheckOIDCConfiguration_S256OnlyNotFlagged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"code_challenge_methods_supported":["S256"]}`))
+	}))
+	defer srv.Close()
+	authURL := srv.URL + "/connect/authorize?response_type=code&client_id=abc"
+	if fs := CheckOIDCConfiguration(context.Background(), srv.Client(), authURL); len(fs) != 0 {
+		t.Errorf("S256-only must not be flagged, got %+v", fs)
+	}
+}
+
+func TestCheckOIDCConfiguration_NoDiscoveryNoFinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	authURL := srv.URL + "/connect/authorize?response_type=code&client_id=abc"
+	if fs := CheckOIDCConfiguration(context.Background(), srv.Client(), authURL); len(fs) != 0 {
+		t.Errorf("a 404 discovery must yield no finding, got %+v", fs)
+	}
+}

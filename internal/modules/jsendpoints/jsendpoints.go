@@ -499,6 +499,21 @@ func ExtractScripts(content, scriptURL string) []string {
 		if raw == "" {
 			continue
 		}
+		// Next.js build-manifest correction (see nextManifestChunkURL):
+		// its chunk paths are relative to /_next/, not to the manifest's
+		// own directory, so a plain base.Parse would 404 and lose every
+		// code-split chunk the manifest lists (and all the endpoints inside
+		// them). Found live (arken.legal, 2026-11-12): bbtool mined 12
+		// endpoints from the few directly-linked bundles; the full
+		// ~75-endpoint surface only showed up once every _buildManifest
+		// chunk was fetched with the correct URL.
+		if abs, ok := nextManifestChunkURL(base, raw); ok {
+			if !seen[abs] {
+				seen[abs] = true
+				out = append(out, abs)
+			}
+			continue
+		}
 		resolved, err := base.Parse(raw)
 		if err != nil {
 			continue
@@ -514,6 +529,31 @@ func ExtractScripts(content, scriptURL string) []string {
 		out = append(out, abs)
 	}
 	return out
+}
+
+// nextManifestChunkURL corrects the one URL-resolution case a generic
+// relative-path resolver gets wrong for Next.js: a chunk path inside a
+// build manifest under /_next/static/<buildId>/ (e.g.
+// "static/chunks/pages/home-abc.js") is relative to the "/_next/" root,
+// NOT to the manifest's own directory. base.Parse would turn it into
+// /_next/static/<buildId>/static/chunks/... (a 404); the real file is at
+// /_next/static/chunks/.... Only fires for a host-relative "static/..."
+// path seen from a script already under /_next/static/, so it never
+// touches ordinary bundles or other frameworks.
+func nextManifestChunkURL(base *url.URL, raw string) (string, bool) {
+	if strings.HasPrefix(raw, "/") || strings.Contains(raw, "://") {
+		return "", false
+	}
+	if !strings.HasPrefix(raw, "static/") {
+		return "", false
+	}
+	if !strings.Contains(base.Path, "/_next/static/") {
+		return "", false
+	}
+	if base.Scheme != "http" && base.Scheme != "https" {
+		return "", false
+	}
+	return base.Scheme + "://" + base.Host + "/_next/" + raw, true
 }
 
 func Extract(content, scriptURL string) []string {

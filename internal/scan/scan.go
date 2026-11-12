@@ -2283,6 +2283,19 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				for _, f := range oauthscan.CheckRedirectURIValidation(ctx, hc, authURL) {
 					o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "oauthscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 				}
+				// OIDC discovery hardening (PKCE "plain", ...), once per
+				// authorization-server host -- the discovery doc is per-host,
+				// not per-authorize-URL, so dedupe on hostname.
+				oauthTested.mu.Lock()
+				discoveryKey := "oidc-discovery|" + u.Hostname()
+				discoveryAlready := oauthTested.tested[discoveryKey]
+				oauthTested.tested[discoveryKey] = true
+				oauthTested.mu.Unlock()
+				if !discoveryAlready {
+					for _, f := range oauthscan.CheckOIDCConfiguration(ctx, hc, authURL) {
+						o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "oauthscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+					}
+				}
 			}
 		}
 	}

@@ -198,6 +198,15 @@ func TestScan_GenericSecretPattern_NoFalsePositiveOnBenignNames(t *testing.T) {
 		// fragment of its own identifier's name -- a label constant, not a
 		// secret. Generalizes the exact-echo self-referential case.
 		{"value is a fragment of its own name", `const SCRIPT_TOKEN_PROP = "scriptToken"`},
+		// Found live (arken.legal, 2026-11-12): a JS exception-name constant
+		// assigned to a "password"-named field -- a letters-only multi-word
+		// CamelCase code identifier, not a credential.
+		{"exception-name code identifier", `password = "UserNotFoundException"`},
+		{"PascalCase enum constant", `const defaultState = "PendingReviewRequired"`},
+		// Found live (arken.legal, 2026-11-12, chargebee.js): an i18n/error
+		// message key, flagged only because the identifier contains "token".
+		{"dotted i18n/error key", `captchaGenerateTokenMaxRetryOver = "error.captchaGenerateTokenMaxRetryOver"`},
+		{"namespaced message key", `const secret = "auth.login.failed"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

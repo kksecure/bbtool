@@ -475,3 +475,34 @@ func TestExtractScripts_RespectsCap(t *testing.T) {
 		t.Errorf("expected at most %d candidates, got %d", maxPerScript, len(got))
 	}
 }
+
+func TestExtractScripts_NextBuildManifestChunksResolveToNextRoot(t *testing.T) {
+	// A Next.js _buildManifest lists chunk paths relative to /_next/, not
+	// to its own directory. They must resolve to /_next/static/chunks/...,
+	// never /_next/static/<buildId>/static/chunks/... (a 404).
+	manifestURL := "https://app.example.com/_next/static/BuILDiD123/_buildManifest.js"
+	body := `self.__BUILD_MANIFEST={"/home":["static/chunks/pages/home-abc123.js"],"/settings":["static/chunks/pages/settings-def456.js"]};`
+	got := ExtractScripts(body, manifestURL)
+	want := map[string]bool{
+		"https://app.example.com/_next/static/chunks/pages/home-abc123.js":     true,
+		"https://app.example.com/_next/static/chunks/pages/settings-def456.js": true,
+	}
+	for _, u := range got {
+		if !want[u] {
+			t.Errorf("unexpected/mis-resolved chunk URL: %s", u)
+		}
+		delete(want, u)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing expected chunk URLs: %v (got %v)", want, got)
+	}
+}
+
+func TestExtractScripts_OrdinaryRelativeChunkStillResolvesNormally(t *testing.T) {
+	// A normal bundle's sibling chunk reference must still resolve against
+	// the script's own directory (the Next.js correction must not fire).
+	got := ExtractScripts(`import("./vendor-1.js")`, "https://app.example.com/assets/app.js")
+	if len(got) != 1 || got[0] != "https://app.example.com/assets/vendor-1.js" {
+		t.Errorf("ordinary relative chunk mis-resolved: %v", got)
+	}
+}

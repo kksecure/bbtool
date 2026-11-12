@@ -271,8 +271,37 @@ func looksLikeRandomSecretValue(name, value string) bool {
 	if isNameFragment(name, v) {
 		return false // the value is just a fragment of its own identifier's name -- a label, not a secret
 	}
+	if !isLikelyJWT(v) && dottedKeyPathRe.MatchString(v) {
+		return false // an i18n/message key or namespaced constant (e.g. "error.captchaGenerateTokenMaxRetryOver"), not a credential
+	}
+	if codeIdentifierValueRe.MatchString(v) {
+		return false // a letters-only multi-word CamelCase code identifier (e.g. "UserNotFoundException"), not a credential
+	}
 	return true
 }
+
+// dottedKeyPathRe matches a dotted identifier path: an i18n/message key,
+// an error/constant code, or a namespaced config key (e.g.
+// "error.captchaGenerateTokenMaxRetryOver", "auth.login.failed"). These
+// are message/constant references the app looks a string up by, never a
+// credential. Guarded by !isLikelyJWT at the call site so a real
+// three-segment JWT (which this pattern would also match) is never
+// suppressed here. Found live (arken.legal, 2026-11-12): a chargebee.js
+// constant captchaGenerateTokenMaxRetryOver = "error.captchaGenerate..."
+// flagged as a "possible hardcoded secret".
+var dottedKeyPathRe = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_$-]*(?:\.[A-Za-z_$][A-Za-z0-9_$-]*)+$`)
+
+// codeIdentifierValueRe matches a letters-only, multi-word CamelCase/
+// PascalCase code identifier -- a value with no digit and no symbol that
+// contains at least one lowercase->uppercase "hump" (e.g.
+// "UserNotFoundException", "MaxRetryOver"). That shape is a concatenated-
+// word code identifier (an exception/enum/class/constant name), never a
+// real credential: a hardcoded API key, token, or password carries entropy
+// (digits, symbols, or an opaque blob), and a single word (no hump, like
+// "Password") is left alone so a weak-but-real one still surfaces. Found
+// live (arken.legal, 2026-11-12): password = "UserNotFoundException" (a JS
+// exception-name constant) flagged as a secret.
+var codeIdentifierValueRe = regexp.MustCompile(`^[A-Za-z]*[a-z][A-Z][A-Za-z]*$`)
 
 // isLikelyJWT decodes candidate's header segment and requires it to be
 // real JSON containing an "alg" field -- a JWT's own mandatory header

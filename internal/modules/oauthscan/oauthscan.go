@@ -17,6 +17,8 @@ package oauthscan
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -163,6 +165,79 @@ func CheckRedirectURIValidation(ctx context.Context, client *http.Client, rawURL
 			"entirely, and -- if applicable -- the same origin with a different path) did not result in a redirect " +
 			"to either tampered value -- no evidence of a redirect_uri validation gap from this check.",
 		URL: u.String(),
+	}}
+}
+
+// CheckOIDCConfiguration fetches the OpenID Connect discovery document for
+// the authorization server behind authorizeURL (its
+// /.well-known/openid-configuration) and reports hardening weaknesses the
+// server itself advertises there. Currently: PKCE "plain" support.
+//
+// "plain" PKCE (code_challenge == code_verifier, no hashing) gives none of
+// PKCE's protection -- an attacker who intercepts the authorization
+// request can replay the verifier trivially -- so a server that still
+// advertises it alongside S256 lets a client (or a downgrade attacker)
+// pick the useless method. RFC 7636 says S256 MUST be used whenever the
+// client can, and modern guidance is to drop "plain" entirely. Reported
+// LOW (a configuration-hardening gap, honestly not a confirmed exploit:
+// whether it's actually reachable depends on the client, and the authorize
+// endpoint commonly validates redirect_uri before the method anyway).
+// Best-effort: any fetch/parse failure simply yields no finding.
+func CheckOIDCConfiguration(ctx context.Context, client *http.Client, authorizeURL string) []Finding {
+	u, err := url.Parse(authorizeURL)
+	if err != nil || u.Host == "" {
+		return nil
+	}
+	discovery := u.Scheme + "://" + u.Host + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discovery, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Issuer               string   `json:"issuer"`
+		CodeChallengeMethods []string `json:"code_challenge_methods_supported"`
+	}
+	if json.Unmarshal(body, &cfg) != nil {
+		return nil
+	}
+	var hasPlain, hasS256 bool
+	for _, m := range cfg.CodeChallengeMethods {
+		switch strings.ToUpper(strings.TrimSpace(m)) {
+		case "PLAIN":
+			hasPlain = true
+		case "S256":
+			hasS256 = true
+		}
+	}
+	if !hasPlain {
+		return nil
+	}
+	note := ""
+	if hasS256 {
+		note = " (S256 is also offered, so the secure method exists -- \"plain\" should simply be removed)"
+	}
+	return []Finding{{
+		Title:    "OAuth/OIDC server advertises the insecure PKCE \"plain\" challenge method",
+		Severity: SeverityLow,
+		Description: "The authorization server's OpenID Connect discovery document advertises \"plain\" in " +
+			"code_challenge_methods_supported" + note + ". With \"plain\" PKCE the code_challenge equals the " +
+			"code_verifier with no hashing, so it provides none of PKCE's protection -- anyone who can observe the " +
+			"authorization request learns the verifier and can replay it. Restrict code_challenge_methods_supported " +
+			"to \"S256\" only (RFC 7636 requires S256 whenever the client supports it).",
+		Evidence: "code_challenge_methods_supported: [" + strings.Join(cfg.CodeChallengeMethods, ", ") + "] at " + discovery,
+		URL:      discovery,
 	}}
 }
 
