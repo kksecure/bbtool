@@ -686,8 +686,11 @@ func (b *Browser) FindLoginPage(ctx context.Context, baseURL, loginURL string) (
 // open waiting for a human to finish logging in before giving up. Generous
 // -- solving a Turnstile, receiving an OTP/SMS, or completing an SSO
 // round-trip can all take a minute or two of real human time -- but
-// bounded so a walked-away operator can't hang the scan forever.
-const manualLoginTimeout = 10 * time.Minute
+// bounded so a walked-away operator can't hang the scan forever. 30
+// minutes: a human has to NOTICE the window opened (it's a second browser
+// window, often behind the one they're watching bbtool in), switch to it,
+// solve a Turnstile, and log in -- 10 minutes proved too tight in practice.
+const manualLoginTimeout = 30 * time.Minute
 
 // ManualLogin opens a VISIBLE browser at the login page and hands control
 // to a human: they log in themselves, clearing whatever bbtool cannot
@@ -705,6 +708,15 @@ const manualLoginTimeout = 10 * time.Minute
 // trigger it early). Bounded by manualLoginTimeout. onReady is invoked
 // once the window is open and sitting on the login page, so the caller can
 // tell the operator (via SSE) exactly which host to log into.
+// bringToForeground focuses the manual-login tab and its browser window so
+// the operator sees it pop up rather than finding it (if at all) behind
+// their other windows. page.Activate issues CDP Target.activateTarget,
+// which focuses the target's window. Best-effort: any failure is ignored.
+func bringToForeground(page *rod.Page) {
+	defer func() { _ = recover() }()
+	_, _ = page.Activate()
+}
+
 func (b *Browser) ManualLogin(ctx context.Context, baseURL, loginURL string, onReady func(openedURL string), done <-chan struct{}) LoginResult {
 	page, release, err := b.openPage(ctx)
 	if err != nil {
@@ -720,6 +732,12 @@ func (b *Browser) ManualLogin(ctx context.Context, baseURL, loginURL string, onR
 		return LoginResult{Attempted: true, LoginURL: target, Reason: "couldn't open the login page for manual login: " + err.Error()}
 	}
 	_ = page.Timeout(pageTimeout).WaitLoad()
+	// Bring this tab (and its browser window) to the foreground so the
+	// operator actually SEES it -- the manual-login window is a second
+	// browser window that otherwise opens behind whatever they're looking
+	// at, which is exactly why a timed-out login looked like "no browser
+	// ever opened". Activate focuses the target via CDP; best-effort.
+	bringToForeground(page)
 
 	preCookies := map[string]bool{}
 	for _, c := range httpCookies(page) {
