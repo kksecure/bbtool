@@ -347,6 +347,22 @@ func (b *Browser) Close() {
 // opens a new blank tab, and returns it with a release function that
 // must always be called (closes the tab, frees the slot).
 func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
+	return b.openPageOpt(ctx, true)
+}
+
+// openPageManual opens a page for a HUMAN manual login: it keeps the
+// anti-fingerprint stealth (so Turnstile still treats the browser as a
+// real one and renders normally) but SKIPS the turnstile.render hook. That
+// hook exists only to capture a widget's params for an automated solve;
+// for a human solving the widget by hand it's pure risk -- overriding
+// turnstile.render can stop the real widget from rendering at all, which
+// showed up live as "the Cloudflare captcha never loaded" in the manual-
+// login window.
+func (b *Browser) openPageManual(ctx context.Context) (*rod.Page, func(), error) {
+	return b.openPageOpt(ctx, false)
+}
+
+func (b *Browser) openPageOpt(ctx context.Context, turnstileHook bool) (*rod.Page, func(), error) {
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -359,7 +375,7 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 	}
 	autoDismissDialogs(page)
 	autoDismissFileChoosers(page)
-	applyStealth(page)
+	applyStealthOpt(page, turnstileHook)
 	return page, func() {
 		_ = page.Close()
 		<-b.sem
@@ -384,8 +400,18 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 // a failure just leaves that one signal as before, never a reason to fail
 // the crawl.
 func applyStealth(page *rod.Page) {
+	applyStealthOpt(page, true)
+}
+
+// applyStealthOpt applies the anti-fingerprint stealth, optionally with the
+// turnstile.render hook. The hook is wanted for automated solving (it
+// captures the widget's params) but must be OFF for a human manual login,
+// where overriding turnstile.render can stop the real widget rendering.
+func applyStealthOpt(page *rod.Page, turnstileHook bool) {
 	_, _ = page.EvalOnNewDocument(stealthJS)
-	_, _ = page.EvalOnNewDocument(turnstileHookJS)
+	if turnstileHook {
+		_, _ = page.EvalOnNewDocument(turnstileHookJS)
+	}
 }
 
 // turnstileHookJS is injected before any page script runs (EvalOnNewDocument)
@@ -718,7 +744,22 @@ func bringToForeground(page *rod.Page) {
 }
 
 func (b *Browser) ManualLogin(ctx context.Context, baseURL, loginURL string, onReady func(openedURL string), done <-chan struct{}) LoginResult {
-	page, release, err := b.openPage(ctx)
+	// A DEDICATED, isolated browser just for the human handoff. The shared
+	// crawl/test browser is busy navigating pages and injecting domxss/XSS
+	// payloads; running the human login in it meant the login page (and its
+	// Turnstile) was being hammered by that automated testing while the
+	// person was trying to log in -- "why is it running XSS on my login
+	// page?". A fresh browser with only this one tab gives the operator a
+	// clean, untouched window; it's launched visible and torn down the
+	// moment the login is captured. openPageManual keeps stealth (so
+	// Turnstile still renders for a real-looking browser) but drops the
+	// turnstile.render hook (which was stopping the widget from loading).
+	mb, err := Launch(ctx, 1, true)
+	if err != nil {
+		return LoginResult{Reason: "couldn't launch a browser for manual login: " + err.Error()}
+	}
+	defer mb.Close()
+	page, release, err := mb.openPageManual(ctx)
 	if err != nil {
 		return LoginResult{Reason: "couldn't open a browser for manual login: " + err.Error()}
 	}

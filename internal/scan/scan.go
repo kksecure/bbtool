@@ -4587,7 +4587,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				}
 				return false
 			}(); hasAnyAuthCredTarget {
-				b, err := authcrawl.Launch(ctx, authCrawlConcurrency, authCred.EnableVisibleBrowserDemo || authCred.AnyManualLogin())
+				b, err := authcrawl.Launch(ctx, authCrawlConcurrency, authCred.EnableVisibleBrowserDemo)
 				if err != nil {
 					o.log(scanID, "authcrawl: resume: browser launch failed, could not re-establish password-based sessions: "+err.Error())
 				} else {
@@ -4746,7 +4746,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				// bounded by authCrawlConcurrency, never one process per host)
 				// -- the actual safeguard against this turning into dozens of
 				// Chromium processes and hanging the machine.
-				browser, err := authcrawl.Launch(ctx, authCrawlConcurrency, matcher.Scope().EnableVisibleBrowserDemo || matcher.Scope().AnyManualLogin())
+				browser, err := authcrawl.Launch(ctx, authCrawlConcurrency, matcher.Scope().EnableVisibleBrowserDemo)
 				if err != nil {
 					o.systemFinding(scanID, "Browser-driven crawl unavailable",
 						fmt.Sprintf("Could not launch the headless browser used for login/crawl: %v. Pages beyond each "+
