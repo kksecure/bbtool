@@ -347,7 +347,7 @@ func (b *Browser) Close() {
 // opens a new blank tab, and returns it with a release function that
 // must always be called (closes the tab, frees the slot).
 func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
-	return b.openPageOpt(ctx, true)
+	return b.openPageOpt(ctx, true, true)
 }
 
 // openPageManual opens a page for a HUMAN manual login: it keeps the
@@ -359,10 +359,17 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 // showed up live as "the Cloudflare captcha never loaded" in the manual-
 // login window.
 func (b *Browser) openPageManual(ctx context.Context) (*rod.Page, func(), error) {
-	return b.openPageOpt(ctx, false)
+	return b.openPageOpt(ctx, false, false)
 }
 
-func (b *Browser) openPageOpt(ctx context.Context, turnstileHook bool) (*rod.Page, func(), error) {
+// openPageOpt opens a tab. stealth applies the anti-fingerprint JS patches
+// (for automated crawling/solving); turnstileHook adds the render override.
+// A HUMAN manual login wants NEITHER: the stealth patches (notably the
+// spoofed WebGL vendor) create fingerprint INCONSISTENCIES that make a
+// hardened Cloudflare Turnstile report "Verification failed" even though a
+// real person is solving it. A genuine, unpatched browser is what passes,
+// so openPageManual leaves the page completely vanilla.
+func (b *Browser) openPageOpt(ctx context.Context, stealth, turnstileHook bool) (*rod.Page, func(), error) {
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -375,7 +382,9 @@ func (b *Browser) openPageOpt(ctx context.Context, turnstileHook bool) (*rod.Pag
 	}
 	autoDismissDialogs(page)
 	autoDismissFileChoosers(page)
-	applyStealthOpt(page, turnstileHook)
+	if stealth {
+		applyStealthOpt(page, turnstileHook)
+	}
 	return page, func() {
 		_ = page.Close()
 		<-b.sem
