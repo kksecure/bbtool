@@ -66,6 +66,7 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
   const [burpMCPAddr, setBurpMCPAddr] = useState(initial?.burpMCPAddr ?? "");
   const [captchaProvider, setCaptchaProvider] = useState(initial?.captchaProvider ?? "");
   const [captchaKey, setCaptchaKey] = useState(initial?.captchaKey ?? "");
+  const [manualLoginWhenNeeded, setManualLoginWhenNeeded] = useState(initial?.manualLoginWhenNeeded ?? false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -234,6 +235,7 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         burpMCPAddr: burpMCPAddr.trim(),
         captchaProvider: captchaProvider.trim(),
         captchaKey: captchaKey.trim(),
+        manualLoginWhenNeeded,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -386,6 +388,22 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             onChange={(e) => setCaptchaKey(e.target.value)}
             autoComplete="off"
           />
+
+          <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", marginTop: "0.75rem" }}>
+            <input
+              type="checkbox"
+              style={{ width: "auto", marginBottom: 0, marginTop: "0.25rem" }}
+              checked={manualLoginWhenNeeded}
+              onChange={(e) => setManualLoginWhenNeeded(e.target.checked)}
+            />
+            <span>
+              <strong>Manual login when needed</strong> — for any in-scope host that has a login page but no
+              credential/cookie above (or one bbtool can't drive: a Turnstile/OTP/SSO wall), open a browser and let
+              you log in by hand. That host is then crawled as the logged-in user and gets the full per-page
+              vulnerability battery; hosts with no login are crawled normally. One switch, applies to every host —
+              you don't need to add a credential per host.
+            </span>
+          </label>
         </fieldset>
 
         <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>

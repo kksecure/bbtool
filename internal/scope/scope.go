@@ -431,6 +431,17 @@ type Scope struct {
 	// running that engagement, not the machine.
 	CaptchaProvider string `json:"captchaProvider,omitempty"`
 	CaptchaKey      string `json:"captchaKey,omitempty"`
+
+	// ManualLoginWhenNeeded makes the authenticated-crawl phase open a
+	// visible browser and let a human log in by hand for any in-scope host
+	// that HAS a login page but no working credential/cookie -- without
+	// needing a per-host "manual login" credential spelled out. It's the
+	// generic form of AuthCredential.ManualLogin: tick it once and every
+	// host whose login bbtool can't drive on its own (a Turnstile/OTP/SSO
+	// wall) gets the same human handoff, after which that host is crawled
+	// authenticated and gets the full per-page vulnerability battery, while
+	// hosts with no login are simply crawled unauthenticated as before.
+	ManualLoginWhenNeeded bool `json:"manualLoginWhenNeeded,omitempty"`
 }
 
 // BOLACredential is one role's login for BOLA/IDOR cross-account
@@ -691,6 +702,9 @@ func (s Scope) CookieCredentialFor(host string) (CookieCredential, bool) {
 // launch its authenticated-crawl browser VISIBLE (not headless) so the
 // operator can actually see the window and log in.
 func (s Scope) AnyManualLogin() bool {
+	if s.ManualLoginWhenNeeded {
+		return true
+	}
 	for _, c := range s.AuthCredentials {
 		if c.ManualLogin {
 			return true

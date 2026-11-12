@@ -185,6 +185,7 @@ export interface CreateScanInput {
   burpMCPAddr?: string;
   captchaProvider?: string;
   captchaKey?: string;
+  manualLoginWhenNeeded?: boolean;
 }
 
 // A scan's scope_json is stored as-is server-side; parse it to read
@@ -245,6 +246,7 @@ export function scopeToRescanInput(scopeJson: string): CreateScanInput | null {
     burpMCPAddr: typeof parsed.burpMCPAddr === "string" ? parsed.burpMCPAddr : "",
     captchaProvider: typeof parsed.captchaProvider === "string" ? parsed.captchaProvider : "",
     captchaKey: typeof parsed.captchaKey === "string" ? parsed.captchaKey : "",
+    manualLoginWhenNeeded: Boolean(parsed.manualLoginWhenNeeded),
   };
 }
 

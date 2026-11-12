@@ -24,10 +24,10 @@ import (
 	"time"
 
 	"bbtool/internal/attackchain"
+	"bbtool/internal/captcha"
 	"bbtool/internal/correlate"
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpcheck"
-	"bbtool/internal/captcha"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/mcpclient"
 	"bbtool/internal/modules/actuator"
@@ -543,8 +543,8 @@ type Orchestrator struct {
 
 func New(st *store.Store, hub *sse.Hub) *Orchestrator {
 	return &Orchestrator{
-		st:             st,
-		hub:            hub,
+		st:               st,
+		hub:              hub,
 		cancels:          make(map[string]context.CancelFunc),
 		sessionWatches:   make(map[string]*sessionWatch),
 		skippedPages:     make(map[string]map[string]bool),
@@ -4815,6 +4815,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						baseURL := p.res.Scheme + "://" + hostAuthority(p.host)
 						cred, hasCred := authScope.CredentialFor(p.host)
 						cookieCred, hasCookieCred := authScope.CookieCredentialFor(p.host)
+
+						// Generic "manual login when needed": with no credential
+						// or cookie for this host, if the scan opted into manual
+						// login and this host actually HAS a login page, synthesize
+						// a manual-login credential so the existing hasCred path
+						// opens a browser for the operator and then crawls this host
+						// authenticated (full per-page battery) -- the generic form
+						// of a per-host AuthCredential.ManualLogin, with no pointless
+						// window on a host that has no login at all.
+						if !hasCred && !hasCookieCred && authScope.ManualLoginWhenNeeded {
+							if loginURL, found := browser.FindLoginPage(ctx, baseURL, ""); found {
+								o.log(scanID, "authcrawl: "+p.host+": login page found and manual-login-when-needed is on -- will open a browser for you to log in")
+								cred = scope.AuthCredential{Host: p.host, LoginURL: loginURL, ManualLogin: true}
+								hasCred = true
+							}
+						}
 
 						// No per-host coverage budget: explicit user instruction
 						// is that every page of an in-scope host -- reached via

@@ -665,6 +665,23 @@ func (b *Browser) Login(ctx context.Context, baseURL, username, password, loginU
 	return result
 }
 
+// FindLoginPage reports whether this host has a login page bbtool can
+// find (its own homepage, a curated list of common paths, or the exact
+// loginURL when given), returning that page's URL. Used by the generic
+// "manual login when needed" path to decide whether opening a browser for
+// a human handoff is even worthwhile -- a host with no login at all is
+// just crawled unauthenticated instead of popping a pointless window.
+// Read-only and bounded; a failure to open a page reports "no login".
+func (b *Browser) FindLoginPage(ctx context.Context, baseURL, loginURL string) (string, bool) {
+	page, release, err := b.openPage(ctx)
+	if err != nil {
+		return "", false
+	}
+	defer release()
+	target, found, _ := locateLoginPage(ctx, page, baseURL, loginURL)
+	return target, found
+}
+
 // manualLoginTimeout bounds how long ManualLogin keeps a visible browser
 // open waiting for a human to finish logging in before giving up. Generous
 // -- solving a Turnstile, receiving an OTP/SMS, or completing an SSO
