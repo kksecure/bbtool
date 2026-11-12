@@ -66,23 +66,8 @@ func TestCreateScanRequest_ToScope_CarriesEveryOptIntoScope(t *testing.T) {
 		SinglePageURL:                 "https://example.com/checkout",
 		CookieCredentials:             []scope.CookieCredential{{Host: "portal.example.com", Cookie: "session=abc"}},
 		BurpMCPAddr:                   "127.0.0.1:9876",
-		CaptchaProvider:               "2captcha",
-		CaptchaKey:                    "testkey",
-		ManualLoginWhenNeeded:         true,
-		AuthCredentials:               []scope.AuthCredential{{Host: "app.example.com", ManualLogin: true}},
-		BOLACredentials:               []scope.BOLACredential{{Host: "app.example.com", Role: "A", ManualLogin: true}},
 	}
 	sc := req.toScope()
-
-	if sc.CaptchaProvider != "2captcha" || sc.CaptchaKey != "testkey" || !sc.ManualLoginWhenNeeded {
-		t.Errorf("toScope() dropped captcha/manual-login scan-level fields: %+v", sc)
-	}
-	if len(sc.AuthCredentials) != 1 || !sc.AuthCredentials[0].ManualLogin {
-		t.Errorf("AuthCredential.ManualLogin dropped by toScope(): %+v", sc.AuthCredentials)
-	}
-	if len(sc.BOLACredentials) != 1 || !sc.BOLACredentials[0].ManualLogin {
-		t.Errorf("BOLACredential.ManualLogin dropped by toScope(): %+v", sc.BOLACredentials)
-	}
 
 	if !sc.EnablePortScan || !sc.EnableWPScan || !sc.EnableDirectoryFuzzing || !sc.EnableHiddenParamDiscovery || !sc.EnableFileUploadTest || !sc.CheckCDNScripts ||
 		!sc.EnableAuthHardeningTest || !sc.EnableBusinessLogicTest || !sc.EnableRaceConditionTest ||

@@ -39,7 +39,6 @@ import (
 	"github.com/go-rod/rod/lib/proto"
 
 	"bbtool/internal/browserlaunch"
-	"bbtool/internal/captcha"
 	"bbtool/internal/httpproxy"
 )
 
@@ -347,29 +346,6 @@ func (b *Browser) Close() {
 // opens a new blank tab, and returns it with a release function that
 // must always be called (closes the tab, frees the slot).
 func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
-	return b.openPageOpt(ctx, true, true)
-}
-
-// openPageManual opens a page for a HUMAN manual login: it keeps the
-// anti-fingerprint stealth (so Turnstile still treats the browser as a
-// real one and renders normally) but SKIPS the turnstile.render hook. That
-// hook exists only to capture a widget's params for an automated solve;
-// for a human solving the widget by hand it's pure risk -- overriding
-// turnstile.render can stop the real widget from rendering at all, which
-// showed up live as "the Cloudflare captcha never loaded" in the manual-
-// login window.
-func (b *Browser) openPageManual(ctx context.Context) (*rod.Page, func(), error) {
-	return b.openPageOpt(ctx, false, false)
-}
-
-// openPageOpt opens a tab. stealth applies the anti-fingerprint JS patches
-// (for automated crawling/solving); turnstileHook adds the render override.
-// A HUMAN manual login wants NEITHER: the stealth patches (notably the
-// spoofed WebGL vendor) create fingerprint INCONSISTENCIES that make a
-// hardened Cloudflare Turnstile report "Verification failed" even though a
-// real person is solving it. A genuine, unpatched browser is what passes,
-// so openPageManual leaves the page completely vanilla.
-func (b *Browser) openPageOpt(ctx context.Context, stealth, turnstileHook bool) (*rod.Page, func(), error) {
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -382,9 +358,7 @@ func (b *Browser) openPageOpt(ctx context.Context, stealth, turnstileHook bool) 
 	}
 	autoDismissDialogs(page)
 	autoDismissFileChoosers(page)
-	if stealth {
-		applyStealthOpt(page, turnstileHook)
-	}
+	applyStealth(page)
 	return page, func() {
 		_ = page.Close()
 		<-b.sem
@@ -409,92 +383,7 @@ func (b *Browser) openPageOpt(ctx context.Context, stealth, turnstileHook bool) 
 // a failure just leaves that one signal as before, never a reason to fail
 // the crawl.
 func applyStealth(page *rod.Page) {
-	applyStealthOpt(page, true)
-}
-
-// applyStealthOpt applies the anti-fingerprint stealth, optionally with the
-// turnstile.render hook. The hook is wanted for automated solving (it
-// captures the widget's params) but must be OFF for a human manual login,
-// where overriding turnstile.render can stop the real widget rendering.
-func applyStealthOpt(page *rod.Page, turnstileHook bool) {
 	_, _ = page.EvalOnNewDocument(stealthJS)
-	if turnstileHook {
-		_, _ = page.EvalOnNewDocument(turnstileHookJS)
-	}
-}
-
-// turnstileHookJS is injected before any page script runs (EvalOnNewDocument)
-// to intercept Cloudflare's own turnstile.render call and capture the two
-// things a solving service can't recover from the DOM afterward: the
-// challenge parameters (sitekey/action/cData/chlPageData) and -- crucially
-// -- the site's own success callback. A Turnstile-gated form tracks its
-// token through that callback (it's what enables the submit button / stores
-// the token in framework state), NOT by reading the hidden input at submit
-// time, so injecting a solved token means both setting the input AND
-// invoking this captured callback exactly as a real solve would (see
-// injectTurnstileTokenJS). The wrapper still calls the original render so the
-// real widget (and its hidden response input) is created normally; it just
-// never solves on its own in an automated browser, which is the whole reason
-// a solver is needed. Entirely best-effort and self-contained: any failure
-// leaves rendering untouched.
-const turnstileHookJS = `(() => {
-  try {
-    window.__bbtoolTS = window.__bbtoolTS || { params: null, callback: null };
-    const capture = (params) => {
-      try {
-        if (!params) return;
-        window.__bbtoolTS.params = {
-          sitekey: params.sitekey || '',
-          action: params.action || '',
-          cData: params.cData || '',
-          chlPageData: params.chlPageData || ''
-        };
-        if (typeof params.callback === 'function') window.__bbtoolTS.callback = params.callback;
-      } catch (e) {}
-    };
-    const wrap = (ts) => {
-      try {
-        if (ts && typeof ts.render === 'function' && !ts.__bbtoolWrapped) {
-          const orig = ts.render.bind(ts);
-          ts.render = function (container, params) { capture(params); try { return orig(container, params); } catch (e) { return undefined; } };
-          ts.__bbtoolWrapped = true;
-        }
-      } catch (e) {}
-      return ts;
-    };
-    let _ts = window.turnstile;
-    if (_ts) wrap(_ts);
-    Object.defineProperty(window, 'turnstile', {
-      configurable: true,
-      get() { return _ts; },
-      set(v) { _ts = wrap(v); }
-    });
-  } catch (e) {}
-})()`
-
-// captchaSolver is the optional, process-wide CAPTCHA-solving provider.
-// nil (the default) means no solver is configured, and solveTurnstileIfPresent
-// falls back to its best-effort coordinate-click. Set once at startup (or
-// per scan) via ConfigureCaptcha. Guarded by captchaMu because a scan may
-// reconfigure it while crawls run concurrently.
-var (
-	captchaSolver captcha.Solver
-	captchaMu     sync.RWMutex
-)
-
-// ConfigureCaptcha installs (or clears, with nil) the CAPTCHA-solving
-// provider used to clear a Turnstile wall on a login form. Safe to call
-// while scans run.
-func ConfigureCaptcha(s captcha.Solver) {
-	captchaMu.Lock()
-	captchaSolver = s
-	captchaMu.Unlock()
-}
-
-func currentCaptchaSolver() captcha.Solver {
-	captchaMu.RLock()
-	defer captchaMu.RUnlock()
-	return captchaSolver
 }
 
 // stealthJS is the anti-fingerprint patch applyStealth injects. Kept as a
@@ -698,179 +587,6 @@ func (b *Browser) Login(ctx context.Context, baseURL, username, password, loginU
 		result.PostLoginURL = currentURL(page, target)
 	}
 	return result
-}
-
-// FindLoginPage reports whether this host has a login page bbtool can
-// find (its own homepage, a curated list of common paths, or the exact
-// loginURL when given), returning that page's URL. Used by the generic
-// "manual login when needed" path to decide whether opening a browser for
-// a human handoff is even worthwhile -- a host with no login at all is
-// just crawled unauthenticated instead of popping a pointless window.
-// Read-only and bounded; a failure to open a page reports "no login".
-func (b *Browser) FindLoginPage(ctx context.Context, baseURL, loginURL string) (string, bool) {
-	page, release, err := b.openPage(ctx)
-	if err != nil {
-		return "", false
-	}
-	defer release()
-	target, found, _ := locateLoginPage(ctx, page, baseURL, loginURL)
-	return target, found
-}
-
-// manualLoginTimeout bounds how long ManualLogin keeps a visible browser
-// open waiting for a human to finish logging in before giving up. Generous
-// -- solving a Turnstile, receiving an OTP/SMS, or completing an SSO
-// round-trip can all take a minute or two of real human time -- but
-// bounded so a walked-away operator can't hang the scan forever. 30
-// minutes: a human has to NOTICE the window opened (it's a second browser
-// window, often behind the one they're watching bbtool in), switch to it,
-// solve a Turnstile, and log in -- 10 minutes proved too tight in practice.
-const manualLoginTimeout = 30 * time.Minute
-
-// ManualLogin opens a VISIBLE browser at the login page and hands control
-// to a human: they log in themselves, clearing whatever bbtool cannot
-// automate (a Cloudflare Turnstile, an OTP/2FA/SMS step, an SSO redirect,
-// a passkey). It then captures the authenticated session -- cookies,
-// localStorage, and the landing URL -- straight from that browser, so the
-// rest of the scan (the authenticated crawl, every per-page vuln check,
-// BOLA cross-account testing) proceeds exactly as it would from a scripted
-// login or a pasted cookie, with none of the fragility of either.
-//
-// Completion is detected whichever way comes first: the operator pressing
-// the UI's "I've logged in" button (the done channel), or an auto-detect
-// heuristic (a new non-empty cookie appeared AND the page no longer shows
-// a password field, sustained across two polls so a mid-login flash can't
-// trigger it early). Bounded by manualLoginTimeout. onReady is invoked
-// once the window is open and sitting on the login page, so the caller can
-// tell the operator (via SSE) exactly which host to log into.
-// bringToForeground focuses the manual-login tab and its browser window so
-// the operator sees it pop up rather than finding it (if at all) behind
-// their other windows. page.Activate issues CDP Target.activateTarget,
-// which focuses the target's window. Best-effort: any failure is ignored.
-func bringToForeground(page *rod.Page) {
-	defer func() { _ = recover() }()
-	_, _ = page.Activate()
-}
-
-func (b *Browser) ManualLogin(ctx context.Context, baseURL, loginURL string, onReady func(openedURL string), done <-chan struct{}) LoginResult {
-	// A DEDICATED, isolated browser just for the human handoff. The shared
-	// crawl/test browser is busy navigating pages and injecting domxss/XSS
-	// payloads; running the human login in it meant the login page (and its
-	// Turnstile) was being hammered by that automated testing while the
-	// person was trying to log in -- "why is it running XSS on my login
-	// page?". A fresh browser with only this one tab gives the operator a
-	// clean, untouched window; it's launched visible and torn down the
-	// moment the login is captured. openPageManual keeps stealth (so
-	// Turnstile still renders for a real-looking browser) but drops the
-	// turnstile.render hook (which was stopping the widget from loading).
-	mb, err := Launch(ctx, 1, true)
-	if err != nil {
-		return LoginResult{Reason: "couldn't launch a browser for manual login: " + err.Error()}
-	}
-	defer mb.Close()
-	page, release, err := mb.openPageManual(ctx)
-	if err != nil {
-		return LoginResult{Reason: "couldn't open a browser for manual login: " + err.Error()}
-	}
-	defer release()
-
-	target := strings.TrimSpace(loginURL)
-	if target == "" {
-		target = strings.TrimSpace(baseURL)
-	}
-	if err := page.Timeout(pageTimeout).Navigate(target); err != nil {
-		return LoginResult{Attempted: true, LoginURL: target, Reason: "couldn't open the login page for manual login: " + err.Error()}
-	}
-	_ = page.Timeout(pageTimeout).WaitLoad()
-	// Bring this tab (and its browser window) to the foreground so the
-	// operator actually SEES it -- the manual-login window is a second
-	// browser window that otherwise opens behind whatever they're looking
-	// at, which is exactly why a timed-out login looked like "no browser
-	// ever opened". Activate focuses the target via CDP; best-effort.
-	bringToForeground(page)
-
-	preCookies := map[string]bool{}
-	for _, c := range httpCookies(page) {
-		preCookies[c.Name] = true
-	}
-	if onReady != nil {
-		onReady(currentURL(page, target))
-	}
-
-	ctx2, cancel := context.WithTimeout(ctx, manualLoginTimeout)
-	defer cancel()
-	stableHits := 0
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx2.Done():
-			return b.captureManualSession(page, target, true)
-		case <-done:
-			return b.captureManualSession(page, target, false)
-		case <-ticker.C:
-			if manualLoginLooksComplete(page, preCookies) {
-				stableHits++
-				if stableHits >= 2 {
-					return b.captureManualSession(page, target, false)
-				}
-			} else {
-				stableHits = 0
-			}
-		}
-	}
-}
-
-// captureManualSession reads the authenticated state out of the manual-
-// login browser tab. Success means we genuinely have a session to work
-// with (at least one cookie AND no password field still on screen), not
-// merely that the human clicked done -- so a premature "done" on an
-// unfinished login is reported honestly rather than carried forward as a
-// real session.
-func (b *Browser) captureManualSession(page *rod.Page, target string, timedOut bool) LoginResult {
-	cookies := httpCookies(page)
-	res := LoginResult{
-		Attempted:    true,
-		LoginURL:     target,
-		Cookies:      cookies,
-		LocalStorage: readLocalStorage(page),
-		PostLoginURL: currentURL(page, target),
-	}
-	res.Success = len(cookies) > 0 && !pageHasPasswordField(page)
-	switch {
-	case res.Success:
-		// nothing to explain -- real session captured
-	case timedOut:
-		res.Reason = "manual login timed out after " + manualLoginTimeout.String() + " with no authenticated session detected"
-	default:
-		res.Reason = "manual login ended but no authenticated session was detected (no cookie set, or the password field is still present)"
-	}
-	return res
-}
-
-// manualLoginLooksComplete is the auto-detect heuristic: a new, non-empty
-// cookie that wasn't present on the login page has appeared, and the page
-// no longer shows a password field. Deliberately conservative (both
-// signals, and the caller requires it twice in a row) so it never cuts a
-// human off mid-login; the explicit "done" button is always available
-// regardless.
-func manualLoginLooksComplete(page *rod.Page, preCookies map[string]bool) bool {
-	newCookie := false
-	for _, c := range httpCookies(page) {
-		if c.Value != "" && !preCookies[c.Name] {
-			newCookie = true
-			break
-		}
-	}
-	if !newCookie {
-		return false
-	}
-	return !pageHasPasswordField(page)
-}
-
-func pageHasPasswordField(page *rod.Page) bool {
-	has, _, err := page.Timeout(3 * time.Second).Has(`input[type="password"]`)
-	return err == nil && has
 }
 
 // discoverLoginPageLinks extracts every same-host link (a real <a
@@ -1185,17 +901,6 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		return false, "couldn't type into the password field: " + err.Error(), "", CapturedRequest{}
 	}
 
-	// A Cloudflare Turnstile challenge sitting on the login form blocks
-	// the submission until its token is produced: the form's own onSubmit
-	// reads the hidden cf-turnstile-response field, so clicking "Log in"
-	// with an unsolved widget silently does nothing and the password
-	// field never leaves -- which this module used to misreport as
-	// "credentials likely rejected" (confirmed live, 2026-11-11, a real
-	// React/Next.js login behind Turnstile). Make a best-effort attempt
-	// to clear it BEFORE submitting; a still-unsolved widget at failure
-	// time is reported honestly as a Turnstile wall, not bad credentials.
-	solveCaptchaIfPresent(page)
-
 	// Capture the real login submission off the page's own network
 	// traffic: the first non-GET/OPTIONS request to fire after
 	// submitting is, in every real case tested, the actual login API
@@ -1322,15 +1027,6 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		if detail != "" {
 			return false, detail, raw, reqOut
 		}
-		// Distinguish a Turnstile wall from genuinely-wrong credentials:
-		// if a Cloudflare Turnstile widget is still present and unsolved
-		// at this point, the form was never actually submitted (its
-		// onSubmit short-circuits on the missing token), so "credentials
-		// likely rejected" would send the operator chasing the wrong
-		// problem -- the credentials may be perfectly correct.
-		if present, solved := turnstileState(page); present && !solved {
-			return false, "a Cloudflare Turnstile challenge on the login page could not be solved automatically (the widget stayed unverified), so the login was never actually submitted -- this is NOT a credentials problem; re-run this host with the visible browser mode (BBTOOL_VISIBLE_BROWSER / \"Watch it happen\") so the challenge can be cleared, or supply a session cookie for this host instead", raw, reqOut
-		}
 		return false, fmt.Sprintf("login form still present after submitting and waiting up to %s -- credentials likely rejected", pageTimeout), raw, reqOut
 	}
 
@@ -1340,359 +1036,6 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 		}
 	}
 	return true, "logged in (login form no longer present after submitting)", raw, reqOut
-}
-
-// turnstileSolveTimeout bounds how long solveTurnstileIfPresent waits,
-// after clicking a Cloudflare Turnstile widget's checkbox, for the
-// widget to emit its response token. Turnstile's own managed-challenge
-// solve (the spinner that runs after a click) routinely takes several
-// seconds; 20s covers a slow real one without letting a permanently-
-// failing challenge stall the login step indefinitely.
-const turnstileSolveTimeout = 20 * time.Second
-
-// turnstileState reports whether a Cloudflare Turnstile widget is present
-// on the page right now and whether it has already produced a response
-// token -- the hidden <input name="cf-turnstile-response"> Turnstile
-// writes into the host form on success (some integrations rename it to a
-// "*-response" suffix). Read-only and best-effort: any error is reported
-// as "not present", which simply means no Turnstile handling is
-// attempted, never a reason to fail the login.
-func turnstileState(page *rod.Page) (present, solved bool) {
-	res, err := page.Timeout(5 * time.Second).Eval(`() => {
-		const iframe = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]');
-		const container = document.querySelector('.cf-turnstile, [data-testid*="turnstile" i], [id*="turnstile" i], [class*="turnstile" i]');
-		const resp = document.querySelector('input[name="cf-turnstile-response"], input[name$="turnstile-response"], textarea[name="cf-turnstile-response"]');
-		const token = (resp && resp.value) ? resp.value : '';
-		return JSON.stringify({present: !!(iframe || container || resp), solved: token.length > 0});
-	}`)
-	if err != nil {
-		return false, false
-	}
-	var out struct {
-		Present bool `json:"present"`
-		Solved  bool `json:"solved"`
-	}
-	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
-		return false, false
-	}
-	return out.Present, out.Solved
-}
-
-// solveTurnstileIfPresent makes a best-effort attempt to clear a
-// Cloudflare Turnstile challenge on the login form before it is
-// submitted. The widget's interactive checkbox lives inside Cloudflare's
-// own cross-origin iframe that page JS can't reach into, so the click is
-// dispatched by screen coordinate (via the real browser's mouse) rather
-// than a DOM .click(): the checkbox renders on the LEFT of the widget
-// (~30px in), vertically centered -- the iframe's geometric center would
-// land in dead space on the standard (wide) widget. A managed (non-
-// interactive) widget is given a short grace period to verify on its own
-// first, since clicking mid-verification can reset it.
-//
-// Deliberately best-effort and honest: Turnstile exists specifically to
-// stop automated clients, so a challenge that decides this browser is a
-// bot (or demands a harder interactive puzzle) simply won't solve, and
-// this returns having changed nothing -- the caller then reports the
-// unsolved wall plainly rather than pretending the credentials were
-// wrong. Never fails or blocks the surrounding login beyond its own
-// bounded timeout.
-// solveCaptchaIfPresent is the dispatcher called before a login is
-// submitted: it clears a Cloudflare Turnstile (its own detection + token
-// injection + click fallback) AND, separately, a reCAPTCHA v2 or hCaptcha
-// widget via the configured solver. The Turnstile path stays Turnstile-
-// specific; reCAPTCHA/hCaptcha are handled generically alongside it.
-// Everything here is best-effort -- with no captcha present, or no solver
-// configured for the non-Turnstile kinds, it changes nothing and the
-// normal login flow proceeds exactly as before.
-func solveCaptchaIfPresent(page *rod.Page) {
-	solveTurnstileIfPresent(page)
-	solveRecaptchaOrHCaptchaIfPresent(page)
-}
-
-func solveTurnstileIfPresent(page *rod.Page) {
-	present, solved := turnstileState(page)
-	if !present || solved {
-		return
-	}
-	// Preferred path: a configured solving service. A hardened Turnstile
-	// refuses to issue a token to any automated browser, so the coordinate-
-	// click below cannot clear it -- a solver (which mints a real token out
-	// of band and hands it back for injection) is the only reliable, generic
-	// way through. Only when no solver is configured do we fall back to the
-	// best-effort click, after which the caller reports a still-unsolved wall
-	// honestly rather than as bad credentials.
-	if solver := currentCaptchaSolver(); solver != nil {
-		if solveTurnstileViaSolver(page, solver) {
-			return
-		}
-	}
-	solveTurnstileByClick(page)
-}
-
-// solveTurnstileViaSolver extracts the live widget's parameters, asks the
-// configured solver for a token, and injects it (hidden input + the site's
-// own captured callback) so the form accepts it exactly as a real solve
-// would. Returns true only when a token was obtained and injected. Honest
-// and bounded: any failure (no sitekey found, provider error/timeout,
-// injection failure) returns false so the caller falls back and ultimately
-// reports the wall truthfully.
-func solveTurnstileViaSolver(page *rod.Page, solver captcha.Solver) bool {
-	req := extractTurnstileParams(page)
-	if req.SiteKey == "" {
-		return false // can't solve a widget whose sitekey we can't read
-	}
-	ctx := page.GetContext()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	sol, err := solver.Solve(ctx, req)
-	if err != nil || sol.Token == "" {
-		return false
-	}
-	if !injectTurnstileToken(page, sol.Token) {
-		return false
-	}
-	// Give the page a moment to reflect the solved token (the host form's
-	// own onToken/callback may asynchronously enable its submit button).
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, s := turnstileState(page); s {
-			return true
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	// The token was injected and the callback fired even if the hidden
-	// input's value isn't observable here (a renamed field); treat the
-	// injection as done -- the submit that follows is the real test.
-	return true
-}
-
-// extractTurnstileParams reads everything the solver needs about the live
-// widget: the sitekey (and, for a Cloudflare Challenge page, the
-// action/cData/chlPageData) plus the page URL. It prefers the values
-// captured from the intercepted turnstile.render call (turnstileHookJS),
-// falling back to the widget element's data-* attributes and finally to the
-// sitekey embedded in the Cloudflare challenge iframe's src.
-func extractTurnstileParams(page *rod.Page) captcha.Request {
-	res, err := page.Timeout(5 * time.Second).Eval(`() => {
-		const out = {sitekey:'', action:'', cData:'', chlPageData:'', pageURL: location.href};
-		try {
-			const p = window.__bbtoolTS && window.__bbtoolTS.params;
-			if (p && p.sitekey) { out.sitekey=p.sitekey; out.action=p.action||''; out.cData=p.cData||''; out.chlPageData=p.chlPageData||''; }
-		} catch (e) {}
-		if (!out.sitekey) {
-			try {
-				const el = document.querySelector('[data-sitekey]');
-				if (el) { out.sitekey = el.getAttribute('data-sitekey')||''; out.action = out.action||el.getAttribute('data-action')||''; out.cData = out.cData||el.getAttribute('data-cdata')||''; }
-			} catch (e) {}
-		}
-		if (!out.sitekey) {
-			try {
-				const ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]');
-				if (ifr && ifr.src) { const m = ifr.src.match(/0x[0-9A-Za-z_-]{10,}/); if (m) out.sitekey = m[0]; }
-			} catch (e) {}
-		}
-		return JSON.stringify(out);
-	}`)
-	if err != nil {
-		return captcha.Request{}
-	}
-	var out struct {
-		SiteKey     string `json:"sitekey"`
-		Action      string `json:"action"`
-		CData       string `json:"cData"`
-		ChlPageData string `json:"chlPageData"`
-		PageURL     string `json:"pageURL"`
-	}
-	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
-		return captcha.Request{}
-	}
-	return captcha.Request{
-		Type:     captcha.TypeTurnstile,
-		SiteKey:  out.SiteKey,
-		PageURL:  out.PageURL,
-		Action:   out.Action,
-		CData:    out.CData,
-		PageData: out.ChlPageData,
-	}
-}
-
-// solveRecaptchaOrHCaptchaIfPresent detects a reCAPTCHA v2 or hCaptcha
-// widget on the login form and, when a solver is configured, solves it and
-// injects the token (its response field + the site's data-callback). These
-// are handled only via a solver -- unlike Turnstile there is no useful
-// coordinate-click fallback (the checkbox opens an image challenge no
-// automated browser should attempt), so with no solver this is a no-op and
-// the login proceeds normally. reCAPTCHA v3 (invisible, score-based, no
-// blocking widget) is deliberately not auto-solved here: it doesn't gate a
-// visible login the way v2/hCaptcha/Turnstile do.
-func solveRecaptchaOrHCaptchaIfPresent(page *rod.Page) {
-	solver := currentCaptchaSolver()
-	if solver == nil {
-		return
-	}
-	kind, sitekey, respField, callback := detectRecaptchaOrHCaptcha(page)
-	if kind == "" || sitekey == "" {
-		return
-	}
-	ctx := page.GetContext()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	sol, err := solver.Solve(ctx, captcha.Request{Type: kind, SiteKey: sitekey, PageURL: currentURL(page, "")})
-	if err != nil || sol.Token == "" {
-		return
-	}
-	injectGenericCaptchaToken(page, respField, callback, sol.Token)
-}
-
-// detectRecaptchaOrHCaptcha reports which of reCAPTCHA v2 / hCaptcha is on
-// the page, its sitekey, the name of the hidden response field the token
-// goes into, and the data-callback global the widget names (if any). Best-
-// effort, read-only: an unreadable page yields an empty kind.
-func detectRecaptchaOrHCaptcha(page *rod.Page) (kind captcha.Type, sitekey, respField, callback string) {
-	res, err := page.Timeout(5 * time.Second).Eval(`() => {
-		const out = {kind:'', sitekey:'', respField:'', callback:''};
-		try {
-			const g = document.querySelector('.g-recaptcha[data-sitekey], [data-sitekey][class*="recaptcha" i]');
-			const gFrame = document.querySelector('iframe[src*="recaptcha/api2" i], iframe[src*="google.com/recaptcha" i]');
-			const h = document.querySelector('.h-captcha[data-sitekey], [data-sitekey][class*="hcaptcha" i]');
-			const hFrame = document.querySelector('iframe[src*="hcaptcha.com" i]');
-			if (h || hFrame) {
-				out.kind = 'hcaptcha';
-				out.respField = 'h-captcha-response';
-				if (h) { out.sitekey = h.getAttribute('data-sitekey')||''; out.callback = h.getAttribute('data-callback')||''; }
-			} else if (g || gFrame) {
-				out.kind = 'recaptcha_v2';
-				out.respField = 'g-recaptcha-response';
-				if (g) { out.sitekey = g.getAttribute('data-sitekey')||''; out.callback = g.getAttribute('data-callback')||''; }
-				if (!out.sitekey && gFrame && gFrame.src) { const m = gFrame.src.match(/[?&]k=([^&]+)/); if (m) out.sitekey = decodeURIComponent(m[1]); }
-			}
-		} catch (e) {}
-		return JSON.stringify(out);
-	}`)
-	if err != nil {
-		return "", "", "", ""
-	}
-	var out struct {
-		Kind      string `json:"kind"`
-		SiteKey   string `json:"sitekey"`
-		RespField string `json:"respField"`
-		Callback  string `json:"callback"`
-	}
-	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
-		return "", "", "", ""
-	}
-	return captcha.Type(out.Kind), out.SiteKey, out.RespField, out.Callback
-}
-
-// injectGenericCaptchaToken writes a solved reCAPTCHA/hCaptcha token into
-// the page: it sets (creating if missing) the widget's response field
-// (g-recaptcha-response / h-captcha-response), fires input/change events,
-// and invokes the site's data-callback global if one was named -- the same
-// two-part "set the field AND fire the callback" approach the Turnstile
-// path uses, since a framework form tracks the token through that callback.
-func injectGenericCaptchaToken(page *rod.Page, respField, callback, token string) bool {
-	res, err := page.Timeout(5*time.Second).Eval(`(respField, callback, token) => {
-		try {
-			let set = 0;
-			document.querySelectorAll('textarea[name="'+respField+'"], input[name="'+respField+'"], #'+respField).forEach(el => {
-				el.value = token;
-				el.dispatchEvent(new Event('input', {bubbles:true}));
-				el.dispatchEvent(new Event('change', {bubbles:true}));
-				set++;
-			});
-			if (set === 0) {
-				const form = document.querySelector('form');
-				if (form) { const t = document.createElement('textarea'); t.name = respField; t.style.display='none'; t.value = token; form.appendChild(t); }
-			}
-			if (callback && typeof window[callback] === 'function') { try { window[callback](token); } catch (e) {} }
-			return true;
-		} catch (e) { return false; }
-	}`, respField, callback, token)
-	if err != nil {
-		return false
-	}
-	return res.Value.Bool()
-}
-
-// injectTurnstileToken writes a solved token into the page the way a real
-// solve would: it sets every Turnstile response field (creating one in the
-// first form if the widget rendered none), fires input/change events, and
-// invokes the site's own callback captured by turnstileHookJS -- that
-// callback is what a Turnstile-gated form actually reads to unlock its
-// submit, so setting the hidden input alone is not enough on most real
-// forms.
-func injectTurnstileToken(page *rod.Page, token string) bool {
-	res, err := page.Timeout(5*time.Second).Eval(`(token) => {
-		try {
-			let set = 0;
-			document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name$="turnstile-response"], textarea[name$="turnstile-response"]').forEach(el => {
-				el.value = token;
-				el.dispatchEvent(new Event('input', {bubbles:true}));
-				el.dispatchEvent(new Event('change', {bubbles:true}));
-				set++;
-			});
-			if (set === 0) {
-				const form = document.querySelector('form');
-				if (form) { const i = document.createElement('input'); i.type='hidden'; i.name='cf-turnstile-response'; i.value=token; form.appendChild(i); }
-			}
-			if (window.__bbtoolTS && typeof window.__bbtoolTS.callback === 'function') { window.__bbtoolTS.callback(token); }
-			return true;
-		} catch (e) { return false; }
-	}`, token)
-	if err != nil {
-		return false
-	}
-	return res.Value.Bool()
-}
-
-// solveTurnstileByClick is the original best-effort fallback: click the
-// widget's checkbox by screen coordinate and wait briefly for it to verify
-// on its own. Only reaches a successful solve on a soft/non-interactive
-// widget that was going to pass anyway; kept for the no-solver-configured
-// case and documented as such.
-func solveTurnstileByClick(page *rod.Page) {
-	grace := time.Now().Add(3 * time.Second)
-	for time.Now().Before(grace) {
-		if _, s := turnstileState(page); s {
-			return
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	iframe, err := page.Timeout(5 * time.Second).Element(`iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile" i]`)
-	if err != nil || iframe == nil {
-		return // widget wrapped so no reachable iframe -- nothing safe to click by coordinate
-	}
-	if err := iframe.ScrollIntoView(); err != nil {
-		return
-	}
-	shape, err := iframe.Shape()
-	if err != nil || shape == nil || len(shape.Quads) == 0 {
-		return
-	}
-	box := shape.Box()
-	if box == nil || box.Width <= 0 || box.Height <= 0 {
-		return
-	}
-	offsetX := 30.0
-	if box.Width < 60 { // a compact widget -- its checkbox fills most of the width, so aim center
-		offsetX = box.Width / 2
-	}
-	if err := page.Mouse.MoveTo(proto.Point{X: box.X + offsetX, Y: box.Y + box.Height/2}); err != nil {
-		return
-	}
-	_ = page.Mouse.Click(proto.InputMouseButtonLeft, 1)
-	deadline := time.Now().Add(turnstileSolveTimeout)
-	for {
-		if _, s := turnstileState(page); s {
-			return
-		}
-		if time.Now().After(deadline) {
-			return
-		}
-		time.Sleep(400 * time.Millisecond)
-	}
 }
 
 // captureLoginRequest builds a raw HTTP/1.1 request (the same shape
@@ -2022,6 +1365,16 @@ var cookieAttributeNames = map[string]bool{
 // best-effort parse of whatever a person pastes, not a strict
 // cookie-header parser.
 func ParseCookieText(raw string) []*http.Cookie {
+	// Cookie-Editor / EditThisCookie export: a JSON array of
+	// {name, value, domain, path, ...} objects. Detected by a leading "["
+	// and parsed directly, so a cookie pasted straight out of that browser
+	// extension works the same as a plain "name=value; ..." header.
+	if trimmed := strings.TrimSpace(raw); strings.HasPrefix(trimmed, "[") {
+		if cookies := parseCookieJSON(trimmed); len(cookies) > 0 {
+			return cookies
+		}
+		// fall through to the plain parser if it wasn't valid cookie JSON
+	}
 	var out []*http.Cookie
 	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
@@ -2071,6 +1424,36 @@ func ParseCookieText(raw string) []*http.Cookie {
 			first = false
 			out = append(out, &http.Cookie{Name: name, Value: value})
 		}
+	}
+	return out
+}
+
+// parseCookieJSON parses a Cookie-Editor / EditThisCookie JSON export
+// (an array of {name, value, domain, path, ...} objects) into cookies.
+// Only name+value are required; domain/path are carried through when
+// present so a cookie scoped to a specific host/path still applies
+// correctly. Returns nil if the text isn't a valid JSON array of cookies.
+func parseCookieJSON(raw string) []*http.Cookie {
+	var items []struct {
+		Name   string `json:"name"`
+		Value  string `json:"value"`
+		Domain string `json:"domain"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil
+	}
+	var out []*http.Cookie
+	for _, it := range items {
+		if strings.TrimSpace(it.Name) == "" {
+			continue
+		}
+		out = append(out, &http.Cookie{
+			Name:   strings.TrimSpace(it.Name),
+			Value:  it.Value,
+			Domain: strings.TrimSpace(it.Domain),
+			Path:   strings.TrimSpace(it.Path),
+		})
 	}
 	return out
 }

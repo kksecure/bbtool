@@ -64,9 +64,6 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
   const [enableAutoRegisterTest, setEnableAutoRegisterTest] = useState(initial?.enableAutoRegisterTest ?? false);
   const [autoRegisterAcknowledged, setAutoRegisterAcknowledged] = useState(!!initial?.enableAutoRegisterTest);
   const [burpMCPAddr, setBurpMCPAddr] = useState(initial?.burpMCPAddr ?? "");
-  const [captchaProvider, setCaptchaProvider] = useState(initial?.captchaProvider ?? "");
-  const [captchaKey, setCaptchaKey] = useState(initial?.captchaKey ?? "");
-  const [manualLoginWhenNeeded, setManualLoginWhenNeeded] = useState(initial?.manualLoginWhenNeeded ?? false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -194,24 +191,22 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableDirectoryFuzzing,
         enableHiddenParamDiscovery,
         authCredentials: credentials
-          .filter((r) => r.host.trim() && (r.manualLogin || (r.username.trim() && r.password)))
+          .filter((r) => r.host.trim() && r.username.trim() && r.password)
           .map((r) => ({
             host: r.host.trim(),
             username: r.username.trim(),
             password: r.password,
             ...(r.loginUrl?.trim() ? { loginUrl: r.loginUrl.trim() } : {}),
-            ...(r.manualLogin ? { manualLogin: true } : {}),
           })),
         enableFileUploadTest,
         checkCDNScripts,
         bolaCredentials: bolaCredentials
-          .filter((r) => r.host.trim() && r.role.trim() && (r.manualLogin || (r.username.trim() && r.password)))
+          .filter((r) => r.host.trim() && r.role.trim() && r.username.trim() && r.password)
           .map((r) => ({
             host: r.host.trim(),
             role: r.role.trim(),
             username: r.username.trim(),
             password: r.password,
-            ...(r.manualLogin ? { manualLogin: true } : {}),
           })),
         cookieCredentials: cookieCredentials
           .filter((r) => r.host.trim() && r.cookie.trim())
@@ -233,9 +228,6 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableSubdomainBruteforce,
         enableAutoRegisterTest,
         burpMCPAddr: burpMCPAddr.trim(),
-        captchaProvider: captchaProvider.trim(),
-        captchaKey: captchaKey.trim(),
-        manualLoginWhenNeeded,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -343,67 +335,6 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             value={burpMCPAddr}
             onChange={(e) => setBurpMCPAddr(e.target.value)}
           />
-        </fieldset>
-
-        <fieldset>
-          <legend>CAPTCHA solving (optional)</legend>
-
-          <label htmlFor="captchaProvider">
-            CAPTCHA-solving service — lets the authenticated-crawl and BOLA logins get through a
-            Cloudflare Turnstile challenge sitting on the login form, which browser stealth alone
-            cannot beat on a hardened widget. The widget's token is solved and injected into the form
-            exactly as a real solve. Leave blank to skip (best-effort click, then reports the wall
-            honestly).
-            <br />
-            <strong>Free (self-hosted):</strong> run a local solver once — EzSolver (<code>python
-            service.py</code>, :8191), Theyka/Turnstile-Solver (:5000), or camoufox-turnstile-solver
-            (<code>docker run …</code>, :8193) — and pick it below; the key field then holds its URL
-            (blank = that tool's default localhost port). These use a real stealth browser and clear
-            the common managed/invisible Turnstile for free; a forced-interactive widget may still
-            need a paid service.
-            <br />
-            <strong>Paid:</strong> 2Captcha / CapSolver — most reliable, ~$1–2 per 1000 solves; the
-            key field holds your API key.
-          </label>
-          <select
-            id="captchaProvider"
-            value={captchaProvider}
-            onChange={(e) => setCaptchaProvider(e.target.value)}
-          >
-            <option value="">— none —</option>
-            <option value="selfhosted">Free: EzSolver / nodriver (local)</option>
-            <option value="theyka">Free: Theyka Turnstile-Solver (local)</option>
-            <option value="camoufox">Free: camoufox-turnstile-solver (local)</option>
-            <option value="2captcha">Paid: 2Captcha</option>
-            <option value="capsolver">Paid: CapSolver</option>
-          </select>
-          <label htmlFor="captchaKey" style={{ marginTop: "0.5rem" }}>
-            API key (paid) — or local solver URL (free; blank = default port)
-          </label>
-          <input
-            id="captchaKey"
-            type="password"
-            placeholder="API key, or http://127.0.0.1:8191"
-            value={captchaKey}
-            onChange={(e) => setCaptchaKey(e.target.value)}
-            autoComplete="off"
-          />
-
-          <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", marginTop: "0.75rem" }}>
-            <input
-              type="checkbox"
-              style={{ width: "auto", marginBottom: 0, marginTop: "0.25rem" }}
-              checked={manualLoginWhenNeeded}
-              onChange={(e) => setManualLoginWhenNeeded(e.target.checked)}
-            />
-            <span>
-              <strong>Manual login when needed</strong> — for any in-scope host that has a login page but no
-              credential/cookie above (or one bbtool can't drive: a Turnstile/OTP/SSO wall), open a browser and let
-              you log in by hand. That host is then crawled as the logged-in user and gets the full per-page
-              vulnerability battery; hosts with no login are crawled normally. One switch, applies to every host —
-              you don't need to add a credential per host.
-            </span>
-          </label>
         </fieldset>
 
         <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
@@ -526,16 +457,6 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
                 Leave blank to let bbtool guess the login page (homepage, /login, /wp-login.php, /admin, ...). If
                 authcrawl can't find the real login page on this subdomain, paste its exact URL here instead.
               </p>
-              <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", margin: "0.35rem 0 0" }}>
-                <input
-                  type="checkbox"
-                  style={{ width: "auto", marginBottom: 0 }}
-                  checked={!!row.manualLogin}
-                  onChange={(e) => setCredentials((rows) => rows.map((r) => (r.key === row.key ? { ...r, manualLogin: e.target.checked } : r)))}
-                />
-                Manual login — bbtool opens a browser, <strong>you</strong> log in by hand (solve the Turnstile/OTP/SSO),
-                then it captures your session and crawls as you. Username/password above become optional.
-              </label>
             </div>
           ))}
           <button type="button" className="secondary" onClick={addCredentialRow}>
@@ -656,8 +577,7 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
           </p>
 
           {bolaCredentials.map((row) => (
-            <div key={row.key} style={{ marginBottom: "0.5rem" }}>
-            <div style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start" }}>
+            <div key={row.key} style={{ display: "flex", gap: "0.5rem", marginBottom: "0.5rem", alignItems: "flex-start" }}>
               <input
                 placeholder="app.example.com"
                 aria-label="Subdomain"
@@ -692,17 +612,6 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
               <button type="button" className="secondary" onClick={() => removeBolaRow(row.key)}>
                 Remove
               </button>
-            </div>
-            <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", margin: "0.35rem 0 0" }}>
-                <input
-                  type="checkbox"
-                  style={{ width: "auto", marginBottom: 0 }}
-                  checked={!!row.manualLogin}
-                  onChange={(e) => setBolaCredentials((rows) => rows.map((r) => (r.key === row.key ? { ...r, manualLogin: e.target.checked } : r)))}
-                />
-                Manual login — bbtool opens a browser for this role, <strong>you</strong> log in by hand, then it
-                captures that user's session for cross-account (BOLA) testing. Username/password become optional.
-              </label>
             </div>
           ))}
           <button type="button" className="secondary" onClick={addBolaRow}>

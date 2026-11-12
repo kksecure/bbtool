@@ -17,7 +17,6 @@ import (
 
 	"bbtool/internal/api"
 	"bbtool/internal/httpproxy"
-	"bbtool/internal/captcha"
 	"bbtool/internal/modules/authcrawl"
 	"bbtool/internal/modules/cvematch"
 	"bbtool/internal/modules/dorking"
@@ -162,16 +161,6 @@ func main() {
 		log.Print("visible browser mode enabled (BBTOOL_VISIBLE_BROWSER): the authenticated-crawl browser window will be shown, not run headless")
 	} else {
 		log.Print("visible browser mode disabled: authenticated-crawl runs headless (set BBTOOL_VISIBLE_BROWSER=1 to watch, or use the per-scan \"Watch it happen\" option in the New Scan form instead)")
-	}
-
-	// CAPTCHA solving: an optional server-wide default so a login behind a
-	// Cloudflare Turnstile (or reCAPTCHA/hCaptcha) wall can be cleared
-	// automatically. A per-scan key in the New Scan form overrides this.
-	if solver, err := captcha.FromEnv(os.Getenv); err == nil {
-		authcrawl.ConfigureCaptcha(solver)
-		log.Printf("captcha solving enabled server-wide (BBTOOL_CAPTCHA_PROVIDER=%s): Turnstile/CAPTCHA login walls will be solved via that service", solver.Name())
-	} else {
-		log.Print("captcha solving disabled: set BBTOOL_CAPTCHA_PROVIDER (free: selfhosted/theyka/camoufox pointing at a local solver via BBTOOL_CAPTCHA_KEY=URL; paid: 2captcha/capsolver with BBTOOL_CAPTCHA_KEY=apikey) to auto-solve Turnstile login walls, or supply them per-scan in the New Scan form")
 	}
 
 	if err := httpproxy.Configure(os.Getenv("BBTOOL_PROXY")); err != nil {

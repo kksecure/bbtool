@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"bbtool/internal/attackchain"
-	"bbtool/internal/captcha"
 	"bbtool/internal/correlate"
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpcheck"
@@ -532,23 +531,15 @@ type Orchestrator struct {
 	// trip just to ask "was Skip clicked?".
 	skippedPagesMu sync.Mutex
 	skippedPages   map[string]map[string]bool
-
-	// manualLoginWaits tracks, per running scan+host, a channel that is
-	// closed when the operator presses the UI's "I've logged in" button
-	// for a manual-login handoff (see manuallogin.go). Keyed by
-	// scanID+"|"+host.
-	manualLoginMu    sync.Mutex
-	manualLoginWaits map[string]chan struct{}
 }
 
 func New(st *store.Store, hub *sse.Hub) *Orchestrator {
 	return &Orchestrator{
-		st:               st,
-		hub:              hub,
-		cancels:          make(map[string]context.CancelFunc),
-		sessionWatches:   make(map[string]*sessionWatch),
-		skippedPages:     make(map[string]map[string]bool),
-		manualLoginWaits: make(map[string]chan struct{}),
+		st:             st,
+		hub:            hub,
+		cancels:        make(map[string]context.CancelFunc),
+		sessionWatches: make(map[string]*sessionWatch),
+		skippedPages:   make(map[string]map[string]bool),
 	}
 }
 
@@ -1026,21 +1017,6 @@ func (o *Orchestrator) run(ctx context.Context, scanID string, sc scope.Scope, r
 	defer o.clearSessionWatches(scanID)
 
 	o.setStatus(bg, scanID, store.StatusRunning, "")
-
-	// Per-scan CAPTCHA solver: if this scan supplied a provider + key, use
-	// it (overriding any server-wide BBTOOL_CAPTCHA_* default) so a login
-	// behind a Cloudflare Turnstile wall on this engagement can be solved
-	// automatically. Process-global like the other authcrawl runtime
-	// settings; applied here at run start so it's in place before the
-	// authcrawl/bolacheck logins fire.
-	if strings.TrimSpace(sc.CaptchaProvider) != "" && strings.TrimSpace(sc.CaptchaKey) != "" {
-		if solver, err := captcha.New(sc.CaptchaProvider, sc.CaptchaKey); err == nil {
-			authcrawl.ConfigureCaptcha(solver)
-			o.log(scanID, fmt.Sprintf("captcha solving enabled for this scan via %s -- a Turnstile/CAPTCHA login wall will be solved automatically", solver.Name()))
-		} else {
-			o.log(scanID, fmt.Sprintf("captcha config ignored: %v", err))
-		}
-	}
 
 	// A dead configured proxy (Burp/ZAP/mitmproxy not actually running)
 	// makes every outbound request this scan sends fail silently -- the
@@ -4816,22 +4792,6 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						cred, hasCred := authScope.CredentialFor(p.host)
 						cookieCred, hasCookieCred := authScope.CookieCredentialFor(p.host)
 
-						// Generic "manual login when needed": with no credential
-						// or cookie for this host, if the scan opted into manual
-						// login and this host actually HAS a login page, synthesize
-						// a manual-login credential so the existing hasCred path
-						// opens a browser for the operator and then crawls this host
-						// authenticated (full per-page battery) -- the generic form
-						// of a per-host AuthCredential.ManualLogin, with no pointless
-						// window on a host that has no login at all.
-						if !hasCred && !hasCookieCred && authScope.ManualLoginWhenNeeded {
-							if loginURL, found := browser.FindLoginPage(ctx, baseURL, ""); found {
-								o.log(scanID, "authcrawl: "+p.host+": login page found and manual-login-when-needed is on -- will open a browser for you to log in")
-								cred = scope.AuthCredential{Host: p.host, LoginURL: loginURL, ManualLogin: true}
-								hasCred = true
-							}
-						}
-
 						// No per-host coverage budget: explicit user instruction
 						// is that every page of an in-scope host -- reached via
 						// a plain link, AJAX-revealed content, or a dismissed
@@ -4913,16 +4873,8 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								o.watchForExpiredSession(ctx, scanID, assetIDPtr, p.host, baseURL, client)
 							}
 						case hasCred:
-							var result authcrawl.LoginResult
-							if cred.ManualLogin {
-								// Human-in-the-loop: open a visible browser and let the
-								// operator log in by hand (Turnstile/OTP/SSO), then capture
-								// that session -- see manuallogin.go.
-								result = o.runManualLogin(hostCtx, scanID, p.host, baseURL, cred.LoginURL, browser)
-							} else {
-								o.log(scanID, "authcrawl: checking "+baseURL+" for a login page")
-								result = browser.Login(hostCtx, baseURL, cred.Username, cred.Password, cred.LoginURL)
-							}
+							o.log(scanID, "authcrawl: checking "+baseURL+" for a login page")
+							result := browser.Login(hostCtx, baseURL, cred.Username, cred.Password, cred.LoginURL)
 							switch {
 							case !result.Attempted:
 								// Only reachable when no LoginURL was given at all --
@@ -6013,16 +5965,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								}
 								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using %s -- no login attempted", host, c.Role, cookieSource))
 							} else {
-								var result authcrawl.LoginResult
-								if c.ManualLogin {
-									// Human-in-the-loop login for this BOLA role: open a visible
-									// browser, operator logs in as this role by hand, capture its
-									// session. Role-qualified key so two roles on one host prompt
-									// distinctly (see manuallogin.go).
-									result = o.runManualLogin(hostCtx, scanID, host+" (role "+c.Role+")", baseURL, "", browser)
-								} else {
-									result = browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
-								}
+								result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
 								if !result.Success {
 									o.log(scanID, fmt.Sprintf("bolacheck: %s: login as role %q did not succeed (%s), skipping this role", host, c.Role, result.Reason))
 									hostCancel()

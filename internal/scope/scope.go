@@ -417,31 +417,6 @@ type Scope struct {
 	// scan's target list made that cost severe enough in practice that
 	// it was removed as a scan-level option).
 	BurpMCPAddr string `json:"burpMCPAddr,omitempty"`
-
-	// CaptchaProvider and CaptchaKey optionally configure a CAPTCHA-solving
-	// service for this scan, used to clear a Cloudflare Turnstile (or
-	// reCAPTCHA/hCaptcha) challenge sitting on a login form so the
-	// authenticated-crawl and BOLA logins can actually get through -- the
-	// one thing browser stealth and a coordinate-click cannot beat on a
-	// hardened widget. CaptchaProvider is "2captcha" or "capsolver";
-	// CaptchaKey is that account's API key. Both blank (the default) means
-	// no solver for this scan -- it falls back to the server-wide
-	// BBTOOL_CAPTCHA_* default if one is set, else the best-effort click.
-	// Supplied per-scan because the account/key belongs to the operator
-	// running that engagement, not the machine.
-	CaptchaProvider string `json:"captchaProvider,omitempty"`
-	CaptchaKey      string `json:"captchaKey,omitempty"`
-
-	// ManualLoginWhenNeeded makes the authenticated-crawl phase open a
-	// visible browser and let a human log in by hand for any in-scope host
-	// that HAS a login page but no working credential/cookie -- without
-	// needing a per-host "manual login" credential spelled out. It's the
-	// generic form of AuthCredential.ManualLogin: tick it once and every
-	// host whose login bbtool can't drive on its own (a Turnstile/OTP/SSO
-	// wall) gets the same human handoff, after which that host is crawled
-	// authenticated and gets the full per-page vulnerability battery, while
-	// hosts with no login are simply crawled unauthenticated as before.
-	ManualLoginWhenNeeded bool `json:"manualLoginWhenNeeded,omitempty"`
 }
 
 // BOLACredential is one role's login for BOLA/IDOR cross-account
@@ -469,14 +444,6 @@ type BOLACredential struct {
 	// be supplied alongside it (they feed relogin on session death), but
 	// Cookie alone is enough.
 	Cookie string `json:"cookie"`
-
-	// ManualLogin, when true, makes bbtool open a visible browser and let
-	// a human log in as this role by hand (solving a Turnstile/OTP/SSO it
-	// can't automate), then capture the resulting session -- instead of a
-	// scripted username/password login or a pasted cookie. Username is
-	// still useful as a label/hint for the operator ("log in as this
-	// one"); Password/Cookie may be left blank.
-	ManualLogin bool `json:"manualLogin,omitempty"`
 }
 
 // AuthCredential is one host's login to try during the authcrawl phase.
@@ -494,13 +461,6 @@ type AuthCredential struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	LoginURL string `json:"loginUrl,omitempty"`
-
-	// ManualLogin, when true, makes bbtool open a visible browser at this
-	// host's login page and let a human log in by hand (solving a
-	// Turnstile/OTP/SSO/passkey bbtool can't automate), then capture the
-	// session and crawl authenticated from there. Username/Password become
-	// optional hints for the operator rather than something bbtool types.
-	ManualLogin bool `json:"manualLogin,omitempty"`
 }
 
 // CookieCredential is a pre-authenticated session, supplied directly as
@@ -580,17 +540,10 @@ func (s Scope) Normalized() Scope {
 		host := normalizeHost(c.Host)
 		username := strings.TrimSpace(c.Username)
 		// Password is passed through as-is -- it's case-sensitive.
-		if host == "" {
-			continue
+		if host == "" || username == "" || c.Password == "" {
+			continue // an incomplete entry can't be used to log in anywhere
 		}
-		// A manual-login credential needs no username/password (a human
-		// logs in by hand); only a scripted login requires both. Dropping a
-		// manual-login entry here for an empty password is exactly the bug
-		// that made "manual login" silently never fire.
-		if !c.ManualLogin && (username == "" || c.Password == "") {
-			continue // an incomplete scripted-login entry can't log in anywhere
-		}
-		creds = append(creds, AuthCredential{Host: host, Username: username, Password: c.Password, LoginURL: strings.TrimSpace(c.LoginURL), ManualLogin: c.ManualLogin})
+		creds = append(creds, AuthCredential{Host: host, Username: username, Password: c.Password, LoginURL: strings.TrimSpace(c.LoginURL)})
 	}
 
 	var bolaCreds []BOLACredential
@@ -602,15 +555,14 @@ func (s Scope) Normalized() Scope {
 		if host == "" || role == "" {
 			continue
 		}
-		// A role authenticates one of three ways: a scripted username/
-		// password, a pasted session cookie, or a manual (human) login.
-		// Only require username+password when it's neither of the others --
-		// otherwise a cookie-only or manual-login role was being dropped,
-		// along with its Cookie and ManualLogin flags.
-		if !c.ManualLogin && cookie == "" && (username == "" || c.Password == "") {
+		// A role authenticates one of two ways: a scripted username/
+		// password, or a pasted session cookie. Only require username+
+		// password when no cookie was supplied -- otherwise a cookie-only
+		// role was being dropped along with its Cookie.
+		if cookie == "" && (username == "" || c.Password == "") {
 			continue
 		}
-		bolaCreds = append(bolaCreds, BOLACredential{Host: host, Role: role, Username: username, Password: c.Password, Cookie: cookie, ManualLogin: c.ManualLogin})
+		bolaCreds = append(bolaCreds, BOLACredential{Host: host, Role: role, Username: username, Password: c.Password, Cookie: cookie})
 	}
 
 	var cookieCreds []CookieCredential
@@ -662,9 +614,6 @@ func (s Scope) Normalized() Scope {
 		EnableSubdomainBruteforce:   s.EnableSubdomainBruteforce,
 		EnableAutoRegisterTest:      s.EnableAutoRegisterTest,
 		BurpMCPAddr:                 burpMCPAddrOrDefault(s.BurpMCPAddr),
-		CaptchaProvider:             strings.TrimSpace(s.CaptchaProvider),
-		CaptchaKey:                  strings.TrimSpace(s.CaptchaKey),
-		ManualLoginWhenNeeded:       s.ManualLoginWhenNeeded,
 	}
 }
 
@@ -714,27 +663,6 @@ func (s Scope) CookieCredentialFor(host string) (CookieCredential, bool) {
 		return *wildcard, true
 	}
 	return CookieCredential{}, false
-}
-
-// AnyManualLogin reports whether any auth credential or BOLA role in this
-// scope asked for a human-driven manual login. When true, the scan must
-// launch its authenticated-crawl browser VISIBLE (not headless) so the
-// operator can actually see the window and log in.
-func (s Scope) AnyManualLogin() bool {
-	if s.ManualLoginWhenNeeded {
-		return true
-	}
-	for _, c := range s.AuthCredentials {
-		if c.ManualLogin {
-			return true
-		}
-	}
-	for _, c := range s.BOLACredentials {
-		if c.ManualLogin {
-			return true
-		}
-	}
-	return false
 }
 
 // Matcher is a compiled, immutable view of a Scope used to test hosts

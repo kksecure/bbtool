@@ -12,7 +12,6 @@ import {
   ProgressEventData,
   Scan,
   SessionExpiredEventData,
-  ManualLoginRequiredEventData,
   subscribeToScan,
 } from "../api/client";
 import { SeverityBadge, StatusBadge } from "../components/SeverityBadge";
@@ -273,10 +272,6 @@ export default function ScanDetail() {
   // around the same time, so each gets its own turn in the popup
   // rather than one host's dead session silently overwriting another's.
   const [expiredSessionHosts, setExpiredSessionHosts] = useState<string[]>([]);
-  // manualLoginPrompts queues hosts for which bbtool opened a visible
-  // browser and is waiting for the operator to log in by hand, then press
-  // "I've logged in". Each carries the message to show.
-  const [manualLoginPrompts, setManualLoginPrompts] = useState<{ host: string; message: string }[]>([]);
   // dbUnavailableMessage is non-null exactly while the server's own
   // MySQL/MariaDB connection is down -- set on a "dbUnavailable" SSE
   // event (broadcast to every open scan page, not just this one, since
@@ -747,12 +742,6 @@ export default function ScanDetail() {
       } else if (ev.type === "sessionExpired") {
         const data = ev.data as SessionExpiredEventData;
         setExpiredSessionHosts((prev) => (prev.includes(data.host) ? prev : [...prev, data.host]));
-      } else if (ev.type === "manualLoginRequired") {
-        const data = ev.data as ManualLoginRequiredEventData;
-        setManualLoginPrompts((prev) => (prev.some((p) => p.host === data.host) ? prev : [...prev, { host: data.host, message: data.message }]));
-      } else if (ev.type === "manualLoginResolved") {
-        const data = ev.data as { host: string };
-        setManualLoginPrompts((prev) => prev.filter((p) => p.host !== data.host));
       } else if (ev.type === "dbUnavailable") {
         const data = ev.data as { message?: string };
         setDbUnavailableMessage(data.message ?? "Database connection lost -- scans are paused and will resume automatically.");
@@ -887,21 +876,6 @@ export default function ScanDetail() {
     setSessionCookieError(null);
   }
 
-  // confirmManualLogin tells the server the operator has finished logging
-  // in by hand in the browser window bbtool opened for this host, so it
-  // captures that session and continues. The prompt is also cleared by the
-  // server's own manualLoginResolved event (e.g. if auto-detect fired or
-  // it timed out), so this just handles the explicit button press.
-  async function confirmManualLogin(host: string) {
-    if (!id) return;
-    try {
-      await api.manualLoginDone(id, host);
-    } catch {
-      // ignore -- the handoff may have already auto-resolved; the
-      // manualLoginResolved event will clear the prompt either way.
-    }
-    setManualLoginPrompts((prev) => prev.filter((p) => p.host !== host));
-  }
 
   function isFindingSelected(findingId: number): boolean {
     return !deselectedFindingIds.has(findingId);
@@ -1190,34 +1164,6 @@ export default function ScanDetail() {
         </div>
       )}
 
-      {manualLoginPrompts.length > 0 && (
-        <div
-          style={{
-            position: "fixed", inset: 0, background: "rgba(0, 0, 0, 0.6)",
-            display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000,
-          }}
-        >
-          <div className="panel" style={{ maxWidth: "520px", width: "90%" }}>
-            <h3 style={{ marginTop: 0 }}>Log in manually: {manualLoginPrompts[0].host}</h3>
-            <p className="muted">{manualLoginPrompts[0].message}</p>
-            <p className="muted">
-              A browser window has opened on the bbtool machine. Finish logging in there (solve any
-              CAPTCHA / OTP / SSO), then click below. bbtool will capture that session and continue
-              scanning as the logged-in user. (It also auto-detects a completed login.)
-            </p>
-            <div className="actions" style={{ marginTop: "0.75rem" }}>
-              <button onClick={() => confirmManualLogin(manualLoginPrompts[0].host)}>
-                I've logged in — continue
-              </button>
-            </div>
-            {manualLoginPrompts.length > 1 && (
-              <p className="muted" style={{ marginTop: "0.5rem" }}>
-                {manualLoginPrompts.length - 1} more login{manualLoginPrompts.length > 2 ? "s" : ""} also waiting.
-              </p>
-            )}
-          </div>
-        </div>
-      )}
 
       <div className="panel">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>

@@ -56,7 +56,6 @@ func (s *Server) Routes(webFS fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/scans/{id}/cancel", s.cancelScan)
 	mux.HandleFunc("POST /api/scans/{id}/resume", s.resumeScan)
 	mux.HandleFunc("POST /api/scans/{id}/session-cookie", s.submitSessionCookie)
-	mux.HandleFunc("POST /api/scans/{id}/manual-login-done", s.manualLoginDone)
 	mux.HandleFunc("POST /api/scans/{id}/pages/skip", s.skipPage)
 	mux.HandleFunc("GET /api/scans/{id}/pages/skipped", s.listSkippedPages)
 	mux.HandleFunc("DELETE /api/scans/{id}", s.deleteScan)
@@ -165,9 +164,6 @@ type createScanRequest struct {
 	EnableSubdomainBruteforce     bool                     `json:"enableSubdomainBruteforce"`
 	EnableAutoRegisterTest        bool                     `json:"enableAutoRegisterTest"`
 	BurpMCPAddr                   string                   `json:"burpMCPAddr"`
-	CaptchaProvider               string                   `json:"captchaProvider"`
-	CaptchaKey                    string                   `json:"captchaKey"`
-	ManualLoginWhenNeeded         bool                     `json:"manualLoginWhenNeeded"`
 }
 
 // toScope converts the wire request shape into a scope.Scope -- shared
@@ -205,9 +201,6 @@ func (req createScanRequest) toScope() scope.Scope {
 		EnableSubdomainBruteforce:     req.EnableSubdomainBruteforce,
 		EnableAutoRegisterTest:        req.EnableAutoRegisterTest,
 		BurpMCPAddr:                   req.BurpMCPAddr,
-		CaptchaProvider:               req.CaptchaProvider,
-		CaptchaKey:                    req.CaptchaKey,
-		ManualLoginWhenNeeded:         req.ManualLoginWhenNeeded,
 	}
 }
 
@@ -506,31 +499,6 @@ func (s *Server) submitSessionCookie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "applied"})
-}
-
-// manualLoginDone is the "I've logged in" button's target: the operator
-// has finished logging in by hand in the visible browser bbtool opened
-// for host, so release the manual-login handoff waiting on it (which then
-// captures the session and continues the scan). See
-// Orchestrator.SignalManualLoginDone.
-func (s *Server) manualLoginDone(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var req struct {
-		Host string `json:"host"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-		return
-	}
-	if req.Host == "" {
-		writeError(w, http.StatusBadRequest, "host is required")
-		return
-	}
-	if err := s.orch.SignalManualLoginDone(id, req.Host); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 // pageRequest is the shared body shape for skipPage: the exact
