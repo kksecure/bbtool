@@ -1109,7 +1109,7 @@ func attemptLogin(page *rod.Page, loginURL, username, password string) (ok bool,
 	// React/Next.js login behind Turnstile). Make a best-effort attempt
 	// to clear it BEFORE submitting; a still-unsolved widget at failure
 	// time is reported honestly as a Turnstile wall, not bad credentials.
-	solveTurnstileIfPresent(page)
+	solveCaptchaIfPresent(page)
 
 	// Capture the real login submission off the page's own network
 	// traffic: the first non-GET/OPTIONS request to fire after
@@ -1311,6 +1311,19 @@ func turnstileState(page *rod.Page) (present, solved bool) {
 // unsolved wall plainly rather than pretending the credentials were
 // wrong. Never fails or blocks the surrounding login beyond its own
 // bounded timeout.
+// solveCaptchaIfPresent is the dispatcher called before a login is
+// submitted: it clears a Cloudflare Turnstile (its own detection + token
+// injection + click fallback) AND, separately, a reCAPTCHA v2 or hCaptcha
+// widget via the configured solver. The Turnstile path stays Turnstile-
+// specific; reCAPTCHA/hCaptcha are handled generically alongside it.
+// Everything here is best-effort -- with no captcha present, or no solver
+// configured for the non-Turnstile kinds, it changes nothing and the
+// normal login flow proceeds exactly as before.
+func solveCaptchaIfPresent(page *rod.Page) {
+	solveTurnstileIfPresent(page)
+	solveRecaptchaOrHCaptchaIfPresent(page)
+}
+
 func solveTurnstileIfPresent(page *rod.Page) {
 	present, solved := turnstileState(page)
 	if !present || solved {
@@ -1347,7 +1360,7 @@ func solveTurnstileViaSolver(page *rod.Page, solver captcha.Solver) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sol, err := solver.SolveTurnstile(ctx, req)
+	sol, err := solver.Solve(ctx, req)
 	if err != nil || sol.Token == "" {
 		return false
 	}
@@ -1375,7 +1388,7 @@ func solveTurnstileViaSolver(page *rod.Page, solver captcha.Solver) bool {
 // captured from the intercepted turnstile.render call (turnstileHookJS),
 // falling back to the widget element's data-* attributes and finally to the
 // sitekey embedded in the Cloudflare challenge iframe's src.
-func extractTurnstileParams(page *rod.Page) captcha.TurnstileRequest {
+func extractTurnstileParams(page *rod.Page) captcha.Request {
 	res, err := page.Timeout(5 * time.Second).Eval(`() => {
 		const out = {sitekey:'', action:'', cData:'', chlPageData:'', pageURL: location.href};
 		try {
@@ -1397,7 +1410,7 @@ func extractTurnstileParams(page *rod.Page) captcha.TurnstileRequest {
 		return JSON.stringify(out);
 	}`)
 	if err != nil {
-		return captcha.TurnstileRequest{}
+		return captcha.Request{}
 	}
 	var out struct {
 		SiteKey     string `json:"sitekey"`
@@ -1407,15 +1420,115 @@ func extractTurnstileParams(page *rod.Page) captcha.TurnstileRequest {
 		PageURL     string `json:"pageURL"`
 	}
 	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
-		return captcha.TurnstileRequest{}
+		return captcha.Request{}
 	}
-	return captcha.TurnstileRequest{
+	return captcha.Request{
+		Type:     captcha.TypeTurnstile,
 		SiteKey:  out.SiteKey,
 		PageURL:  out.PageURL,
 		Action:   out.Action,
 		CData:    out.CData,
 		PageData: out.ChlPageData,
 	}
+}
+
+// solveRecaptchaOrHCaptchaIfPresent detects a reCAPTCHA v2 or hCaptcha
+// widget on the login form and, when a solver is configured, solves it and
+// injects the token (its response field + the site's data-callback). These
+// are handled only via a solver -- unlike Turnstile there is no useful
+// coordinate-click fallback (the checkbox opens an image challenge no
+// automated browser should attempt), so with no solver this is a no-op and
+// the login proceeds normally. reCAPTCHA v3 (invisible, score-based, no
+// blocking widget) is deliberately not auto-solved here: it doesn't gate a
+// visible login the way v2/hCaptcha/Turnstile do.
+func solveRecaptchaOrHCaptchaIfPresent(page *rod.Page) {
+	solver := currentCaptchaSolver()
+	if solver == nil {
+		return
+	}
+	kind, sitekey, respField, callback := detectRecaptchaOrHCaptcha(page)
+	if kind == "" || sitekey == "" {
+		return
+	}
+	ctx := page.GetContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sol, err := solver.Solve(ctx, captcha.Request{Type: kind, SiteKey: sitekey, PageURL: currentURL(page, "")})
+	if err != nil || sol.Token == "" {
+		return
+	}
+	injectGenericCaptchaToken(page, respField, callback, sol.Token)
+}
+
+// detectRecaptchaOrHCaptcha reports which of reCAPTCHA v2 / hCaptcha is on
+// the page, its sitekey, the name of the hidden response field the token
+// goes into, and the data-callback global the widget names (if any). Best-
+// effort, read-only: an unreadable page yields an empty kind.
+func detectRecaptchaOrHCaptcha(page *rod.Page) (kind captcha.Type, sitekey, respField, callback string) {
+	res, err := page.Timeout(5 * time.Second).Eval(`() => {
+		const out = {kind:'', sitekey:'', respField:'', callback:''};
+		try {
+			const g = document.querySelector('.g-recaptcha[data-sitekey], [data-sitekey][class*="recaptcha" i]');
+			const gFrame = document.querySelector('iframe[src*="recaptcha/api2" i], iframe[src*="google.com/recaptcha" i]');
+			const h = document.querySelector('.h-captcha[data-sitekey], [data-sitekey][class*="hcaptcha" i]');
+			const hFrame = document.querySelector('iframe[src*="hcaptcha.com" i]');
+			if (h || hFrame) {
+				out.kind = 'hcaptcha';
+				out.respField = 'h-captcha-response';
+				if (h) { out.sitekey = h.getAttribute('data-sitekey')||''; out.callback = h.getAttribute('data-callback')||''; }
+			} else if (g || gFrame) {
+				out.kind = 'recaptcha_v2';
+				out.respField = 'g-recaptcha-response';
+				if (g) { out.sitekey = g.getAttribute('data-sitekey')||''; out.callback = g.getAttribute('data-callback')||''; }
+				if (!out.sitekey && gFrame && gFrame.src) { const m = gFrame.src.match(/[?&]k=([^&]+)/); if (m) out.sitekey = decodeURIComponent(m[1]); }
+			}
+		} catch (e) {}
+		return JSON.stringify(out);
+	}`)
+	if err != nil {
+		return "", "", "", ""
+	}
+	var out struct {
+		Kind      string `json:"kind"`
+		SiteKey   string `json:"sitekey"`
+		RespField string `json:"respField"`
+		Callback  string `json:"callback"`
+	}
+	if json.Unmarshal([]byte(res.Value.Str()), &out) != nil {
+		return "", "", "", ""
+	}
+	return captcha.Type(out.Kind), out.SiteKey, out.RespField, out.Callback
+}
+
+// injectGenericCaptchaToken writes a solved reCAPTCHA/hCaptcha token into
+// the page: it sets (creating if missing) the widget's response field
+// (g-recaptcha-response / h-captcha-response), fires input/change events,
+// and invokes the site's data-callback global if one was named -- the same
+// two-part "set the field AND fire the callback" approach the Turnstile
+// path uses, since a framework form tracks the token through that callback.
+func injectGenericCaptchaToken(page *rod.Page, respField, callback, token string) bool {
+	res, err := page.Timeout(5*time.Second).Eval(`(respField, callback, token) => {
+		try {
+			let set = 0;
+			document.querySelectorAll('textarea[name="'+respField+'"], input[name="'+respField+'"], #'+respField).forEach(el => {
+				el.value = token;
+				el.dispatchEvent(new Event('input', {bubbles:true}));
+				el.dispatchEvent(new Event('change', {bubbles:true}));
+				set++;
+			});
+			if (set === 0) {
+				const form = document.querySelector('form');
+				if (form) { const t = document.createElement('textarea'); t.name = respField; t.style.display='none'; t.value = token; form.appendChild(t); }
+			}
+			if (callback && typeof window[callback] === 'function') { try { window[callback](token); } catch (e) {} }
+			return true;
+		} catch (e) { return false; }
+	}`, respField, callback, token)
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
 }
 
 // injectTurnstileToken writes a solved token into the page the way a real
@@ -1426,7 +1539,7 @@ func extractTurnstileParams(page *rod.Page) captcha.TurnstileRequest {
 // submit, so setting the hidden input alone is not enough on most real
 // forms.
 func injectTurnstileToken(page *rod.Page, token string) bool {
-	res, err := page.Timeout(5 * time.Second).Eval(`(token) => {
+	res, err := page.Timeout(5*time.Second).Eval(`(token) => {
 		try {
 			let set = 0;
 			document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"], input[name$="turnstile-response"], textarea[name$="turnstile-response"]').forEach(el => {

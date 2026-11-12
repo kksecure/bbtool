@@ -34,19 +34,25 @@ import (
 	"time"
 )
 
-// TurnstileRequest describes one Cloudflare Turnstile widget to solve.
+// Request describes one CAPTCHA to solve.
 // SiteKey and PageURL are mandatory; the rest are the extra values a
 // Cloudflare *Challenge* page (as opposed to a plain standalone widget on
 // a login form) passes to turnstile.render and which the solver needs to
 // reproduce a token the backend will accept. They are read off the live
 // widget when present and left empty otherwise -- a standalone widget
 // needs only SiteKey + PageURL.
-type TurnstileRequest struct {
+type Request struct {
+	// Type selects which CAPTCHA this is -- the provider maps it to the
+	// right task shape. Defaults to Turnstile when empty (backward compat).
+	Type     Type
 	SiteKey  string
 	PageURL  string
-	Action   string // turnstile.render "action" / the widget's data-action
+	Action   string // turnstile.render "action" / data-action; reCAPTCHA v3 action
 	CData    string // turnstile.render "cData" / the widget's data-cdata
 	PageData string // turnstile.render "chlPageData" (challenge pages only)
+	// MinScore is the reCAPTCHA v3 minimum score to request (0.1-0.9);
+	// ignored for every other type. Zero means the provider default.
+	MinScore float64
 	// Proxy, when set, is forwarded to the solver so the token is minted
 	// through the same egress IP the eventual request will use (some
 	// deployments bind the token to the solving IP). Shape:
@@ -54,6 +60,23 @@ type TurnstileRequest struct {
 	// socks4/socks5). Empty means use the provider's proxyless task type.
 	Proxy string
 }
+
+// Type is the kind of CAPTCHA to solve. The Turnstile path stays distinct
+// from the rest (its detection and token injection differ); reCAPTCHA and
+// hCaptcha are handled generically alongside it.
+type Type string
+
+const (
+	TypeTurnstile   Type = "turnstile"
+	TypeRecaptchaV2 Type = "recaptcha_v2"
+	TypeRecaptchaV3 Type = "recaptcha_v3"
+	TypeHCaptcha    Type = "hcaptcha"
+)
+
+// ErrUnsupportedType is returned by a provider that cannot solve the
+// requested CAPTCHA type (e.g. a self-hosted Turnstile-only solver asked
+// for reCAPTCHA) -- the caller then falls back honestly.
+var ErrUnsupportedType = errors.New("captcha: this provider does not support that CAPTCHA type")
 
 // Solution is a solved token plus the user-agent the solver used. For a
 // Cloudflare *Challenge* solve the token is only valid when the eventual
@@ -70,10 +93,11 @@ type Solution struct {
 // be safe for concurrent use (a scan solves many hosts in parallel) and
 // must honor ctx for both the initial submit and the result polling.
 type Solver interface {
-	// SolveTurnstile returns a response token for the given Turnstile
-	// widget, or an error if the provider rejected the task, ran out of
-	// balance, timed out, or ctx was cancelled.
-	SolveTurnstile(ctx context.Context, req TurnstileRequest) (Solution, error)
+	// Solve returns a response token for the CAPTCHA described by req, or
+	// an error if the provider rejected the task, ran out of balance,
+	// timed out, ctx was cancelled, or it does not support req.Type
+	// (ErrUnsupportedType).
+	Solve(ctx context.Context, req Request) (Solution, error)
 	// Name is the provider's short identifier, for logging.
 	Name() string
 }

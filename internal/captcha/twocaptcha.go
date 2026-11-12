@@ -18,41 +18,70 @@ type twoCaptcha struct {
 
 func (t *twoCaptcha) Name() string { return Provider2Captcha }
 
-// twoCaptchaTask is the "task" object. Proxyless uses type
-// "TurnstileTaskProxyless" with no proxy fields; a supplied proxy
-// switches it to "TurnstileTask" with the proxy block populated.
+// twoCaptchaTask is the "task" object. The base type name ("Turnstile",
+// "RecaptchaV2", "RecaptchaV3", "HCaptcha") is suffixed "TaskProxyless" or
+// "Task" (with the proxy block) by buildTwoCaptchaTask.
 type twoCaptchaTask struct {
-	Type       string `json:"type"`
-	WebsiteURL string `json:"websiteURL"`
-	WebsiteKey string `json:"websiteKey"`
-	Action     string `json:"action,omitempty"`
-	Data       string `json:"data,omitempty"`     // cData
-	PageData   string `json:"pagedata,omitempty"` // chlPageData
-	ProxyType  string `json:"proxyType,omitempty"`
-	ProxyAddr  string `json:"proxyAddress,omitempty"`
-	ProxyPort  int    `json:"proxyPort,omitempty"`
-	ProxyLogin string `json:"proxyLogin,omitempty"`
-	ProxyPass  string `json:"proxyPassword,omitempty"`
+	Type       string  `json:"type"`
+	WebsiteURL string  `json:"websiteURL"`
+	WebsiteKey string  `json:"websiteKey"`
+	Action     string  `json:"action,omitempty"`   // turnstile.render action / reCAPTCHA v3 pageAction
+	Data       string  `json:"data,omitempty"`     // turnstile cData
+	PageData   string  `json:"pagedata,omitempty"` // turnstile chlPageData
+	MinScore   float64 `json:"minScore,omitempty"` // reCAPTCHA v3
+	ProxyType  string  `json:"proxyType,omitempty"`
+	ProxyAddr  string  `json:"proxyAddress,omitempty"`
+	ProxyPort  int     `json:"proxyPort,omitempty"`
+	ProxyLogin string  `json:"proxyLogin,omitempty"`
+	ProxyPass  string  `json:"proxyPassword,omitempty"`
 }
 
-func (t *twoCaptcha) SolveTurnstile(ctx context.Context, req TurnstileRequest) (Solution, error) {
+// twoCaptchaBaseType maps a CAPTCHA type to 2Captcha's task-type prefix.
+func twoCaptchaBaseType(ct Type) (string, bool) {
+	switch ct {
+	case TypeTurnstile, "":
+		return "Turnstile", true
+	case TypeRecaptchaV2:
+		return "RecaptchaV2", true
+	case TypeRecaptchaV3:
+		return "RecaptchaV3", true
+	case TypeHCaptcha:
+		return "HCaptcha", true
+	default:
+		return "", false
+	}
+}
+
+func (t *twoCaptcha) Solve(ctx context.Context, req Request) (Solution, error) {
 	if req.SiteKey == "" || req.PageURL == "" {
 		return Solution{}, fmt.Errorf("captcha(2captcha): sitekey and pageURL are both required")
+	}
+	base, ok := twoCaptchaBaseType(req.Type)
+	if !ok {
+		return Solution{}, ErrUnsupportedType
 	}
 	ctx, cancel := context.WithTimeout(ctx, solveTimeout)
 	defer cancel()
 
 	task := twoCaptchaTask{
-		Type:       "TurnstileTaskProxyless",
+		Type:       base + "TaskProxyless",
 		WebsiteURL: req.PageURL,
 		WebsiteKey: req.SiteKey,
 		Action:     req.Action,
-		Data:       req.CData,
-		PageData:   req.PageData,
 	}
+	// Turnstile-only challenge extras.
+	if req.Type == TypeTurnstile || req.Type == "" {
+		task.Data = req.CData
+		task.PageData = req.PageData
+	}
+	if req.Type == TypeRecaptchaV3 {
+		task.MinScore = req.MinScore
+	}
+	// reCAPTCHA v3 cannot run proxyless on 2Captcha, but v2/turnstile/
+	// hcaptcha can; a supplied proxy switches to the non-proxyless task.
 	if ptype, host, port, user, pass, ok := parseProxy(req.Proxy); ok {
 		if p, err := strconv.Atoi(port); err == nil {
-			task.Type = "TurnstileTask"
+			task.Type = base + "Task"
 			task.ProxyType, task.ProxyAddr, task.ProxyPort = ptype, host, p
 			task.ProxyLogin, task.ProxyPass = user, pass
 		}

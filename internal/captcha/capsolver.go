@@ -27,23 +27,53 @@ type capSolverTask struct {
 	Type       string             `json:"type"`
 	WebsiteURL string             `json:"websiteURL"`
 	WebsiteKey string             `json:"websiteKey"`
-	Metadata   *capSolverMetadata `json:"metadata,omitempty"`
+	PageAction string             `json:"pageAction,omitempty"` // reCAPTCHA action
+	MinScore   float64            `json:"minScore,omitempty"`   // reCAPTCHA v3
+	Metadata   *capSolverMetadata `json:"metadata,omitempty"`   // Turnstile action/cdata
 }
 
-func (c *capSolver) SolveTurnstile(ctx context.Context, req TurnstileRequest) (Solution, error) {
+// capSolverTaskType maps a CAPTCHA type to CapSolver's task type name.
+func capSolverTaskType(ct Type) (string, bool) {
+	switch ct {
+	case TypeTurnstile, "":
+		return "AntiTurnstileTaskProxyLess", true
+	case TypeRecaptchaV2:
+		return "ReCaptchaV2TaskProxyLess", true
+	case TypeRecaptchaV3:
+		return "ReCaptchaV3TaskProxyLess", true
+	case TypeHCaptcha:
+		return "HCaptchaTaskProxyLess", true
+	default:
+		return "", false
+	}
+}
+
+func (c *capSolver) Solve(ctx context.Context, req Request) (Solution, error) {
 	if req.SiteKey == "" || req.PageURL == "" {
 		return Solution{}, fmt.Errorf("captcha(capsolver): sitekey and pageURL are both required")
+	}
+	taskType, ok := capSolverTaskType(req.Type)
+	if !ok {
+		return Solution{}, ErrUnsupportedType
 	}
 	ctx, cancel := context.WithTimeout(ctx, solveTimeout)
 	defer cancel()
 
 	task := capSolverTask{
-		Type:       "AntiTurnstileTaskProxyLess",
+		Type:       taskType,
 		WebsiteURL: req.PageURL,
 		WebsiteKey: req.SiteKey,
 	}
-	if req.Action != "" || req.CData != "" {
-		task.Metadata = &capSolverMetadata{Action: req.Action, CData: req.CData}
+	switch req.Type {
+	case TypeTurnstile, "":
+		if req.Action != "" || req.CData != "" {
+			task.Metadata = &capSolverMetadata{Action: req.Action, CData: req.CData}
+		}
+	case TypeRecaptchaV2:
+		task.PageAction = req.Action
+	case TypeRecaptchaV3:
+		task.PageAction = req.Action
+		task.MinScore = req.MinScore
 	}
 
 	var created struct {

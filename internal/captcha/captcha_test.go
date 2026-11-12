@@ -60,7 +60,7 @@ func TestTwoCaptcha_SolveTurnstile_SendsCorrectTaskAndParsesToken(t *testing.T) 
 		`{"errorId":0,"status":"ready","solution":{"token":"TOKENXYZ","userAgent":"UA"}}`, // second poll
 	}}
 	s := &twoCaptcha{key: "KEY", http: f}
-	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xSITEKEY", PageURL: "https://t.example/login", Action: "login"})
+	sol, err := s.Solve(context.Background(), Request{SiteKey: "0xSITEKEY", PageURL: "https://t.example/login", Action: "login"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestTwoCaptcha_ProxySwitchesTaskType(t *testing.T) {
 		`{"errorId":0,"status":"ready","solution":{"token":"T"}}`,
 	}}
 	s := &twoCaptcha{key: "KEY", http: f}
-	_, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/y", Proxy: "http:1.2.3.4:8080:u:p"})
+	_, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/y", Proxy: "http:1.2.3.4:8080:u:p"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestCapSolver_SolveTurnstile_SendsMetadataAndParsesToken(t *testing.T) {
 		`{"errorId":0,"status":"ready","solution":{"token":"CSTOK","type":"turnstile","userAgent":"UA"}}`,
 	}}
 	s := &capSolver{key: "KEY", http: f}
-	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/y", Action: "login", CData: "cd"})
+	sol, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/y", Action: "login", CData: "cd"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -132,14 +132,14 @@ func TestSolve_ProviderErrorSurfaces(t *testing.T) {
 		`{"errorId":1,"errorCode":"ERROR_KEY_DOES_NOT_EXIST","errorDescription":"bad key"}`,
 	}}
 	s := &capSolver{key: "KEY", http: f}
-	if _, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/y"}); err == nil || !strings.Contains(err.Error(), "bad key") {
+	if _, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/y"}); err == nil || !strings.Contains(err.Error(), "bad key") {
 		t.Errorf("provider createTask error must surface, got %v", err)
 	}
 }
 
 func TestSolve_MissingSiteKeyErrors(t *testing.T) {
 	s := &twoCaptcha{key: "KEY", http: &fakeDoer{responses: []string{`{}`}}}
-	if _, err := s.SolveTurnstile(context.Background(), TurnstileRequest{PageURL: "https://x/y"}); err == nil {
+	if _, err := s.Solve(context.Background(), Request{PageURL: "https://x/y"}); err == nil {
 		t.Error("missing sitekey must error before any network call")
 	}
 }
@@ -161,7 +161,7 @@ func TestSelfHosted_NoKeyRequired_DefaultsToLocalURL(t *testing.T) {
 func TestSelfHosted_EzSolver_SyncSolve(t *testing.T) {
 	f := &fakeDoer{responses: []string{`{"token":"EZTOKEN","elapsed":12.5}`}}
 	s := &selfHosted{flavor: "ezsolver", base: "http://127.0.0.1:8191", http: f}
-	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login"})
+	sol, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/login"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestSelfHosted_EzSolver_SyncSolve(t *testing.T) {
 func TestSelfHosted_EzSolver_ErrorSurfaces(t *testing.T) {
 	f := &fakeDoer{responses: []string{`{"error":"Turnstile token not obtained within 45s"}`}}
 	s := &selfHosted{flavor: "ezsolver", base: "http://127.0.0.1:8191", http: f}
-	if _, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login"}); err == nil || !strings.Contains(err.Error(), "not obtained") {
+	if _, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/login"}); err == nil || !strings.Contains(err.Error(), "not obtained") {
 		t.Errorf("solver error must surface, got %v", err)
 	}
 }
@@ -191,7 +191,7 @@ func TestSelfHosted_Theyka_AsyncSubmitPoll(t *testing.T) {
 		`{"elapsed_time":7.6,"value":"THEYKATOKEN"}`, // GET /result (ready)
 	}}
 	s := &selfHosted{flavor: "theyka", base: "http://127.0.0.1:5000", http: f}
-	sol, err := s.SolveTurnstile(context.Background(), TurnstileRequest{SiteKey: "0xK", PageURL: "https://x/login", Action: "login"})
+	sol, err := s.Solve(context.Background(), Request{SiteKey: "0xK", PageURL: "https://x/login", Action: "login"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -203,5 +203,45 @@ func TestSelfHosted_Theyka_AsyncSubmitPoll(t *testing.T) {
 	}
 	if !strings.Contains(f.urls[len(f.urls)-1], "/result?id=abc-123") {
 		t.Errorf("theyka poll URL wrong: %s", f.urls[len(f.urls)-1])
+	}
+}
+
+func TestTwoCaptcha_RecaptchaAndHCaptchaTaskTypes(t *testing.T) {
+	for _, tc := range []struct {
+		ct   Type
+		want string
+	}{
+		{TypeRecaptchaV2, "RecaptchaV2TaskProxyless"},
+		{TypeRecaptchaV3, "RecaptchaV3TaskProxyless"},
+		{TypeHCaptcha, "HCaptchaTaskProxyless"},
+	} {
+		f := &fakeDoer{responses: []string{`{"errorId":0,"taskId":1}`, `{"errorId":0,"status":"ready","solution":{"token":"T"}}`}}
+		s := &twoCaptcha{key: "K", http: f}
+		if _, err := s.Solve(context.Background(), Request{Type: tc.ct, SiteKey: "k", PageURL: "https://x/y", MinScore: 0.7, Action: "login"}); err != nil {
+			t.Fatalf("%s: %v", tc.ct, err)
+		}
+		task, _ := f.bodies[0]["task"].(map[string]any)
+		if task["type"] != tc.want {
+			t.Errorf("%s: task type = %v, want %s", tc.ct, task["type"], tc.want)
+		}
+	}
+}
+
+func TestCapSolver_RecaptchaV3TaskTypeAndScore(t *testing.T) {
+	f := &fakeDoer{responses: []string{`{"errorId":0,"status":"idle","taskId":"u"}`, `{"errorId":0,"status":"ready","solution":{"token":"T"}}`}}
+	s := &capSolver{key: "K", http: f}
+	if _, err := s.Solve(context.Background(), Request{Type: TypeRecaptchaV3, SiteKey: "k", PageURL: "https://x/y", Action: "login", MinScore: 0.7}); err != nil {
+		t.Fatalf("%v", err)
+	}
+	task, _ := f.bodies[0]["task"].(map[string]any)
+	if task["type"] != "ReCaptchaV3TaskProxyLess" || task["pageAction"] != "login" || task["minScore"] != 0.7 {
+		t.Errorf("capsolver v3 task wrong: %+v", task)
+	}
+}
+
+func TestSelfHosted_RejectsNonTurnstileType(t *testing.T) {
+	s := &selfHosted{flavor: "ezsolver", base: "http://127.0.0.1:8191", http: &fakeDoer{responses: []string{`{}`}}}
+	if _, err := s.Solve(context.Background(), Request{Type: TypeRecaptchaV2, SiteKey: "k", PageURL: "https://x/y"}); err != ErrUnsupportedType {
+		t.Errorf("selfhosted must reject reCAPTCHA with ErrUnsupportedType, got %v", err)
 	}
 }

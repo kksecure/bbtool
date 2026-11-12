@@ -57,7 +57,12 @@ func newSelfHosted(flavor, baseURL string) (Solver, error) {
 	return &selfHosted{flavor: flavor, base: baseURL, http: defaultHTTPClient()}, nil
 }
 
-func (s *selfHosted) SolveTurnstile(ctx context.Context, req TurnstileRequest) (Solution, error) {
+func (s *selfHosted) Solve(ctx context.Context, req Request) (Solution, error) {
+	if req.Type != TypeTurnstile && req.Type != "" {
+		// The free self-hosted solvers (EzSolver/Theyka/camoufox) are
+		// Turnstile-only; a reCAPTCHA/hCaptcha request falls back honestly.
+		return Solution{}, ErrUnsupportedType
+	}
 	if req.SiteKey == "" || req.PageURL == "" {
 		return Solution{}, fmt.Errorf("captcha(%s): sitekey and pageURL are both required", s.Name())
 	}
@@ -76,7 +81,7 @@ func (s *selfHosted) SolveTurnstile(ctx context.Context, req TurnstileRequest) (
 // solveEzSolver: synchronous POST /solve {sitekey, siteurl, timeout} ->
 // {token, elapsed} (error: {error}). Matches EzSolver and the common
 // nodriver-fork shape.
-func (s *selfHosted) solveEzSolver(ctx context.Context, req TurnstileRequest) (Solution, error) {
+func (s *selfHosted) solveEzSolver(ctx context.Context, req Request) (Solution, error) {
 	body := map[string]any{
 		"sitekey": req.SiteKey,
 		"siteurl": req.PageURL,
@@ -100,7 +105,7 @@ func (s *selfHosted) solveEzSolver(ctx context.Context, req TurnstileRequest) (S
 
 // solveCamoufox: synchronous POST /solve {url, widget_selector,
 // max_timeout} -> {ok, token}. Matches camoufox-turnstile-solver.
-func (s *selfHosted) solveCamoufox(ctx context.Context, req TurnstileRequest) (Solution, error) {
+func (s *selfHosted) solveCamoufox(ctx context.Context, req Request) (Solution, error) {
 	body := map[string]any{
 		"url":             req.PageURL,
 		"widget_selector": ".cf-turnstile",
@@ -126,7 +131,7 @@ func (s *selfHosted) solveCamoufox(ctx context.Context, req TurnstileRequest) (S
 // solveTheyka: async GET /turnstile?url=&sitekey=&action=&cdata= ->
 // {task_id}, then poll GET /result?id= -> {value} (or a non-ready/error
 // body). Matches Theyka/Turnstile-Solver and its many forks.
-func (s *selfHosted) solveTheyka(ctx context.Context, req TurnstileRequest) (Solution, error) {
+func (s *selfHosted) solveTheyka(ctx context.Context, req Request) (Solution, error) {
 	q := url.Values{}
 	q.Set("url", req.PageURL)
 	q.Set("sitekey", req.SiteKey)
