@@ -35,7 +35,9 @@ import (
 // the LIVE browser page before the verification fetch, not from
 // httpClient's own (empty) jar.
 func TestTestViaBrowser_RefreshesStaleHTTPClientCookieFromBrowserBeforeVerifying(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -153,7 +155,9 @@ const jsUploadFormNoMultipartHTML = `<html><body>
 // doing the real job instead) so a regression genuinely hangs this test
 // rather than merely failing it.
 func TestSubmitViaBrowser_FormWithNoMultipartRequestDoesNotHangForever(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -196,7 +200,9 @@ func TestSubmitViaBrowser_FormWithNoMultipartRequestDoesNotHangForever(t *testin
 }
 
 func TestFindJSFileInput_DetectsFormlessInput(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -232,7 +238,9 @@ func TestFindJSFileInput_DetectsFormlessInput(t *testing.T) {
 // both paths, which is redundant but harmless -- far safer than
 // guessing which case applies.
 func TestFindJSFileInput_FormBasedInputAlsoDetected(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -263,7 +271,9 @@ func TestFindJSFileInput_FormBasedInputAlsoDetected(t *testing.T) {
 // wrapped file input apart from a form-less one, since TestViaBrowser's
 // per-attempt log line now depends on this being accurate.
 func TestHasFormAncestor_TrueForRealFormFalseForFormless(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -307,7 +317,9 @@ func TestHasFormAncestor_TrueForRealFormFalseForFormless(t *testing.T) {
 // live target (the user's own deliberately-vulnerable test site),
 // whose file input genuinely does have a real <form> ancestor.
 func TestTestViaBrowser_LogLineIsHonestAboutFormPresence(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -362,7 +374,9 @@ func TestTestViaBrowser_LogLineIsHonestAboutFormPresence(t *testing.T) {
 // fixed for dropdown menus and the login button, just for a file
 // input instead of a link.
 func TestFindJSFileInput_RevealsInputHiddenBehindAttachButton(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -415,7 +429,9 @@ func TestFindJSFileInput_RevealsInputHiddenBehindAttachButton(t *testing.T) {
 // still got clicked and a full file-upload battery still ran against
 // it, which is exactly what this test must now refuse to do.
 func TestFindJSFileInput_NeverClicksAChromeOnlyTrigger(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -466,7 +482,9 @@ func TestFindJSFileInput_NeverClicksAChromeOnlyTrigger(t *testing.T) {
 // unrelated header with its own (correctly ignored) trigger-shaped
 // button.
 func TestFindJSFileInput_StillRevealsContentAreaTriggerOnPageWithHeader(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -521,7 +539,9 @@ func TestFindJSFileInput_StillRevealsContentAreaTriggerOnPageWithHeader(t *testi
 // /upload) and every downstream check that ran on "this page" for the
 // rest of that visit.
 func TestFindJSFileInput_NeverClicksAnOrdinaryNavigationalLink(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -568,7 +588,9 @@ func TestFindJSFileInput_NeverClicksAnOrdinaryNavigationalLink(t *testing.T) {
 // get clicked exactly as before -- the fix only excludes anchors with
 // a real navigational destination.
 func TestFindJSFileInput_StillRevealsViaJSOnlyAnchorTrigger(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -616,7 +638,9 @@ func TestFindJSFileInput_StillRevealsViaJSOnlyAnchorTrigger(t *testing.T) {
 // icon-only edit button plus an unrelated avatar <img>, exactly the
 // shape a styled profile-picture-upload widget actually has.
 func TestFindJSFileInput_RevealsIconOnlyButtonWithNoText(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -667,7 +691,9 @@ func TestFindJSFileInput_RevealsIconOnlyButtonWithNoText(t *testing.T) {
 // would silently report "no matching upload request was observed",
 // indistinguishable from the upload itself being rejected.
 func TestFillOtherFormFields_UnblocksRequiredFieldValidation(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -725,7 +751,9 @@ func TestFillOtherFormFields_UnblocksRequiredFieldValidation(t *testing.T) {
 // whatever it's given, unescaped -- and confirms a properly-escaping
 // server produces no exploited findings.
 func TestFormFieldXSS_DetectsReflectedFieldAndReportsSafeFieldHonestly(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -800,7 +828,9 @@ func TestFormFieldXSS_DetectsReflectedFieldAndReportsSafeFieldHonestly(t *testin
 // reveal step has to run on every attempt, not just once, for the
 // whole payload sweep to work at all on a page shaped like this.
 func TestTestViaBrowser_WorksThroughAttachButtonAcrossMultiplePayloads(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -888,7 +918,9 @@ func TestTestViaBrowser_WorksThroughAttachButtonAcrossMultiplePayloads(t *testin
 // fixture), and its response links to the file it accepted -- the
 // same body-link evidence classifyStored already knows how to follow.
 func TestTestViaBrowser_CatchesRealExecutionViaJSUpload(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -1029,7 +1061,9 @@ document.getElementById('submit-btn').addEventListener('click', function (e) {
 // own required-field check doesn't silently block every payload
 // attempt.
 func TestTestViaBrowser_FillsRequiredReactSelectBeforeSubmitting(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -1094,7 +1128,9 @@ func TestTestViaBrowser_FillsRequiredReactSelectBeforeSubmitting(t *testing.T) {
 // "Uploaded a test file" (which is what p.classify == nil -- true for
 // both these payload kinds -- always produces).
 func TestTestViaBrowser_DispatchesBombAndImageTragickToTheirRealProbes(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -1185,7 +1221,9 @@ func TestTmpDirEntryNamed_DetectsWhenOSAlteredTheFilename(t *testing.T) {
 // DOM, the only way to get that metadata for a form JS renders (or
 // otherwise controls) rather than one visible to a plain HTTP GET.
 func TestExtractLiveForm_ReadsRealFormMetadataFromTheDOM(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -1230,7 +1268,9 @@ func TestExtractLiveForm_ReadsRealFormMetadataFromTheDOM(t *testing.T) {
 
 // TestExtractLiveForm_NoFileInputReportsFalse is the negative control.
 func TestExtractLiveForm_NoFileInputReportsFalse(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}

@@ -168,6 +168,9 @@ type LoginResult struct {
 type Browser struct {
 	rod *rod.Browser
 	sem chan struct{}
+	// launcher started this browser; Close uses it to delete the
+	// browser's temp profile dir once the process has exited.
+	launcher *launcher.Launcher
 
 	// allowedHost, if set, is consulted before Crawl() lets a first-page
 	// redirect (see Crawl's own doc comment) establish a NEW host as
@@ -329,18 +332,22 @@ func Launch(ctx context.Context, maxTabs int, forceVisible bool) (*Browser, erro
 	}
 	u, err := l.Launch()
 	if err != nil {
+		browserlaunch.Release(l)
 		return nil, fmt.Errorf("authcrawl: launching browser: %w", err)
 	}
 	b := rod.New().ControlURL(u).Context(ctx)
 	if err := b.Connect(); err != nil {
+		l.Kill()
+		browserlaunch.Release(l)
 		return nil, fmt.Errorf("authcrawl: connecting to browser: %w", err)
 	}
-	return &Browser{rod: b, sem: make(chan struct{}, maxTabs)}, nil
+	return &Browser{rod: b, sem: make(chan struct{}, maxTabs), launcher: l}, nil
 }
 
 // Close shuts down the shared browser process. Call once per scan.
 func (b *Browser) Close() {
 	_ = b.rod.Close()
+	browserlaunch.Release(b.launcher)
 }
 
 // openPage blocks until a tab slot is free (bounding concurrent tabs),

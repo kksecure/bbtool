@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"bbtool/internal/browserlaunch"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/procutil"
 	"bbtool/internal/ratelimit"
@@ -505,6 +506,12 @@ func RunCVETemplate(ctx context.Context, target, cveID string) (Finding, bool) {
 	args = append(args, httpproxy.NucleiArgs(ctx)...)
 	args = append(args, ratelimit.NucleiArgs(ctx)...)
 	cmd := exec.CommandContext(ctx, "nuclei", args...)
+	// Private TMP for this run: nuclei's headless Chrome profiles land
+	// here and are deleted as one unit once the run (and, via the
+	// SuperviseTree defer registered below -- which runs FIRST -- its
+	// whole process tree) has exited. Killed/cancelled runs used to leave
+	// them in the system temp dir forever.
+	defer browserlaunch.NewToolTempDir(cmd)()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -624,6 +631,12 @@ func runNuclei(ctx context.Context, targetsFile string, extraArgs []string, onFi
 	args = append(args, httpproxy.NucleiArgs(ctx)...)
 	args = append(args, ratelimit.NucleiArgs(ctx)...)
 	cmd := exec.CommandContext(ctx, "nuclei", args...)
+	// Private TMP for this run: nuclei's headless Chrome profiles land
+	// here and are deleted as one unit once the run (and, via the
+	// SuperviseTree defer registered below -- which runs FIRST -- its
+	// whole process tree) has exited. Killed/cancelled runs used to leave
+	// them in the system temp dir forever.
+	defer browserlaunch.NewToolTempDir(cmd)()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

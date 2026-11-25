@@ -31,7 +31,9 @@ document.getElementById('root').innerHTML =
 </body></html>`
 
 func TestRenderedForms_ExtractsJSInjectedForm(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -87,7 +89,9 @@ func TestRenderedForms_ExtractsJSInjectedForm(t *testing.T) {
 }
 
 func TestRenderedForms_NoFormsReturnsNil(t *testing.T) {
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}

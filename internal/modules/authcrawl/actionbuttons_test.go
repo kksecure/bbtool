@@ -13,7 +13,9 @@ import (
 
 func newActionButtonTestBrowser(t *testing.T) *rod.Browser {
 	t.Helper()
-	launchURL, err := browserlaunch.New().Headless(true).Leakless(false).Launch()
+	bl := browserlaunch.New().Headless(true).Leakless(false)
+	t.Cleanup(func() { browserlaunch.Release(bl) }) // deletes the temp profile after the test has closed the browser
+	launchURL, err := bl.Launch()
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}

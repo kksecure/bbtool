@@ -159,6 +159,13 @@ func main() {
 		}
 	}
 
+	// Browser profiles / nuclei temp dirs a previous crash or kill left
+	// in the system temp dir (normal runs delete their own on close).
+	// Ones a still-running browser holds are never touched.
+	if n := browserlaunch.SweepStale(); n > 0 {
+		log.Printf("temp cleanup: removed %d leftover browser-profile / nuclei temp dir(s)", n)
+	}
+
 	if v := strings.TrimSpace(os.Getenv("BBTOOL_MAX_BROWSER_TABS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			browserlaunch.ConfigureMaxTabs(n)

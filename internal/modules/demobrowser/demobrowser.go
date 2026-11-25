@@ -50,9 +50,10 @@ const showTimeout = 5 * time.Second
 // the one tab (via mu) rather than racing go-rod's own Page.Navigate
 // from multiple goroutines at once.
 type Demo struct {
-	mu      sync.Mutex
-	browser *rod.Browser
-	page    *rod.Page
+	mu       sync.Mutex
+	browser  *rod.Browser
+	page     *rod.Page
+	launcher *launcher.Launcher // for deleting the temp profile on Close
 }
 
 // Launch starts one real, visible (non-headless) Chromium window with
@@ -78,18 +79,22 @@ func Launch(ctx context.Context) (*Demo, error) {
 	}
 	u, err := l.Launch()
 	if err != nil {
+		browserlaunch.Release(l)
 		return nil, err
 	}
 	b := rod.New().ControlURL(u).Context(ctx)
 	if err := b.Connect(); err != nil {
+		l.Kill()
+		browserlaunch.Release(l)
 		return nil, err
 	}
 	page, err := b.Context(ctx).Page(proto.TargetCreateTarget{})
 	if err != nil {
 		_ = b.Close()
+		browserlaunch.Release(l)
 		return nil, err
 	}
-	return &Demo{browser: b, page: page}, nil
+	return &Demo{browser: b, page: page, launcher: l}, nil
 }
 
 // Show best-effort navigates the demo tab to targetURL -- a nil
@@ -135,4 +140,5 @@ func (d *Demo) Close() {
 		return
 	}
 	_ = d.browser.Close()
+	browserlaunch.Release(d.launcher)
 }

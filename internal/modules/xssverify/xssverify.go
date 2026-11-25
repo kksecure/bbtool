@@ -240,6 +240,9 @@ const (
 type Verifier struct {
 	rod *rod.Browser
 	sem chan struct{}
+	// launcher started this browser; Close deletes its temp profile dir
+	// once the process has exited.
+	launcher *launcher.Launcher
 
 	// cookiesByHost holds each authenticated host's session cookies
 	// (registered via SetCookies), keyed by lowercased hostname -- see
@@ -370,13 +373,16 @@ func Launch(ctx context.Context, maxTabs int) (*Verifier, error) {
 	}
 	u, err := l.Launch()
 	if err != nil {
+		browserlaunch.Release(l)
 		return nil, fmt.Errorf("xssverify: launching browser: %w", err)
 	}
 	b := rod.New().ControlURL(u).Context(ctx)
 	if err := b.Connect(); err != nil {
+		l.Kill()
+		browserlaunch.Release(l)
 		return nil, fmt.Errorf("xssverify: connecting to browser: %w", err)
 	}
-	return &Verifier{rod: b, sem: make(chan struct{}, maxTabs)}, nil
+	return &Verifier{rod: b, sem: make(chan struct{}, maxTabs), launcher: l}, nil
 }
 
 // Close shuts down the shared browser. Safe to call on a nil receiver
@@ -386,6 +392,7 @@ func (v *Verifier) Close() {
 		return
 	}
 	_ = v.rod.Close()
+	browserlaunch.Release(v.launcher)
 }
 
 func (v *Verifier) openPage(ctx context.Context) (*rod.Page, func(), error) {
