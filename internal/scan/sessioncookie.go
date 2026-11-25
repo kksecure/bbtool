@@ -26,6 +26,7 @@ import (
 var (
 	errNoParseableCookies = errors.New("no parseable name=value cookie pairs found in the supplied text")
 	errNoSessionForHost   = errors.New("this scan has no authenticated session tracked for that host")
+	errScanNotRunning     = errors.New("this scan has already finished -- there is no live session to resume; start a new scan with a fresh session cookie")
 )
 
 // sessionExpiryWaitTimeout bounds how long a scan pauses testing a host
@@ -57,6 +58,14 @@ var passwordFieldRe = regexp.MustCompile(`(?i)<input[^>]+type=["']?password["']?
 type sessionWatch struct {
 	client  *http.Client
 	baseURL string
+
+	// role names which BOLA/IDOR role this authenticated session belongs
+	// to (e.g. "PR", "citizen"), so the "session expired" popup can tell
+	// the user WHICH role's fresh session to paste -- several roles share
+	// one host, so host alone is ambiguous. Empty for the host's single
+	// main/primary authenticated session (a plain login or host-level
+	// CookieCredential), where there is no role to disambiguate.
+	role string
 
 	// username/password/loginURL are only set when this host's session
 	// came from a real scripted username/password login (scope.AuthCredential),
@@ -133,8 +142,42 @@ const sessionRecoveryGracePeriod = 20 * time.Second
 // place (its Transport field is replaced), so every caller that
 // already holds this same *http.Client pointer (hostAuthClient's map)
 // is covered without needing to change how it's looked up.
+// watchKey is the sessionWatches map key for one authenticated session:
+// scan + host + role. role is "" for a host's single main session, and
+// the role name for a BOLA/IDOR per-role session (several of which share
+// one host, so host alone would collide). clearSessionWatches still
+// matches every key for a scan by the "scanID|" prefix regardless of
+// role.
+func watchKey(scanID, host, role string) string {
+	return scanID + "|" + host + "|" + role
+}
+
+// scanIsRunning reports whether scanID's run goroutine is still active
+// (its cancel func is registered only for the lifetime of the run -- see
+// run()'s deferred delete(o.cancels, ...)). Used to give a clearer
+// error when a human answers a session-expired popup that was left open
+// after the scan already finished.
+func (o *Orchestrator) scanIsRunning(scanID string) bool {
+	o.mu.Lock()
+	_, ok := o.cancels[scanID]
+	o.mu.Unlock()
+	return ok
+}
+
 func (o *Orchestrator) watchForExpiredSession(ctx context.Context, scanID string, assetID *int64, host, baseURL string, client *http.Client) {
 	o.watchForExpiredSessionWithRelogin(ctx, scanID, assetID, host, baseURL, client, "", "", "")
+}
+
+// watchForExpiredRoleSession registers an expiry watch for one BOLA/IDOR
+// role's authenticated session, tagged with the role name so the popup
+// (and the fresh-cookie submission that answers it) can tell this role's
+// session apart from every other role on the same host. username/
+// password are passed only for a role that logged in with a scripted
+// username/password (so a mid-scan expiry can auto-relogin); a cookie-
+// supplied role passes "" for both, going straight to the human
+// paste-a-fresh-cookie popup, exactly like the main cookie path.
+func (o *Orchestrator) watchForExpiredRoleSession(ctx context.Context, scanID string, assetID *int64, host, baseURL, role string, client *http.Client, username, password, loginURL string) {
+	o.registerSessionWatch(ctx, scanID, assetID, host, baseURL, role, client, username, password, loginURL)
 }
 
 // watchForExpiredSessionWithRelogin is watchForExpiredSession plus the
@@ -144,8 +187,15 @@ func (o *Orchestrator) watchForExpiredSession(ctx context.Context, scanID string
 // a fresh cookie -- see sessionWatch's own doc comment for exactly when
 // each of the two paths applies.
 func (o *Orchestrator) watchForExpiredSessionWithRelogin(ctx context.Context, scanID string, assetID *int64, host, baseURL string, client *http.Client, username, password, loginURL string) {
-	w := &sessionWatch{client: client, baseURL: baseURL, username: username, password: password, loginURL: loginURL}
-	key := scanID + "|" + host
+	o.registerSessionWatch(ctx, scanID, assetID, host, baseURL, "", client, username, password, loginURL)
+}
+
+// registerSessionWatch is the shared implementation behind
+// watchForExpiredSession(WithRelogin) and watchForExpiredRoleSession --
+// role is "" for a host's main session, or the BOLA role name.
+func (o *Orchestrator) registerSessionWatch(ctx context.Context, scanID string, assetID *int64, host, baseURL, role string, client *http.Client, username, password, loginURL string) {
+	w := &sessionWatch{client: client, baseURL: baseURL, role: role, username: username, password: password, loginURL: loginURL}
+	key := watchKey(scanID, host, role)
 	o.sessionWatchesMu.Lock()
 	o.sessionWatches[key] = w
 	o.sessionWatchesMu.Unlock()
@@ -241,7 +291,7 @@ func (o *Orchestrator) handlePossibleSessionExpiry(ctx context.Context, scanID s
 	w.resolve = make(chan struct{})
 	w.mu.Unlock()
 
-	o.log(scanID, "authcrawl: "+host+": the authenticated session appears to have died (redirected to a login page)")
+	o.log(scanID, "authcrawl: "+sessionWatchLabel(host, w.role)+": the authenticated session appears to have died (redirected to a login page)")
 
 	if w.username != "" {
 		go o.resolveExpiredSessionViaRelogin(ctx, scanID, assetID, host, w)
@@ -275,22 +325,76 @@ func (o *Orchestrator) resolveExpiredSessionViaRelogin(ctx context.Context, scan
 	o.beginCookiePopupWait(ctx, scanID, assetID, host, w)
 }
 
+// triggerCookiePopup fires the "paste a fresh session cookie" popup for
+// an already-registered watch right now -- used when a cookie is found
+// dead the moment it's applied (VerifyCookieSession saw the app bounce
+// to a login page on arrival), rather than waiting for some later
+// authenticated request to trip the passive expiry detector. No-ops if
+// the watch isn't registered, or is already waiting/gave up.
+func (o *Orchestrator) triggerCookiePopup(ctx context.Context, scanID string, assetID *int64, host, role string) {
+	o.sessionWatchesMu.Lock()
+	w, ok := o.sessionWatches[watchKey(scanID, host, role)]
+	o.sessionWatchesMu.Unlock()
+	if !ok {
+		return
+	}
+	w.mu.Lock()
+	if w.waiting || w.gaveUp {
+		w.mu.Unlock()
+		return
+	}
+	w.waiting = true
+	w.resolve = make(chan struct{})
+	w.mu.Unlock()
+	// persistOwnFinding=false: the dead-on-arrival caller
+	// (VerifyCookieSession in scan.go) already posts its own, more
+	// specific finding, so skip the generic one here to avoid two
+	// findings for the same incident.
+	o.beginCookiePopupWaitWithFinding(ctx, scanID, assetID, host, w, false)
+}
+
 // beginCookiePopupWait persists the "session expired" finding,
 // publishes the popup event, and starts the bounded wait for a human to
 // paste a fresh cookie -- the ONLY resolution path for a host with no
 // password on file (a CookieCredential session), and the fallback for
 // one whose automatic re-login attempt didn't succeed.
 func (o *Orchestrator) beginCookiePopupWait(ctx context.Context, scanID string, assetID *int64, host string, w *sessionWatch) {
-	o.log(scanID, "authcrawl: "+host+": pausing testing on this host and asking for a fresh session cookie")
-	o.persistFindingWithRequest(ctx, scanID, assetID, "authcrawl", "Authenticated session appears to have expired",
-		webenum.SeverityInfo,
-		"Testing "+host+" as a logged-in user, but a response just now looked like a login page (redirect to a "+
-			"login-shaped URL, or a real password field in the body) -- the session is likely dead (expired, or "+
-			"invalidated server-side). Testing on this host is paused until a fresh session cookie is supplied.",
-		"", w.baseURL, false, "")
-	o.hub.Publish(scanID, sse.Event{Type: "sessionExpired", Data: map[string]any{"host": host}})
+	o.beginCookiePopupWaitWithFinding(ctx, scanID, assetID, host, w, true)
+}
+
+// beginCookiePopupWaitWithFinding is beginCookiePopupWait with control
+// over whether it persists its own generic "session expired" finding --
+// off when the caller already posted a more specific one for the same
+// incident (see triggerCookiePopup). It always publishes the popup event
+// and starts the wait.
+func (o *Orchestrator) beginCookiePopupWaitWithFinding(ctx context.Context, scanID string, assetID *int64, host string, w *sessionWatch, persistOwnFinding bool) {
+	who := sessionWatchLabel(host, w.role)
+	o.log(scanID, "authcrawl: "+who+": pausing testing and asking for a fresh session cookie")
+	if persistOwnFinding {
+		roleNote := ""
+		if w.role != "" {
+			roleNote = " Paste the fresh session cookie for the \"" + w.role + "\" role specifically (not another role on this host)."
+		}
+		o.persistFindingWithRequest(ctx, scanID, assetID, "authcrawl", "Authenticated session appears to have expired",
+			webenum.SeverityInfo,
+			"Testing "+who+" as a logged-in user, but a response just now looked like a login page (redirect to a "+
+				"login-shaped URL, or a real password field in the body) -- the session is likely dead (expired, or "+
+				"invalidated server-side). Testing is paused until a fresh session cookie is supplied."+roleNote,
+			"", w.baseURL, false, "")
+	}
+	o.hub.Publish(scanID, sse.Event{Type: "sessionExpired", Data: map[string]any{"host": host, "role": w.role}})
 
 	go o.waitForFreshCookieOrGiveUp(ctx, scanID, assetID, host, w, sessionExpiryWaitTimeout)
+}
+
+// sessionWatchLabel renders a human-readable name for one watched
+// session in logs and findings: just the host for a main session, or
+// `role "PR" on host` for a BOLA/IDOR per-role session.
+func sessionWatchLabel(host, role string) string {
+	if role == "" {
+		return host
+	}
+	return "role \"" + role + "\" on " + host
 }
 
 // autoReloginTimeout bounds one automatic re-login attempt (a fresh
@@ -401,16 +505,24 @@ func (o *Orchestrator) clearSessionWatches(scanID string) {
 // already holding that *http.Client pointer picks up the new session
 // immediately) and, if that host was currently paused waiting for
 // exactly this, releases every request blocked on it.
-func (o *Orchestrator) SubmitSessionCookie(scanID, host, cookieText string) error {
+func (o *Orchestrator) SubmitSessionCookie(scanID, host, role, cookieText string) error {
 	cookies := authcrawl.ParseCookieText(cookieText)
 	if len(cookies) == 0 {
 		return errNoParseableCookies
 	}
 
 	o.sessionWatchesMu.Lock()
-	w, ok := o.sessionWatches[scanID+"|"+host]
+	w, ok := o.sessionWatches[watchKey(scanID, host, role)]
 	o.sessionWatchesMu.Unlock()
 	if !ok {
+		// A finished scan has already had every one of its watches cleared
+		// (see clearSessionWatches) -- distinguish "scan is over, nothing to
+		// resume" from "wrong host/role on a live scan" so a stale popup
+		// left open after the scan completed gives an actionable message
+		// instead of a confusing "no session tracked."
+		if !o.scanIsRunning(scanID) {
+			return errScanNotRunning
+		}
 		return errNoSessionForHost
 	}
 
@@ -435,7 +547,7 @@ func (o *Orchestrator) SubmitSessionCookie(scanID, host, cookieText string) erro
 	w.lastRecoveredAt = time.Now()
 	w.mu.Unlock()
 
-	o.log(scanID, "authcrawl: "+host+": a fresh session cookie was supplied -- resuming authenticated testing")
+	o.log(scanID, "authcrawl: "+sessionWatchLabel(host, role)+": a fresh session cookie was supplied -- resuming authenticated testing")
 	return nil
 }
 

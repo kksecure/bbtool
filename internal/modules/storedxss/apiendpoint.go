@@ -284,13 +284,26 @@ func trySubmittedPayload(ctx context.Context, client *http.Client, kind, label, 
 			}
 		}
 
-		// Default High/Exploited:true (the bare-tag marker's own
-		// unescaped presence IS already real, structural proof of
-		// missing output-encoding) -- escalated to Critical if a real
-		// headless-browser re-verification independently confirms
-		// actual script execution, same grading philosophy as Test's
-		// own submitAndCheck for the identical bare-tag-baseline case.
-		severity, exploited, execNote := SeverityHigh, true, ""
+		// Default Medium/Exploited:false: the bare-tag marker's own
+		// unescaped presence (raw in the HTML source, or rendered as a
+		// live DOM element) is real, structural proof of missing output-
+		// encoding, but -- exactly like the sibling main path
+		// storedxss.go's own submitAndCheck for the identical bare-tag
+		// baseline -- that alone is NOT proof a real browser would
+		// actually EXECUTE anything there (a CSP, or the value being
+		// rendered as a text node rather than markup, can block it). Only
+		// an independent headless-browser re-verification that OBSERVES
+		// real execution escalates this to Critical/Exploited:true. A
+		// structural-only result (execution attempted and not observed,
+		// the DOM-confirmed-but-not-executed case, or no verifier
+		// available to attempt it at all) stays Medium/Exploited:false,
+		// never claimed as a proven exploit.
+		severity, exploited := SeverityMedium, false
+		execNote := " This has NOT been independently confirmed to execute in a real browser: the marker survived unescaped " +
+			"(or rendered as a live DOM element), but a real execution probe was not observed to run -- a headless-browser " +
+			"check being unavailable in this environment, a Content-Security-Policy blocking inline scripts/event handlers, or " +
+			"the value being rendered as text rather than markup are the common reasons. The unescaped storage itself is still " +
+			"a real bug worth fixing -- but treat execution as unconfirmed until manually verified."
 		var screenshot []byte
 		if execPayloads, verifiable := deriveExecPayloads(submitPayload, marker); verifiable && verifier != nil {
 			if onAttempt != nil {
@@ -313,12 +326,6 @@ func trySubmittedPayload(ctx context.Context, client *http.Client, kind, label, 
 						"a real alert() popup when " + checkURL + " reloads confirms it): " + humanAlertPayload(submitPayload, marker)
 					break
 				}
-			}
-			if severity == SeverityHigh {
-				execNote = " This has NOT been independently confirmed to execute in a real browser: resubmitting with a real execution probe " +
-					"and reloading the stored page did not observe it run (a Content-Security-Policy blocking inline scripts/event handlers is " +
-					"the most common reason). The unescaped storage itself is still a real bug worth fixing -- but treat execution as unconfirmed " +
-					"until manually verified."
 			}
 		}
 

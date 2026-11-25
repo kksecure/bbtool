@@ -59,6 +59,11 @@ func TestAnalyzeClaims_FlagsAlgNoneAndMissingExp(t *testing.T) {
 			if f.Exploited {
 				t.Error("alg=none-already-issued (passive, unverified) should be reported as Exploited=false")
 			}
+			// Passive alg=none is Low, not High: only forge-and-replay
+			// (TestNoneAlgorithm) earns High, after confirming acceptance.
+			if f.Severity != SeverityLow {
+				t.Errorf("passive alg=none severity = %q, want %q", f.Severity, SeverityLow)
+			}
 		}
 		if strings.Contains(f.Title, "no expiration") {
 			sawNoExp = true

@@ -314,6 +314,118 @@ func TestSubmitAnswer_PreservesTheRealPasswordOnSuccess(t *testing.T) {
 	}
 }
 
+// TestSubmitAnswer_DifferentialWithoutMarkerIsNotExploited covers
+// Upgrade 1: a response that clears the full three-layer differential
+// (differs from the wrong-answer baseline, reproduces, survives a
+// fresh-wrong re-baseline) but exposes NO positive reset-/auth-success
+// marker must still be REPORTED, yet downgraded to Exploited:false --
+// never auto-claimed as a proven bypass.
+func TestSubmitAnswer_DifferentialWithoutMarkerIsNotExploited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.EqualFold(body["answer"], "bella") {
+			// A genuinely DIFFERENT response shape, but with no password-
+			// reset/success status and no session/auth token anywhere --
+			// the "different but not positively an auth success" case.
+			w.Write([]byte(`{"result":"ok","note":"proceed to the next step of the flow now that the challenge check matched the stored value here"}`))
+			return
+		}
+		w.Write([]byte(`{"result":"no"}`))
+	}))
+	defer srv.Close()
+
+	ep := apischema.Endpoint{
+		Path:       "/rest/user/reset-password",
+		Method:     http.MethodPost,
+		BodyFields: []string{"email", "answer", "new", "repeat"},
+	}
+	findings := SubmitAnswer(context.Background(), nil, srv.URL, ep, "real@target.test", "ActualRealPass1!", nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 (downgraded) finding for a marker-less differential, got %d: %+v", len(findings), findings)
+	}
+	if findings[0].Exploited {
+		t.Errorf("a differential without a positive auth-success marker must never be Exploited:true, got %+v", findings[0])
+	}
+	if findings[0].Severity != SeverityHigh || !strings.Contains(findings[0].Title, "not positively confirmed") {
+		t.Errorf("expected the downgraded High 'not positively confirmed' finding, got %+v", findings[0])
+	}
+}
+
+// TestSubmitAnswer_MarkerPresentIsExploited is the positive half of
+// Upgrade 1: the SAME differential plus a real reset-success marker
+// absent from the wrong baseline keeps Exploited:true Critical.
+func TestSubmitAnswer_MarkerPresentIsExploited(t *testing.T) {
+	srv := newFakeAnswerServer(t, "bella") // success returns {"status":"success","message":"Password has been reset"}
+	defer srv.Close()
+	ep := apischema.Endpoint{
+		Path:       "/rest/user/reset-password",
+		Method:     http.MethodPost,
+		BodyFields: []string{"email", "answer", "new", "repeat"},
+	}
+	findings := SubmitAnswer(context.Background(), nil, srv.URL, ep, "real@target.test", "ActualRealPass1!", nil)
+	if len(findings) != 1 || !findings[0].Exploited || findings[0].Severity != SeverityCritical {
+		t.Fatalf("expected 1 Critical Exploited:true finding when a reset-success marker is present, got %+v", findings)
+	}
+}
+
+// TestTestAPIEndpoint_UsernameVsEmailShapeGuard covers Upgrade 2: a
+// server that differentiates purely by the identifier's SHAPE (anything
+// with an "@" is treated one way, a bare username another) -- NOT by
+// account existence. With a username credential, the old code paired it
+// against an email-shaped fake and would report a format-driven false
+// positive; the guard must instead pair it with a username-shaped fake,
+// making both halves identical and producing NO finding.
+func TestTestAPIEndpoint_UsernameVsEmailShapeGuard(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("email")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(id, "@") {
+			// Email-shaped input: a long "question disclosed" shape.
+			w.Write([]byte(`{"question":{"id":2,"question":"Mother's maiden name?"}}`))
+			return
+		}
+		// Username-shaped input: a short generic shape. The difference here
+		// is driven ENTIRELY by format, never by whether the account exists.
+		w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	ep := apischema.Endpoint{
+		Path:   "/rest/user/security-question",
+		Method: http.MethodGet,
+		Params: []apischema.Param{{Name: "email", In: "query"}},
+	}
+	findings := TestAPIEndpoint(context.Background(), nil, srv.URL, ep, "realuser", nil)
+	if len(findings) != 0 {
+		t.Errorf("a pure email-vs-username format difference must never be reported as account enumeration, got %+v", findings)
+	}
+}
+
+// TestTestAPIEndpoint_UnclassifiableIdentifierIsSkipped covers the
+// Upgrade-2 fallback: a credential that is neither email- nor username-
+// shaped (here, one with whitespace) can't be given a same-shape fake,
+// so the comparison is skipped entirely rather than run across a shape
+// mismatch.
+func TestTestAPIEndpoint_UnclassifiableIdentifierIsSkipped(t *testing.T) {
+	hit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.Write([]byte(`{"question":"x"}`))
+	}))
+	defer srv.Close()
+	ep := apischema.Endpoint{
+		Path:   "/rest/user/security-question",
+		Method: http.MethodGet,
+		Params: []apischema.Param{{Name: "email", In: "query"}},
+	}
+	findings := TestAPIEndpoint(context.Background(), nil, srv.URL, ep, "has a space", nil)
+	if len(findings) != 0 || hit {
+		t.Errorf("an unclassifiable identifier must skip the comparison entirely (no request, no finding), got findings=%+v hit=%v", findings, hit)
+	}
+}
+
 func TestRecoveryPath(t *testing.T) {
 	cases := []struct {
 		path string

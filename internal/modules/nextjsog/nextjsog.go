@@ -52,6 +52,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -123,7 +124,7 @@ var payloadVariants = []struct {
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 type fetchResult struct {

@@ -14,6 +14,7 @@ package cvematch
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -234,7 +235,31 @@ func fetchExploitDBIndex(ctx context.Context, client *http.Client) (map[string][
 			break
 		}
 		if err != nil {
-			continue // one malformed row shouldn't lose the whole index
+			// A *csv.ParseError is ONE malformed row (e.g. a stray quote):
+			// skip just that row and keep going -- that is all `continue`
+			// was ever meant to handle. ANY other error is the underlying
+			// reader itself failing: fetchCtx's deadline expiring mid-body,
+			// an i/o timeout, a connection reset, a trickling/truncated
+			// body. Those are PERMANENT -- csv.Reader returns the SAME
+			// error on every subsequent Read and never reaches io.EOF, so
+			// a blind `continue` spins a 100%-CPU infinite loop forever
+			// while holding exploitDBIndexMu, starving every other PoC
+			// lookup. That is exactly what hung a live scan for 33 minutes
+			// in the probe phase. Bail out instead; loadExploitDBIndex
+			// then caches nothing, so the next call retries a fresh fetch.
+			var parseErr *csv.ParseError
+			if errors.As(err, &parseErr) {
+				continue
+			}
+			return nil, fmt.Errorf("exploitdb csv: read: %w", err)
+		}
+		// Defence in depth: even a well-formed but pathologically large or
+		// slow-trickling body can no longer outrun the fetch deadline --
+		// the raw-reader-error break above already covers a tripped
+		// deadline, but an explicit check keeps the loop honest regardless
+		// of how a given transport surfaces cancellation.
+		if fetchCtx.Err() != nil {
+			return nil, fetchCtx.Err()
 		}
 		codes := getCSVField(row, codesIdx)
 		if !strings.Contains(strings.ToUpper(codes), "CVE-") {

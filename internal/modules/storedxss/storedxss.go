@@ -50,6 +50,7 @@ import (
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/xssverify"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -61,14 +62,20 @@ const (
 	// inconclusive (CSP blocked it, no verifier was available, ...).
 	SeverityCritical = "critical"
 	SeverityMedium   = "medium"
-	// SeverityHigh is for a candidate execution-verification doesn't
-	// apply to at all -- a bug class whose own structural proof (a
-	// real, unescaped <a href="javascript:..."> anchor; a stored <base>
-	// tag) is already complete and unambiguous without needing to
-	// observe any script actually run (see TestDangerousSchemeLink and
-	// the "base-tag injection"/"HTML-entity-encoded javascript: scheme"
-	// sanitizer-bypass techniques).
+	// SeverityHigh is the structural-proof floor for a real, unescaped
+	// javascript:/vbscript: anchor whose execution could not be
+	// independently OBSERVED (see TestDangerousSchemeLink and the
+	// entity-encoded-scheme sanitizer-bypass technique): the surviving,
+	// one-click-exploitable anchor is strong proof on its own, so the
+	// severity stays High, but Exploited is left false until a simulated
+	// click actually fires it.
 	SeverityHigh = "high"
+	// SeverityLow is for a real, unescaped but NON-EXECUTING structural
+	// HTML injection -- a stored <base href> tag: a genuine sanitizer gap
+	// worth fixing, but it runs no script by itself, so it is never
+	// graded as XSS or marked Exploited (see the base-tag-injection
+	// sanitizer-bypass technique).
+	SeverityLow = "low"
 
 	maxPagesToRecheck = 10
 )
@@ -101,7 +108,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -468,18 +475,54 @@ func Test(ctx context.Context, client *http.Client, pageURL string, form htmlfor
 			case technique.requireExecProof:
 				confirmFn = storedJSConfirmed
 			}
-			if out := submitAndCheck(ctx, client, pageURL, form, field, bypassPayload, bypassPayload, bypassMarker, otherPages, verifier, onAttempt, confirmFn, technique.requireExecProof, "",
-				"Stored XSS via HTML sanitizer bypass ("+technique.name+") at %s",
-				func(actionURL, checkURL, location, execNote string) string {
-					return fmt.Sprintf("Submitting a crafted payload using the %q sanitizer-bypass technique (%s) into "+
-						"the %q field of the form at %s (every other field filled with a realistic value), then "+
-						"fetching %s, found that exact payload verbatim and unescaped in the response -- %s. A plain, "+
-						"unadorned marker in the same field was properly escaped/stripped, so this field does run some "+
-						"sanitizer -- but this specific construct still passed through it intact. See HackerOne report "+
-						"#988272 (Basecamp/HEY.com) for a real-world example of this exact bug shape: a working "+
-						"sanitizer with a specific bypass.%s",
-						technique.name, technique.reference, field, actionURL, checkURL, location, execNote)
-				}); len(out) > 0 {
+
+			// Two techniques need grading that differs from the ordinary
+			// "a surviving dangerous construct is executable markup"
+			// default -- both to stay honest about what was actually proven:
+			//   - base-tag injection: a real, unescaped but NON-EXECUTING
+			//     structural HTML injection -> low-severity "HTML/base-tag
+			//     injection", never labeled XSS or Exploited (structuralInjectionOnly).
+			//   - entity-encoded javascript: scheme: a real, one-click-
+			//     exploitable anchor whose scheme only a browser decodes ->
+			//     routed through the ConfirmAnchorClick execution path
+			//     (anchorClick), Exploited:false unless a simulated click fires.
+			titleFmt := "Stored XSS via HTML sanitizer bypass (" + technique.name + ") at %s"
+			descFn := func(actionURL, checkURL, location, execNote string) string {
+				return fmt.Sprintf("Submitting a crafted payload using the %q sanitizer-bypass technique (%s) into "+
+					"the %q field of the form at %s (every other field filled with a realistic value), then "+
+					"fetching %s, found that exact payload verbatim and unescaped in the response -- %s. A plain, "+
+					"unadorned marker in the same field was properly escaped/stripped, so this field does run some "+
+					"sanitizer -- but this specific construct still passed through it intact. See HackerOne report "+
+					"#988272 (Basecamp/HEY.com) for a real-world example of this exact bug shape: a working "+
+					"sanitizer with a specific bypass.%s",
+					technique.name, technique.reference, field, actionURL, checkURL, location, execNote)
+			}
+			manualPoC := ""
+			anchorClick := false
+			structural := false
+
+			switch {
+			case technique.baseTagInjection:
+				structural = true
+				titleFmt = "Stored HTML/base-tag injection at %s"
+				descFn = func(actionURL, checkURL, location, execNote string) string {
+					return fmt.Sprintf("Submitting a stored <base href> tag (%s) into the %q field of the form at %s "+
+						"(every other field filled with a realistic value), then fetching %s, found that exact tag "+
+						"verbatim and unescaped in the response -- %s. A plain, unadorned marker in the same field was "+
+						"properly escaped/stripped, so this field does run some sanitizer, but it allowlists <base> as "+
+						"harmless document metadata. This is a real sanitizer gap worth fixing (a stored <base> can "+
+						"silently re-point every later relative link/script/stylesheet on the page at an attacker origin), "+
+						"but it executes no script by itself, so it is reported as HTML injection, NOT as XSS, and is not "+
+						"marked as an exploited finding without separately demonstrated impact.%s",
+						technique.reference, field, actionURL, checkURL, location, execNote)
+				}
+			case technique.entityEncodedScheme:
+				anchorClick = true
+				manualPoC = "javascript:alert(document.cookie)"
+			}
+
+			if out := submitAndCheckWithManualPoC(ctx, client, pageURL, form, field, bypassPayload, bypassPayload, bypassMarker, otherPages, verifier, onAttempt, confirmFn, technique.requireExecProof, "",
+				titleFmt, descFn, manualPoC, anchorClick, structural); len(out) > 0 {
 				return out
 			}
 		}
@@ -511,18 +554,18 @@ func Test(ctx context.Context, client *http.Client, pageURL string, form htmlfor
 //     authcrawl's autoDismissDialogs exists for).
 //
 // Returns verifiable=false for a payload this package has no way to
-// auto-verify: "HTML-entity-encoded javascript: scheme" and
-// TestDangerousSchemeLink's own link-syntax payloads embed
-// "...script:alert(...)" inside an <a href="javascript:..."> a real
-// browser only ever executes on a CLICK, never automatically on page
-// load -- attempting to "verify" that by just loading the page would
-// always (correctly) observe no execution and wrongly read as
-// disproving a genuinely real, already structurally-proven bug. Same
-// for "base-tag injection", which has no code-execution mechanism at
-// all to verify. These keep this package's original, unconditional
-// SeverityHigh/Exploited:true -- their own structural proof (a real,
-// unescaped dangerous anchor/base tag existing at all) is already
-// complete without observing any execution.
+// auto-verify by a plain page LOAD: the "HTML-entity-encoded javascript:
+// scheme" technique and TestDangerousSchemeLink's own link-syntax
+// payloads embed an execution flag inside an <a href="javascript:..."> a
+// real browser only ever executes on a CLICK, never automatically on
+// page load -- so those are routed instead through the anchorClickExecVerify
+// path (ConfirmAnchorClick), which keeps the High structural-proof
+// severity but leaves Exploited:false until a simulated click actually
+// fires. "base-tag injection" has no code-execution mechanism at all and
+// is graded as a low-severity, non-executing structural HTML injection
+// (structuralInjectionOnly), never as XSS. In every one of these cases a
+// plain load-and-check would (correctly) observe no execution, which is
+// exactly why they do not use this load-time path.
 // deriveExecPayloads returns every candidate execution-probe variant
 // worth trying for payload, in order -- reverifyExecution tries each in
 // turn (via ConfirmGET) until one confirms, rather than betting
@@ -876,7 +919,7 @@ func reverifyExecution(ctx context.Context, client *http.Client, actionURL, meth
 // validation and get the whole submission rejected before the actually-
 // vulnerable field is ever tested).
 func submitAndCheck(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, targetField, submitValue, checkValue, marker string, otherPages []string, verifier *xssverify.Verifier, onAttempt func(string), confirmFn func(body, contentType, payload string) bool, requireExecProof bool, domTagName string, titleFmt string, descFn func(actionURL, checkURL, location, execNote string) string) []Finding {
-	return submitAndCheckWithManualPoC(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, "")
+	return submitAndCheckWithManualPoC(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, "", false, false)
 }
 
 // submitAndCheckWithManualPoC is submitAndCheck's own full implementation,
@@ -907,17 +950,37 @@ func submitAndCheck(ctx context.Context, client *http.Client, pageURL string, fo
 // get tried, same "plain payload first, fallback variant only on
 // failure" shape this project's ssti/blindsqli/reflectedxss packages
 // already use.
-func submitAndCheckWithManualPoC(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, targetField, submitValue, checkValue, marker string, otherPages []string, verifier *xssverify.Verifier, onAttempt func(string), confirmFn func(body, contentType, payload string) bool, requireExecProof bool, domTagName string, titleFmt string, descFn func(actionURL, checkURL, location, execNote string) string, manualPoC string) []Finding {
-	if out := submitAndCheckOnce(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, manualPoC, buildSubmissionData, "other fields filled with realistic values"); len(out) > 0 {
+//
+// anchorClickExecVerify, when true, means submitValue/checkValue is a
+// clickable javascript:/vbscript: anchor whose href embeds THIS attempt's
+// own ExecutionScriptJS(marker) flag (see linkscheme.go's
+// TestDangerousSchemeLink). deriveExecPayloads returns verifiable=false
+// for that shape (a javascript: href never auto-fires on load), so the
+// ordinary exec-verification path never runs for it -- instead, in the
+// verifiable=false branch below, the stored page is re-opened and a real
+// victim click on that exact anchor is simulated
+// (xssverify.ConfirmAnchorClick). A confirmed click-execution upgrades
+// the structural (High-severity) anchor to execution-confirmed Critical/
+// Exploited:true; NO confirmation keeps the High severity but leaves
+// Exploited:false -- a surviving dangerous anchor is strong structural
+// proof, but execution is never CLAIMED without an observed click. Every
+// other caller passes false for both flags and behaves exactly as before.
+//
+// structuralInjectionOnly marks a technique whose surviving construct is a
+// real, unescaped but NON-EXECUTING structural HTML injection (a stored
+// <base href> tag): it is graded low-severity and Exploited:false and is
+// never titled/described as XSS -- see submitAndCheckOnce's own grading.
+func submitAndCheckWithManualPoC(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, targetField, submitValue, checkValue, marker string, otherPages []string, verifier *xssverify.Verifier, onAttempt func(string), confirmFn func(body, contentType, payload string) bool, requireExecProof bool, domTagName string, titleFmt string, descFn func(actionURL, checkURL, location, execNote string) string, manualPoC string, anchorClickExecVerify bool, structuralInjectionOnly bool) []Finding {
+	if out := submitAndCheckOnce(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, manualPoC, anchorClickExecVerify, structuralInjectionOnly, buildSubmissionData, "other fields filled with realistic values"); len(out) > 0 {
 		return out
 	}
 	if ctx.Err() != nil {
 		return nil
 	}
-	return submitAndCheckOnce(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, manualPoC, buildSparseSubmissionData, "every other field left empty -- may trigger a validation-error/incomplete-submission path some apps only echo or store raw input on")
+	return submitAndCheckOnce(ctx, client, pageURL, form, targetField, submitValue, checkValue, marker, otherPages, verifier, onAttempt, confirmFn, requireExecProof, domTagName, titleFmt, descFn, manualPoC, anchorClickExecVerify, structuralInjectionOnly, buildSparseSubmissionData, "every other field left empty -- may trigger a validation-error/incomplete-submission path some apps only echo or store raw input on")
 }
 
-func submitAndCheckOnce(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, targetField, submitValue, checkValue, marker string, otherPages []string, verifier *xssverify.Verifier, onAttempt func(string), confirmFn func(body, contentType, payload string) bool, requireExecProof bool, domTagName string, titleFmt string, descFn func(actionURL, checkURL, location, execNote string) string, manualPoC string, buildData func(form htmlform.Form, targetField, value string) (url.Values, bool), bystanderDescription string) []Finding {
+func submitAndCheckOnce(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, targetField, submitValue, checkValue, marker string, otherPages []string, verifier *xssverify.Verifier, onAttempt func(string), confirmFn func(body, contentType, payload string) bool, requireExecProof bool, domTagName string, titleFmt string, descFn func(actionURL, checkURL, location, execNote string) string, manualPoC string, anchorClickExecVerify bool, structuralInjectionOnly bool, buildData func(form htmlform.Form, targetField, value string) (url.Values, bool), bystanderDescription string) []Finding {
 	actionURL, err := form.ResolveAction(pageURL)
 	if err != nil {
 		actionURL = pageURL
@@ -978,52 +1041,106 @@ func submitAndCheckOnce(ctx context.Context, client *http.Client, pageURL string
 
 			severity, exploited, execNote := SeverityHigh, true, ""
 			var screenshot []byte
-			if execPayloads, verifiable := deriveExecPayloads(checkValue, marker); verifiable {
-				if onAttempt != nil {
-					onAttempt("re-verifying stored XSS at " + checkURL + " with a real headless browser")
+			switch {
+			case structuralInjectionOnly:
+				// A real, unescaped but NON-EXECUTING structural HTML
+				// injection (a stored <base href> tag): it survives the
+				// sanitizer and is a genuine bug worth fixing, but it runs no
+				// script by itself. It must never be graded as XSS or marked
+				// Exploited without separately demonstrated code-execution
+				// impact, so it is capped at Low/Exploited:false here (the
+				// caller supplies a non-XSS title/description for it).
+				severity, exploited = SeverityLow, false
+				execNote = " This is a non-executing structural HTML injection: the tag survives unescaped (a real sanitizer " +
+					"gap worth fixing), but it runs no script on its own, so it is reported as HTML injection rather than XSS " +
+					"and is not marked as an exploited finding without separately demonstrated impact."
+
+			case anchorClickExecVerify:
+				// checkValue is a real, unescaped javascript:/vbscript: anchor
+				// whose href embeds THIS attempt's own ExecutionScriptJS flag
+				// (linkscheme.go's TestDangerousSchemeLink, and the entity-
+				// encoded-scheme sanitizer-bypass technique). The surviving
+				// anchor is strong STRUCTURAL proof, so severity stays High --
+				// but such a href only ever fires on a real CLICK, never
+				// automatically, so Exploited stays FALSE unless a simulated
+				// real victim click (ConfirmAnchorClick; its
+				// ClickInjectedProbesIfPresent keeps the dangerousActionWords
+				// guard, so a pre-existing dangerous control the href might
+				// have landed in is never clicked) actually executes it, which
+				// raises this to Critical/Exploited:true with a real
+				// screenshot of the executed page.
+				exploited = false
+				if verifier != nil {
+					if onAttempt != nil {
+						onAttempt("re-verifying the stored javascript: anchor at " + checkURL + " by simulating a real victim click in a headless browser")
+					}
+					if confirmed, shot := verifier.ConfirmAnchorClick(ctx, checkURL, marker); confirmed {
+						exploited = true
+						screenshot = shot
+						severity = SeverityCritical
+						execNote = " Independently re-verified in a real headless browser: loading the stored page and " +
+							"simulating a real victim click on the injected javascript: anchor actually EXECUTED JavaScript " +
+							"(confirmed via real window state, not just the surviving href string) -- a fully proven, one-" +
+							"click exploit."
+						if manualPoC != "" {
+							execNote += " Manual PoC (resubmit the same link syntax into the " + targetField + " field with a " +
+								"real payload, then click the resulting link yourself -- a real alert() popup confirms it): " + manualPoC
+						}
+					}
 				}
-				confirmedExec, shot := reverifyExecution(ctx, client, actionURL, method, form, targetField, execPayloads, checkURL, verifier, marker, buildData)
-				switch {
-				case confirmedExec:
-					screenshot = shot
-					severity, exploited = SeverityCritical, true
-					execNote = " Independently re-verified in a real headless browser: resubmitting with a real, minimal " +
-						"execution probe in place of the marker, then reloading the stored page, actually EXECUTED " +
-						"JavaScript (confirmed via real DOM/window state, not just text matching) -- this is a fully " +
-						"proven, real exploit. Manual PoC (resubmit this into the " + targetField + " field yourself -- a " +
-						"real alert() popup when the page reloads confirms it): " + humanAlertPayload(checkValue, marker)
-				case requireExecProof:
-					// This technique's confirmFn is too weak on its own (see
-					// requireExecProof's own doc comment) -- try the next
-					// checkURL instead of settling for a heuristic-only
-					// result at this one.
-					continue
-				default:
-					severity, exploited = SeverityMedium, false
-					execNote = " This has NOT been independently confirmed to execute in a real browser: resubmitting " +
-						"with a real execution probe and reloading the stored page did not observe it run (a Content-" +
-						"Security-Policy blocking inline scripts/event handlers is the most common reason, but a " +
-						"headless-browser check being unavailable in this environment is another). The unescaped/" +
-						"bypassed storage itself is still a real bug worth fixing -- but treat this as unconfirmed until " +
-						"manually verified."
+				if !exploited {
+					execNote = " The injected javascript: anchor survived unescaped (strong structural proof of a missing " +
+						"URI-scheme restriction), but its execution was NOT independently observed -- a headless-browser click " +
+						"check being unavailable in this environment, or a Content-Security-Policy blocking it, are the common " +
+						"reasons. Treat execution as unconfirmed until manually verified."
+					if manualPoC != "" {
+						execNote += " Manual PoC (resubmit this into the " + targetField + " field yourself, then click the " +
+							"resulting link -- a real alert() popup confirms it): " + manualPoC
+					}
 				}
-			} else if verifier != nil {
-				// This candidate's own shape has no execution-verification
-				// mechanism at all (see deriveExecPayload's own doc comment
-				// -- a dangerous-scheme <a href="javascript:...">/injected
-				// <base> tag only ever fires on a real click, never
-				// automatically), so severity/exploited stay at their
-				// original, unconditional SeverityHigh/Exploited:true --
-				// but this project's own screenshot policy has no "can't be
-				// execution-verified" exception: every Exploited:true
-				// finding gets one. A plain screenshot (no flag to check,
-				// so no ConfirmGET-style verification attempted) still
-				// captures real visible proof of the structural bug.
+
+			default:
+				if execPayloads, verifiable := deriveExecPayloads(checkValue, marker); verifiable {
+					if onAttempt != nil {
+						onAttempt("re-verifying stored XSS at " + checkURL + " with a real headless browser")
+					}
+					confirmedExec, shot := reverifyExecution(ctx, client, actionURL, method, form, targetField, execPayloads, checkURL, verifier, marker, buildData)
+					switch {
+					case confirmedExec:
+						screenshot = shot
+						severity, exploited = SeverityCritical, true
+						execNote = " Independently re-verified in a real headless browser: resubmitting with a real, minimal " +
+							"execution probe in place of the marker, then reloading the stored page, actually EXECUTED " +
+							"JavaScript (confirmed via real DOM/window state, not just text matching) -- this is a fully " +
+							"proven, real exploit. Manual PoC (resubmit this into the " + targetField + " field yourself -- a " +
+							"real alert() popup when the page reloads confirms it): " + humanAlertPayload(checkValue, marker)
+					case requireExecProof:
+						// This technique's confirmFn is too weak on its own (see
+						// requireExecProof's own doc comment) -- try the next
+						// checkURL instead of settling for a heuristic-only
+						// result at this one.
+						continue
+					default:
+						severity, exploited = SeverityMedium, false
+						execNote = " This has NOT been independently confirmed to execute in a real browser: resubmitting " +
+							"with a real execution probe and reloading the stored page did not observe it run (a Content-" +
+							"Security-Policy blocking inline scripts/event handlers is the most common reason, but a " +
+							"headless-browser check being unavailable in this environment is another). The unescaped/" +
+							"bypassed storage itself is still a real bug worth fixing -- but treat this as unconfirmed until " +
+							"manually verified."
+					}
+				}
+				// A verifiable==false, non-anchor, non-structural payload (no
+				// such case exists today -- base-tag and the javascript:
+				// anchors are handled by the cases above) keeps the original
+				// SeverityHigh/Exploited:true structural floor.
+			}
+
+			// Mandatory-screenshot policy applies to confirmed/Exploited:true
+			// findings only; a structural-floor Exploited:false result does
+			// not force a capture.
+			if exploited && screenshot == nil && verifier != nil {
 				screenshot = verifier.Screenshot(ctx, checkURL)
-				if manualPoC != "" {
-					execNote = " Manual PoC (resubmit this into the " + targetField + " field yourself -- a real " +
-						"alert() popup confirms it): " + manualPoC
-				}
 			}
 
 			out = append(out, Finding{
@@ -1065,7 +1182,24 @@ func submitAndCheckOnce(ctx context.Context, client *http.Client, pageURL string
 			if onAttempt != nil {
 				onAttempt("checking " + checkURL + " for the stored marker rendered in the live DOM (client-side JS, not just the raw HTML source)")
 			}
-			if verifier.ConfirmMarkerRendered(ctx, checkURL, domTagName) {
+			// Plain live-DOM check first (the common, cheaper case); if the
+			// marker isn't rendered on plain page load, fall through to the
+			// reveal-click fallback exactly as apiendpoint.go already does --
+			// stored content is routinely gated behind a safe, read-only
+			// "view details"/"see more" interaction (a product card opening a
+			// details dialog, an accordion row) and never enters the DOM
+			// until then. The reveal targeting is already allowlist- and
+			// dangerousActionWords-guarded (see
+			// ConfirmMarkerRenderedAfterReveal), so this adds no new FP
+			// surface.
+			domRendered := verifier.ConfirmMarkerRendered(ctx, checkURL, domTagName)
+			if !domRendered {
+				if onAttempt != nil {
+					onAttempt("checking " + checkURL + " for the stored marker rendered live in the DOM after a safe, read-only reveal click (e.g. a product card opening a details view)")
+				}
+				domRendered = verifier.ConfirmMarkerRenderedAfterReveal(ctx, checkURL, domTagName)
+			}
+			if domRendered {
 				same := checkURL == pageURL
 				location := "the same page"
 				if !same {

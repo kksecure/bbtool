@@ -141,6 +141,11 @@ export interface BOLACredential {
   role: string;
   username: string;
   password: string;
+  // Optional pasted session cookie for this role. When set, the role
+  // authenticates via this cookie instead of a scripted username/password
+  // login (same accepted shapes as CookieCredential.cookie). A row with a
+  // cookie does not need username/password.
+  cookie?: string;
 }
 
 export interface CookieCredential {
@@ -165,15 +170,19 @@ export interface CreateScanInput {
   enableBusinessLogicTest?: boolean;
   enableRaceConditionTest?: boolean;
   apiDocsSource?: string;
+  maxRps?: number;
   enableMassAssignmentTest?: boolean;
   enableStoredXSSTest?: boolean;
   enableRequestSmugglingTest?: boolean;
   enableVerticalBOLAWriteTest?: boolean;
+  enableAggressiveExploit?: boolean;
   enableBlindSQLiExtractionTest?: boolean;
   enableCVELookup?: boolean;
   enableVisibleBrowserDemo?: boolean;
+  enableLiveBrowser?: boolean;
   singleHostOnly?: boolean;
   singlePageURL?: string;
+  crawlFromSinglePageURL?: boolean;
   enableCredentialCorrelation?: boolean;
   enableSubdomainBruteforce?: boolean;
   enableAutoRegisterTest?: boolean;
@@ -182,7 +191,7 @@ export interface CreateScanInput {
 
 // A scan's scope_json is stored as-is server-side; parse it to read
 // scan-level options like whether port scanning was enabled.
-export function parseScope(scopeJson: string): { enablePortScan?: boolean; enableWPScan?: boolean; enableDirectoryFuzzing?: boolean; burpMCPAddr?: string; singlePageURL?: string } {
+export function parseScope(scopeJson: string): { enablePortScan?: boolean; enableWPScan?: boolean; enableDirectoryFuzzing?: boolean; burpMCPAddr?: string; singlePageURL?: string; enableLiveBrowser?: boolean } {
   try {
     return JSON.parse(scopeJson);
   } catch {
@@ -223,15 +232,19 @@ export function scopeToRescanInput(scopeJson: string): CreateScanInput | null {
     enableBusinessLogicTest: Boolean(parsed.enableBusinessLogicTest),
     enableRaceConditionTest: Boolean(parsed.enableRaceConditionTest),
     apiDocsSource: typeof parsed.apiDocsSource === "string" ? parsed.apiDocsSource : "",
+    maxRps: typeof parsed.maxRps === "number" ? parsed.maxRps : 0,
     enableMassAssignmentTest: Boolean(parsed.enableMassAssignmentTest),
     enableStoredXSSTest: Boolean(parsed.enableStoredXSSTest),
     enableRequestSmugglingTest: Boolean(parsed.enableRequestSmugglingTest),
     enableVerticalBOLAWriteTest: Boolean(parsed.enableVerticalBOLAWriteTest),
+    enableAggressiveExploit: Boolean(parsed.enableAggressiveExploit),
     enableBlindSQLiExtractionTest: Boolean(parsed.enableBlindSQLiExtractionTest),
     enableCVELookup: Boolean(parsed.enableCVELookup),
     enableVisibleBrowserDemo: Boolean(parsed.enableVisibleBrowserDemo),
+    enableLiveBrowser: Boolean(parsed.enableLiveBrowser),
     singleHostOnly: Boolean(parsed.singleHostOnly),
     singlePageURL: typeof parsed.singlePageURL === "string" ? parsed.singlePageURL : "",
+    crawlFromSinglePageURL: Boolean(parsed.crawlFromSinglePageURL),
     enableCredentialCorrelation: Boolean(parsed.enableCredentialCorrelation),
     enableSubdomainBruteforce: Boolean(parsed.enableSubdomainBruteforce),
     enableAutoRegisterTest: Boolean(parsed.enableAutoRegisterTest),
@@ -262,10 +275,10 @@ export const api = {
   // it wherever it paused. Fails with a clear error if this scan has no
   // authenticated session tracked for that host at all (e.g. a stale
   // popup left open after the scan finished).
-  submitSessionCookie: (scanId: string, host: string, cookie: string) =>
+  submitSessionCookie: (scanId: string, host: string, role: string, cookie: string) =>
     request<{ status: string }>(`/scans/${scanId}/session-cookie`, {
       method: "POST",
-      body: JSON.stringify({ host, cookie }),
+      body: JSON.stringify({ host, role, cookie }),
     }),
   // skipPage is the Live Activity view's per-page Skip control --
   // stops every further vulnerability check against that exact page
@@ -362,6 +375,10 @@ export interface LogEventData {
 
 export interface SessionExpiredEventData {
   host: string;
+  // role names which BOLA/IDOR role's session expired (e.g. "PR"), so the
+  // popup can ask for that specific role's fresh cookie. Empty/absent for
+  // the host's single main authenticated session.
+  role?: string;
 }
 
 export function subscribeToScan(id: string, onEvent: (ev: ScanEvent) => void): () => void {
@@ -378,4 +395,104 @@ export function subscribeToScan(id: string, onEvent: (ev: ScanEvent) => void): (
     });
   }
   return () => source.close();
+}
+
+// ---- Live Browser (scope.enableLiveBrowser) ----
+
+export interface LiveSummary {
+  id: number;
+  time: string;
+  module: string;
+  method: string;
+  url: string;
+  host: string;
+  status: number;
+  reqSize: number;
+  respSize: number;
+  contentType?: string;
+  durationMs: number;
+  error?: string;
+  tunnel?: boolean;
+}
+
+export interface LiveStats {
+  active: boolean;
+  total: number;
+  byModule: Record<string, number>;
+}
+
+export interface LiveEntry extends LiveSummary {
+  reqHeaders: string;
+  reqTruncated: boolean;
+  respHeaders: string;
+  respTruncated: boolean;
+  reqBody: string;
+  respBody: string;
+  respBinary: boolean;
+}
+
+export type LiveEvent =
+  | { type: "snapshot"; data: { stats: LiveStats; entries: LiveSummary[] } }
+  | { type: "batch"; data: LiveSummary[] }
+  | { type: "stats"; data: LiveStats }
+  | { type: "stopped"; data: LiveStats };
+
+// subscribeLive streams a scan's live request feed. The server answers
+// 404 until the scan's tap exists (scan queued / not started), so this
+// reconnects every few seconds until it gets a stream, and stops
+// reconnecting once the tap reports "stopped".
+export function subscribeLive(
+  id: string,
+  onEvent: (ev: LiveEvent) => void,
+  onState: (connected: boolean) => void,
+  keepRetrying: () => boolean,
+): () => void {
+  let source: EventSource | null = null;
+  let retry: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
+  let finished = false;
+  const connect = () => {
+    if (closed || finished) return;
+    source = new EventSource(`/api/scans/${id}/live/stream`);
+    source.onopen = () => onState(true);
+    for (const type of ["snapshot", "batch", "stats", "stopped"] as const) {
+      source.addEventListener(type, (e) => {
+        try {
+          const data = JSON.parse((e as MessageEvent<string>).data);
+          if (type === "stopped") finished = true;
+          onEvent({ type, data } as LiveEvent);
+        } catch {
+          // ignore malformed frames
+        }
+      });
+    }
+    source.onerror = () => {
+      onState(false);
+      source?.close();
+      if (!closed && !finished && keepRetrying()) retry = setTimeout(connect, 3000);
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (retry) clearTimeout(retry);
+    source?.close();
+  };
+}
+
+export function getLiveEntry(scanId: string, entryId: number): Promise<LiveEntry> {
+  return request<LiveEntry>(`/scans/${scanId}/live/entries/${entryId}`);
+}
+
+// queryLive asks the server for captured requests of one module and/or
+// matching a URL search, newest first. The pane only holds the newest
+// few thousand rows itself, which a noisy module (fuzz) can fill alone.
+// before: only requests older than this id (paging through history).
+export function queryLive(scanId: string, module: string, q: string, limit = 500, before = 0): Promise<LiveSummary[]> {
+  const p = new URLSearchParams();
+  if (before > 0) p.set("before", String(before));
+  if (module) p.set("module", module);
+  if (q) p.set("q", q);
+  p.set("limit", String(limit));
+  return request<LiveSummary[]>(`/scans/${scanId}/live/entries?${p.toString()}`);
 }

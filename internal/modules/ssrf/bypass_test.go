@@ -30,29 +30,59 @@ func newFakeFilteredFetcher(t *testing.T, blockedPlainHost, filterBypassForm str
 	}))
 }
 
-func TestTest_ConfirmsBlacklistBypassViaDecimalIP(t *testing.T) {
+// TestTest_BlacklistBypassWithoutOOB_DropsUnprovenSignal locks in the
+// precondition-only fix: a blacklist-filter bypass is NOT reported on its
+// own. Without a real OOB provider wired (nil confirmer), the bypass
+// signal proves only that the filter is string-shaped, never that the
+// request reached an internal service -- so it is DROPPED entirely, the
+// same way the protocol-scheme precondition is (oobConfirmOrDrop). The
+// old Exploited:false "filter bypassed, verify manually" High finding is
+// gone on purpose.
+func TestTest_BlacklistBypassWithoutOOB_DropsUnprovenSignal(t *testing.T) {
 	srv := newFakeFilteredFetcher(t, "127.0.0.1", "2130706433")
 	defer srv.Close()
 
 	findings := Test(context.Background(), srv.Client(), srv.URL+"/?url=http://example.com/harmless", nil, nil, nil)
+	for _, f := range findings {
+		if strings.Contains(f.Title, "filter bypassed") {
+			t.Errorf("a blacklist-bypass precondition must not be reported without a real OOB confirmation, got %+v", f)
+		}
+		if f.Exploited {
+			t.Errorf("no Exploited finding should come out of an unconfirmed bypass, got %+v", f)
+		}
+	}
+}
+
+// TestTest_BlacklistBypassWithOOB_ReportsConfirmedCritical proves the
+// other half: the SAME bypassed-filter target, once a real OOB callback
+// is observed on that parameter, becomes a Critical/Exploited:true
+// confirmed blind-SSRF finding -- the only outcome that survives the
+// oobConfirmOrDrop gate.
+func TestTest_BlacklistBypassWithOOB_ReportsConfirmedCritical(t *testing.T) {
+	srv := newFakeFilteredFetcher(t, "127.0.0.1", "2130706433")
+	defer srv.Close()
+
+	confirmer := &fakeConfirmer{confirmed: true, detail: "real DNS interaction observed for the collaborator host"}
+	findings := Test(context.Background(), srv.Client(), srv.URL+"/?url=http://example.com/harmless", nil, confirmer, nil)
+
 	var found *Finding
 	for i := range findings {
-		if strings.Contains(findings[i].Title, "filter bypassed") {
+		if findings[i].Title == "Blind SSRF confirmed via real OOB callback" {
 			found = &findings[i]
 		}
 	}
 	if found == nil {
-		t.Fatalf("expected a filter-bypass finding, got %+v", findings)
+		t.Fatalf("expected a confirmed blind-SSRF finding once a real OOB callback is observed, got %+v", findings)
 	}
-	// Exploited is deliberately false: a bypassed filter's own rejection
-	// wording not reappearing is real evidence, but not automatic proof
-	// the request actually reached an internal service -- the finding's
-	// own description says to verify that manually.
-	if found.Exploited || found.Severity != SeverityHigh {
-		t.Errorf("expected Exploited=false, High severity, got %+v", found)
+	if !found.Exploited || found.Severity != SeverityCritical {
+		t.Errorf("expected Exploited=true, Critical severity, got %+v", found)
 	}
-	if !strings.Contains(found.Evidence, "2130706433") {
-		t.Errorf("expected the decimal-encoded bypass URL in evidence, got %q", found.Evidence)
+	// The unproven "filter bypassed" signal must NOT also be emitted
+	// alongside the confirmed finding.
+	for _, f := range findings {
+		if strings.Contains(f.Title, "filter bypassed") {
+			t.Errorf("the unproven bypass signal must not accompany the confirmed finding, got %+v", f)
+		}
 	}
 }
 

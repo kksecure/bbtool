@@ -43,6 +43,7 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -154,7 +155,7 @@ func NewClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
 	jar, _ := cookiejar.New(nil)
-	return &http.Client{Timeout: 20 * time.Second, Transport: transport, Jar: jar}
+	return &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport), Jar: jar}
 }
 
 func bodiesLookSimilar(a, b string) bool {
@@ -231,6 +232,46 @@ func scanForTokenField(m map[string]any, depth int) (string, string, bool) {
 		}
 	}
 	return "", "", false
+}
+
+// authSuccessFieldNameRe matches a JSON key that plausibly carries a
+// real, COMPLETED-authentication artifact -- a full session/auth token
+// or JWT handed back ONLY once the second factor has actually passed.
+// Deliberately distinct from tempTokenFieldNameRe: a tmpToken/mfaToken/
+// challengeId is the still-PENDING token a wrong code also echoes, so it
+// must NOT count as proof of a completed auth. This recognizes the
+// positive "you are now authenticated" signal (an auth token present in
+// the accepted response and absent from the wrong-code baseline).
+var authSuccessFieldNameRe = regexp.MustCompile(`(?i)^(authentication|token|jwt|bearer)$|access[-_]?token|auth[-_]?token|id[-_]?token|refresh[-_]?token|session[-_]?(token|id)|bearer[-_]?token`)
+
+// hasAuthSuccessField reports whether body carries a real auth/session
+// token field anywhere in its JSON (recursive, generic walk) -- the
+// positive auth-outcome marker BruteForceVerify requires before it will
+// claim a confirmed bypass. Read-only parsing of an already-fetched
+// body; no network traffic.
+func hasAuthSuccessField(body string) bool {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		return false
+	}
+	return scanForAuthSuccessField(raw, 0)
+}
+
+func scanForAuthSuccessField(m map[string]any, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	for k, v := range m {
+		if s, ok := v.(string); ok && authSuccessFieldNameRe.MatchString(k) && s != "" {
+			return true
+		}
+		if nested, ok := v.(map[string]any); ok {
+			if scanForAuthSuccessField(nested, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // DetectPendingChallenge submits a REAL login (username/password MUST
@@ -440,18 +481,51 @@ func BruteForceVerify(ctx context.Context, client *http.Client, baseURL string, 
 			continue // the baseline itself shifted -- don't trust the earlier difference as a real bypass
 		}
 
-		out = append(out, Finding{
-			Title:    "Second-factor (2FA/OTP) code bypassed with a common/predictable value",
-			Severity: SeverityCritical, Exploited: true,
-			Description: fmt.Sprintf("Submitting the common/predictable code %q to %s produced a response (status %d, %d bytes) that "+
-				"differs from every wrong code's response (status %d, %d bytes), reproduced twice, after only %d attempts with no "+
-				"rate-limiting or lockout observed. This account's second-factor protection can be bypassed by anyone who simply "+
-				"tries a short list of common codes -- the entire point of requiring a second factor is defeated.",
-				code, fullURL, status, len(body), wrongStatus, len(wrongBody), attempted),
-			Evidence:   fmt.Sprintf("guessed code: %q | wrong-code baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes", code, wrongStatus, len(wrongBody), status2b, len(body2b)),
-			URL:        fullURL,
-			RawRequest: rawReq2,
-		})
+		// Upgrade 1: turn the strong differential into a POSITIVE
+		// auth-outcome confirmation. Everything above proves the accepted
+		// code's response DIFFERS from every wrong code's, reproduces, and
+		// survives a fresh-wrong re-baseline (lockout guard) -- but a
+		// "different but not actually a bypass" response could still clear
+		// all of that. So Exploited:true is kept ONLY when the accepted
+		// response ALSO carries a real auth-token/session field (a
+		// completed-authentication artifact, NOT the still-pending
+		// tmpToken/challenge token) that the wrong-code baseline did NOT. If
+		// the differential holds but no such marker is present, the finding
+		// is still reported -- downgraded to Exploited:false, a strong
+		// differential rather than a proven bypass. Read-only parsing of
+		// already-fetched bodies -- no extra requests.
+		markerConfirmed := hasAuthSuccessField(body2b) && !hasAuthSuccessField(wrongBody)
+		if markerConfirmed {
+			out = append(out, Finding{
+				Title:    "Second-factor (2FA/OTP) code bypassed with a common/predictable value",
+				Severity: SeverityCritical, Exploited: true,
+				Description: fmt.Sprintf("Submitting the common/predictable code %q to %s produced a response (status %d, %d bytes) that "+
+					"differs from every wrong code's response (status %d, %d bytes), reproduced twice, after only %d attempts with no "+
+					"rate-limiting or lockout observed, AND carries a real authentication/session token that every wrong code's response "+
+					"lacked -- a positively confirmed completed-auth outcome, not merely a different response shape. This account's "+
+					"second-factor protection can be bypassed by anyone who simply tries a short list of common codes -- the entire point "+
+					"of requiring a second factor is defeated.",
+					code, fullURL, status, len(body), wrongStatus, len(wrongBody), attempted),
+				Evidence:   fmt.Sprintf("guessed code: %q | wrong-code baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes | auth-token/session present in accepted response, absent from wrong-code baseline", code, wrongStatus, len(wrongBody), status2b, len(body2b)),
+				URL:        fullURL,
+				RawRequest: rawReq2,
+			})
+		} else {
+			out = append(out, Finding{
+				Title:    "Second-factor (2FA/OTP) code verification: strong accepted-vs-rejected differential (auth success not positively confirmed)",
+				Severity: SeverityHigh, Exploited: false,
+				Description: fmt.Sprintf("Submitting the common/predictable code %q to %s produced a response (status %d, %d bytes) that "+
+					"differs from every wrong code's response (status %d, %d bytes), reproduced twice and surviving a fresh-wrong "+
+					"re-baseline, after only %d attempts with no rate-limiting or lockout observed. However, the accepted response did not "+
+					"expose a positive auth-success marker (a real authentication/session token present here and absent from every wrong "+
+					"code), so a completed authentication could not be positively confirmed from the response alone. Reported as a strong "+
+					"differential worth manual verification rather than a proven bypass, to avoid overclaiming.",
+					code, fullURL, status, len(body), wrongStatus, len(wrongBody), attempted),
+				Evidence:   fmt.Sprintf("guessed code: %q | wrong-code baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes | strong differential, auth-success not positively confirmed", code, wrongStatus, len(wrongBody), status2b, len(body2b)),
+				URL:        fullURL,
+				RawRequest: rawReq2,
+			})
+		}
 		_ = rawReq
 		break // one confirmed bypass is enough
 	}

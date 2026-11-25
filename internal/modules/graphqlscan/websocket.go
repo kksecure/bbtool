@@ -57,12 +57,12 @@ func httpToWS(endpointURL string) (string, error) {
 // legitOrigin should be the scheme+host GraphQL itself is served from;
 // cookieHeader (may be empty) carries a real authenticated session, if
 // one is available for this host.
-func TestWebSocketCSWSH(ctx context.Context, endpointURL, legitOrigin, cookieHeader string) []Finding {
+func TestWebSocketCSWSH(ctx context.Context, endpointURL, legitOrigin, cookieHeader string, aggressive bool) []Finding {
 	wsURL, err := httpToWS(endpointURL)
 	if err != nil {
 		return nil
 	}
-	findings := wsscan.CheckOriginValidation(ctx, wsURL, legitOrigin, cookieHeader)
+	findings := wsscan.CheckOriginValidation(ctx, wsURL, legitOrigin, cookieHeader, aggressive)
 	out := make([]Finding, 0, len(findings))
 	for _, f := range findings {
 		if f.Severity == wsscan.SeverityInfo {

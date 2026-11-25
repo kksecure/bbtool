@@ -6,6 +6,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+
+	"bbtool/internal/ratelimit"
 	"strings"
 	"time"
 )
@@ -58,7 +60,7 @@ type Corroboration struct {
 // keeps the honest version-only finding.
 func CorroborateGenuinePHP(ctx context.Context, client *http.Client, pageURL string) Corroboration {
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, nil)}
 	}
 	// A shallow copy that never follows a redirect, so the benign probe
 	// can never be bounced onto a different (possibly out-of-scope) host.

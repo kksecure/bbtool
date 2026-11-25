@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   api,
@@ -16,6 +16,7 @@ import {
 } from "../api/client";
 import { SeverityBadge, StatusBadge } from "../components/SeverityBadge";
 import { SeverityDonut } from "../components/SeverityDonut";
+import LivePane from "../components/LivePane";
 
 const PHASES = ["recon", "probe", "portscan", "webenum", "dorking", "wpscan", "authcrawl", "vuln", "report", "done"];
 
@@ -220,6 +221,9 @@ const PHASE_LABELS: Record<string, string> = {
 export default function ScanDetail() {
   const { id } = useParams<{ id: string }>();
   const [scan, setScan] = useState<Scan | null>(null);
+  // Width the Live Browser pane occupies on the right (0 when closed/absent).
+  const [livePaneWidth, setLivePaneWidth] = useState(0);
+  const onLivePaneWidth = useCallback((w: number) => setLivePaneWidth(w), []);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [logs, setLogs] = useState<LogEventData[]>([]);
@@ -268,10 +272,12 @@ export default function ScanDetail() {
   // verified is genuinely exploited, never a generic template.
   const [hohGuide, setHohGuide] = useState<Record<number, { summary: string; steps: string[] }>>({});
   // expiredSessionHosts is a queue: a scan testing several
-  // authenticated hosts at once could have more than one session die
-  // around the same time, so each gets its own turn in the popup
-  // rather than one host's dead session silently overwriting another's.
-  const [expiredSessionHosts, setExpiredSessionHosts] = useState<string[]>([]);
+  // authenticated hosts/roles at once could have more than one session
+  // die around the same time, so each gets its own turn in the popup
+  // rather than one dead session silently overwriting another's. Each
+  // entry carries the role (BOLA/IDOR role name, or "" for the host's
+  // main session) so the popup can ask for that specific role's cookie.
+  const [expiredSessionHosts, setExpiredSessionHosts] = useState<{ host: string; role: string }[]>([]);
   // dbUnavailableMessage is non-null exactly while the server's own
   // MySQL/MariaDB connection is down -- set on a "dbUnavailable" SSE
   // event (broadcast to every open scan page, not just this one, since
@@ -741,7 +747,10 @@ export default function ScanDetail() {
         api.getScan(id).then(setScan).catch(() => {});
       } else if (ev.type === "sessionExpired") {
         const data = ev.data as SessionExpiredEventData;
-        setExpiredSessionHosts((prev) => (prev.includes(data.host) ? prev : [...prev, data.host]));
+        const role = data.role ?? "";
+        setExpiredSessionHosts((prev) =>
+          prev.some((e) => e.host === data.host && e.role === role) ? prev : [...prev, { host: data.host, role }],
+        );
       } else if (ev.type === "dbUnavailable") {
         const data = ev.data as { message?: string };
         setDbUnavailableMessage(data.message ?? "Database connection lost -- scans are paused and will resume automatically.");
@@ -774,6 +783,20 @@ export default function ScanDetail() {
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [scan?.status]);
+
+  // Once the scan reaches a terminal state, every session watch it had is
+  // cleared server-side, so a "session expired" popup left open can no
+  // longer be answered (submitting just errors with "scan already
+  // finished"). Auto-dismiss any queued popup so the user isn't stuck
+  // pasting cookies into a dead scan -- a fresh cookie now means a new
+  // scan, not resuming this one.
+  useEffect(() => {
+    if (scan && scan.status !== "running" && expiredSessionHosts.length > 0) {
+      setExpiredSessionHosts([]);
+      setSessionCookieInput("");
+      setSessionCookieError(null);
+    }
+  }, [scan?.status, expiredSessionHosts.length]);
 
   const visibleFindings = severityFilter
     ? findings.filter((f) => f.severity.toLowerCase() === severityFilter)
@@ -856,12 +879,12 @@ export default function ScanDetail() {
   // its own turn) and the paused testing on it resumes immediately.
   async function submitSessionCookie() {
     if (!id || expiredSessionHosts.length === 0) return;
-    const host = expiredSessionHosts[0];
+    const entry = expiredSessionHosts[0];
     setSessionCookieSubmitting(true);
     setSessionCookieError(null);
     try {
-      await api.submitSessionCookie(id, host, sessionCookieInput);
-      setExpiredSessionHosts((prev) => prev.filter((h) => h !== host));
+      await api.submitSessionCookie(id, entry.host, entry.role, sessionCookieInput);
+      setExpiredSessionHosts((prev) => prev.filter((e) => !(e.host === entry.host && e.role === entry.role)));
       setSessionCookieInput("");
     } catch (e) {
       setSessionCookieError(e instanceof Error ? e.message : String(e));
@@ -1108,7 +1131,10 @@ export default function ScanDetail() {
   }
 
   return (
-    <div>
+    <div style={livePaneWidth ? { marginRight: livePaneWidth } : undefined}>
+      {scopeOpts.enableLiveBrowser && id && (
+        <LivePane scanId={id} running={scan.status === "running" || scan.status === "pending"} onWidthChange={onLivePaneWidth} />
+      )}
       {dbUnavailableMessage && (
         <div
           style={{
@@ -1130,11 +1156,25 @@ export default function ScanDetail() {
           }}
         >
           <div className="panel" style={{ maxWidth: "480px", width: "90%" }}>
-            <h3 style={{ marginTop: 0 }}>Session expired: {expiredSessionHosts[0]}</h3>
+            <h3 style={{ marginTop: 0 }}>
+              Session expired:{" "}
+              {expiredSessionHosts[0].role
+                ? `role "${expiredSessionHosts[0].role}" on ${expiredSessionHosts[0].host}`
+                : expiredSessionHosts[0].host}
+            </h3>
             <p className="muted">
-              The authenticated session on <strong>{expiredSessionHosts[0]}</strong> looks like it
-              died (redirected to a login page) -- testing on this host is paused. Log in again
-              in your own browser, copy the fresh session cookie, and paste it below to resume.
+              The authenticated session{" "}
+              {expiredSessionHosts[0].role ? (
+                <>
+                  for the <strong>{expiredSessionHosts[0].role}</strong> role on{" "}
+                  <strong>{expiredSessionHosts[0].host}</strong>
+                </>
+              ) : (
+                <>on <strong>{expiredSessionHosts[0].host}</strong></>
+              )}{" "}
+              looks like it died (redirected to a login page) -- testing is paused. Log in again
+              in your own browser{expiredSessionHosts[0].role ? ` as the "${expiredSessionHosts[0].role}" role` : ""},
+              copy the fresh session cookie, and paste it below to resume.
             </p>
             {sessionCookieError && <div className="error-box">{sessionCookieError}</div>}
             <textarea
@@ -1157,7 +1197,7 @@ export default function ScanDetail() {
             </div>
             {expiredSessionHosts.length > 1 && (
               <p className="muted" style={{ marginTop: "0.5rem" }}>
-                {expiredSessionHosts.length - 1} more host{expiredSessionHosts.length > 2 ? "s" : ""} also waiting.
+                {expiredSessionHosts.length - 1} more session{expiredSessionHosts.length > 2 ? "s" : ""} also waiting.
               </p>
             )}
           </div>

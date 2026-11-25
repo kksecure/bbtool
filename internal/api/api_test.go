@@ -55,13 +55,16 @@ func TestCreateScanRequest_ToScope_CarriesEveryOptIntoScope(t *testing.T) {
 		EnableBusinessLogicTest:       true,
 		EnableRaceConditionTest:       true,
 		APIDocsSource:                 "https://example.com/openapi.json",
+		MaxRPS:                        10,
 		EnableMassAssignmentTest:      true,
 		EnableStoredXSSTest:           true,
 		EnableRequestSmugglingTest:    true,
 		EnableVerticalBOLAWriteTest:   true,
+		EnableAggressiveExploit:       true,
 		EnableBlindSQLiExtractionTest: true,
 		EnableCVELookup:               true,
 		EnableVisibleBrowserDemo:      true,
+		EnableLiveBrowser:             true,
 		SingleHostOnly:                true,
 		SinglePageURL:                 "https://example.com/checkout",
 		CookieCredentials:             []scope.CookieCredential{{Host: "portal.example.com", Cookie: "session=abc"}},
@@ -72,8 +75,8 @@ func TestCreateScanRequest_ToScope_CarriesEveryOptIntoScope(t *testing.T) {
 	if !sc.EnablePortScan || !sc.EnableWPScan || !sc.EnableDirectoryFuzzing || !sc.EnableHiddenParamDiscovery || !sc.EnableFileUploadTest || !sc.CheckCDNScripts ||
 		!sc.EnableAuthHardeningTest || !sc.EnableBusinessLogicTest || !sc.EnableRaceConditionTest ||
 		!sc.EnableMassAssignmentTest || !sc.EnableStoredXSSTest || !sc.EnableRequestSmugglingTest ||
-		!sc.EnableVerticalBOLAWriteTest || !sc.EnableBlindSQLiExtractionTest || !sc.EnableCVELookup ||
-		!sc.EnableVisibleBrowserDemo || !sc.SingleHostOnly {
+		!sc.EnableVerticalBOLAWriteTest || !sc.EnableAggressiveExploit || !sc.EnableBlindSQLiExtractionTest || !sc.EnableCVELookup ||
+		!sc.EnableVisibleBrowserDemo || !sc.EnableLiveBrowser || !sc.SingleHostOnly {
 		t.Errorf("toScope() dropped at least one bool opt-in: %+v", sc)
 	}
 	if sc.RootDomain != "example.com" {
@@ -81,6 +84,19 @@ func TestCreateScanRequest_ToScope_CarriesEveryOptIntoScope(t *testing.T) {
 	}
 	if sc.APIDocsSource != req.APIDocsSource {
 		t.Errorf("APIDocsSource = %q, want %q", sc.APIDocsSource, req.APIDocsSource)
+	}
+	if sc.MaxRPS != req.MaxRPS {
+		t.Errorf("MaxRPS = %d, want %d (toScope dropped the rate cap)", sc.MaxRPS, req.MaxRPS)
+	}
+	// Normalized must carry MaxRPS through AND clamp it to [0,100].
+	if got := sc.Normalized().MaxRPS; got != 10 {
+		t.Errorf("Normalized().MaxRPS = %d, want 10 (dropped by Normalized)", got)
+	}
+	if got := (scope.Scope{MaxRPS: 999}).Normalized().MaxRPS; got != 100 {
+		t.Errorf("Normalized() clamp: MaxRPS 999 -> %d, want 100", got)
+	}
+	if got := (scope.Scope{MaxRPS: -5}).Normalized().MaxRPS; got != 0 {
+		t.Errorf("Normalized() clamp: MaxRPS -5 -> %d, want 0 (no limit)", got)
 	}
 	if sc.BurpMCPAddr != req.BurpMCPAddr {
 		t.Errorf("BurpMCPAddr = %q, want %q", sc.BurpMCPAddr, req.BurpMCPAddr)

@@ -67,14 +67,14 @@
 //   - The old test compared a VALID Brotli body against a RANDOM-BYTES
 //     negative control and flagged when valid "succeeded" and garbage
 //     "failed". Two real-world effects made that a false positive:
-//       (a) WAFs (Imperva's own included -- they shipped dedicated
-//           Node2Shell rules) now BLOCK malicious/garbage Brotli-shaped
-//           request bodies with a 403, so "garbage 403s" says nothing
-//           about whether Node decoded anything -- it's the WAF, not
-//           the runtime.
-//       (b) The garbage request was fired exactly once with no re-
-//           verification, so a single transient edge/rate-limit 403
-//           during an aggressive scan clinched a bogus finding.
+//     (a) WAFs (Imperva's own included -- they shipped dedicated
+//     Node2Shell rules) now BLOCK malicious/garbage Brotli-shaped
+//     request bodies with a 403, so "garbage 403s" says nothing
+//     about whether Node decoded anything -- it's the WAF, not
+//     the runtime.
+//     (b) The garbage request was fired exactly once with no re-
+//     verification, so a single transient edge/rate-limit 403
+//     during an aggressive scan clinched a bogus finding.
 //     Live, every edutech.zone /admin/* "finding" this produced was an
 //     auth-gated route that 307-redirected to a login page: the scanner
 //     followed the redirect, read the login page's 200 as "success",
@@ -82,28 +82,30 @@
 //
 //   - The rewrite proves decode by a WAF-robust, redirect-safe
 //     differential instead:
-//       1. No redirects are followed. The uncompressed baseline must be
-//          a genuine 2xx AT THE ENDPOINT ITSELF -- a 3xx to a login
-//          wall / a 401/403 means the endpoint never processes a body
-//          here, so it is skipped outright (this alone kills the whole
-//          edutech.zone false-positive class).
-//       2. The endpoint must actually PARSE the JSON body: the same
-//          request with deliberately MALFORMED JSON must be rejected.
-//          If malformed JSON is accepted like valid JSON the body is
-//          ignored, and no decode can be inferred -- skip.
-//       3. The decisive signal is the SAME well-formed Brotli bytes
-//          sent twice, differing ONLY by the Content-Encoding: br
-//          header:
-//            - WITH br  -> server decodes -> valid JSON -> success.
-//            - WITHOUT  -> server sees raw Brotli bytes as the JSON
-//              body -> parse fails -> error.
-//          Because the bytes are identical, a WAF (or any content-based
-//          block) would treat both the same, so a pass here can ONLY be
-//          the server's own Content-Encoding-driven decode -- never a
-//          WAF artifact, a transient block, or a server that ignores
-//          Content-Encoding.
-//       4. The differential is re-verified a second time; a one-off
-//          fluke in either direction withholds the finding.
+//     1. No redirects are followed. The uncompressed baseline must be
+//     a genuine 2xx AT THE ENDPOINT ITSELF -- a 3xx to a login
+//     wall / a 401/403 means the endpoint never processes a body
+//     here, so it is skipped outright (this alone kills the whole
+//     edutech.zone false-positive class).
+//     2. The endpoint must actually PARSE the JSON body: the same
+//     request with deliberately MALFORMED JSON must be rejected.
+//     If malformed JSON is accepted like valid JSON the body is
+//     ignored, and no decode can be inferred -- skip.
+//     3. The decisive signal is the SAME well-formed Brotli bytes
+//     sent twice, differing ONLY by the Content-Encoding: br
+//     header:
+//
+//   - WITH br  -> server decodes -> valid JSON -> success.
+//
+//   - WITHOUT  -> server sees raw Brotli bytes as the JSON
+//     body -> parse fails -> error.
+//     Because the bytes are identical, a WAF (or any content-based
+//     block) would treat both the same, so a pass here can ONLY be
+//     the server's own Content-Encoding-driven decode -- never a
+//     WAF artifact, a transient block, or a server that ignores
+//     Content-Encoding.
+//     4. The differential is re-verified a second time; a one-off
+//     fluke in either direction withholds the finding.
 //
 // The probe body sent is always a VALID, well-formed Brotli stream
 // (built with a real encoder, never hand-crafted or malformed) --
@@ -128,7 +130,7 @@ import (
 	"bbtool/internal/rawreq"
 )
 
-const SeverityHigh = "high"
+const SeverityMedium = "medium"
 
 // Finding is one observation from this package.
 type Finding struct {
@@ -306,8 +308,15 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 	}
 
 	return &Finding{
-		Title:    "Node.js \"Node2Shell\" (CVE-2026-111497) attack surface: endpoint decodes Brotli request bodies",
-		Severity: SeverityHigh, Exploited: false,
+		// Medium, not High: this observes only that the endpoint DECODES a
+		// Content-Encoding: br body (normal, patched-Express behavior) -- the
+		// Node.js runtime version is never checked (Node exposes no standard
+		// version header), so this is an attack-SURFACE/decoding observation,
+		// NOT a CVE-confirmed vulnerability. The brotli-decode differential
+		// below is sound; the severity reflects that the CVE precondition (an
+		// affected Node version) remains unproven.
+		Title:    "Node.js Brotli request-body decoding observed (potential CVE-2026-111497 / \"Node2Shell\" attack surface)",
+		Severity: SeverityMedium, Exploited: false,
 		Description: fmt.Sprintf(
 			"The exact same well-formed Brotli-compressed JSON body was sent to %s %s twice, differing ONLY by the Content-Encoding: br "+
 				"header. WITH the header the server accepted it (status %d, a genuine success matching the uncompressed baseline); WITHOUT "+

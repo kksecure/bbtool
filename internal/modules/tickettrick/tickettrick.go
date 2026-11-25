@@ -38,6 +38,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 // Finding is a single detected helpdesk-exposure precondition.
@@ -139,7 +140,7 @@ func slugCandidates(rootDomain string) []string {
 func newHTTPClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // Scan checks whether rootDomain's company name is registered on a

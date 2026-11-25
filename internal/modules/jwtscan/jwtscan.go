@@ -39,6 +39,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -132,17 +133,21 @@ func AnalyzeClaims(t Token, pageURL string) []Finding {
 	var out []Finding
 	if alg, _ := header["alg"].(string); strings.EqualFold(alg, "none") {
 		out = append(out, Finding{
-			Title:    "JWT issued with alg=none",
-			Severity: SeverityHigh,
-			// Exploited deliberately false: this is a passive decode-
-			// only observation -- no request is ever sent to confirm
-			// the server actually accepts a forged token, unlike the
-			// properly-verified TestNoneAlgorithm below (which DOES
-			// replay before claiming acceptance). Found live as a real
-			// false-positive gap: a token that's inert (a client-side-
-			// only analytics/feature-flag value that merely looks like
-			// a JWT, or a stale/unused cookie) previously got reported
-			// as confirmed exploitation with zero verification.
+			Title: "JWT issued with alg=none",
+			// Low, not High: this is a PASSIVE header decode only. An inert
+			// token that merely looks like a JWT (a client-side-only
+			// analytics/feature-flag value, a stale/unused cookie) will read
+			// as alg=none here while no server ever treats it as an auth
+			// token -- so a High passive finding is a false positive. The
+			// genuine High-severity signal is forge-and-replay acceptance,
+			// which only TestNoneAlgorithm below confirms (it replays against
+			// two baselines before claiming acceptance). Found live as a real
+			// false-positive gap: this passive observation was previously
+			// reported High (and once even as confirmed exploitation) with
+			// zero verification.
+			Severity: SeverityLow,
+			// Exploited deliberately false: no request is ever sent here to
+			// confirm the server actually accepts a forged token.
 			Exploited:   false,
 			Description: fmt.Sprintf("A JWT found in %s already uses the unsigned \"none\" algorithm -- it's not signed at all. This alone doesn't confirm the server accepts it; verify manually or check this scan's own TestNoneAlgorithm result for this same token.", t.Source),
 			Evidence:    t.Raw,
@@ -204,7 +209,7 @@ func newReplayClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -374,23 +379,42 @@ func TestNoneAlgorithm(ctx context.Context, t Token, targetURL string) Finding {
 		return Finding{Title: "Could not test JWT alg=none acceptance", Severity: SeverityInfo,
 			Description: err.Error(), URL: targetURL}
 	}
+	var noneFinding Finding
 	switch {
 	case undecidable:
-		return Finding{Title: "Tried JWT alg=none forgery; couldn't verify", Severity: SeverityInfo,
+		noneFinding = Finding{Title: "Tried JWT alg=none forgery; couldn't verify", Severity: SeverityInfo,
 			Description: "Forged an alg=none token from " + t.Source + " and replayed it against " + targetURL +
 				", but either that URL responds the same way with or without real credentials, or the result didn't reproduce " +
 				"on a second, independent request, so acceptance couldn't be confirmed either way.",
 			Evidence: forged, URL: targetURL, RawRequest: raw}
 	case yes:
-		return Finding{Title: "JWT alg=none forgery accepted", Severity: SeverityHigh, Exploited: true,
+		noneFinding = Finding{Title: "JWT alg=none forgery accepted", Severity: SeverityHigh, Exploited: true,
 			Description: "A token from " + t.Source + " was re-signed with alg=none (no signature at all) and " + targetURL +
 				" responded as if it were still authenticated -- anyone can forge a valid session this way, no secret needed.",
 			Evidence: forged, URL: targetURL, RawRequest: raw}
 	default:
-		return Finding{Title: "JWT alg=none forgery rejected", Severity: SeverityInfo,
+		noneFinding = Finding{Title: "JWT alg=none forgery rejected", Severity: SeverityInfo,
 			Description: "Tried re-signing a token from " + t.Source + " with alg=none against " + targetURL + "; the server did not accept it.",
 			URL:         targetURL, RawRequest: raw}
 	}
+
+	// RS256->HS256 (asymmetric->HMAC) algorithm-confusion is a separate,
+	// higher-value forgery than alg=none: it defeats servers that correctly
+	// REJECT unsigned tokens but mistakenly feed the RSA/EC public key
+	// (fetched here from the target's own JWKS) into HMAC verification.
+	// It's invoked from this existing entry point so no scan.go wiring
+	// change is needed. A CONFIRMED confusion forgery (Exploited, verified
+	// through the exact same two-baseline + reproduce-twice oracle)
+	// supersedes the alg=none result in this function's single return slot,
+	// since it's the stronger exploit for the same root cause (the server
+	// doesn't verify signatures the way it must). TestAlgConfusion is a
+	// no-op for non-asymmetric tokens and when no JWKS/public key is
+	// obtainable, so the alg=none result is returned unchanged in every
+	// other case -- zero regression.
+	if conf := TestAlgConfusion(ctx, t, targetURL); conf.Exploited {
+		return conf
+	}
+	return noneFinding
 }
 
 // commonWeakSecrets is a short, curated list of the HMAC secrets real

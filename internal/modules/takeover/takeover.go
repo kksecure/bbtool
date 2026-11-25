@@ -60,6 +60,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -280,7 +281,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		// Never auto-follow a redirect: every real, currently-
 		// maintained nuclei takeover template for these providers
 		// confirms against the FIRST response, never one reached after

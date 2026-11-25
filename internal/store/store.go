@@ -17,6 +17,9 @@ import (
 
 type Store struct {
 	db *retryingDB
+	// liveInsertBytes bounds one multi-row live_requests INSERT, sized
+	// from the server's own max_allowed_packet (see liveInsertBudget).
+	liveInsertBytes int
 }
 
 // sortableTimeLayout is time.RFC3339Nano with the fractional-seconds
@@ -136,6 +139,7 @@ func Open(dsn string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	s.liveInsertBytes = liveInsertBudget(db)
 	return s, nil
 }
 
@@ -395,6 +399,7 @@ func (s *Store) migrate() error {
 	CONSTRAINT fk_page_skip_scan FOREIGN KEY (scan_id) REFERENCES scans(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
+	stmts = append(stmts, liveRequestsDDL)
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)

@@ -300,6 +300,58 @@ func TestBruteForceVerify_ServerStateDriftIsNeverMistakenForABypass(t *testing.T
 	}
 }
 
+// TestBruteForceVerify_DifferentialWithoutAuthTokenIsNotExploited covers
+// Upgrade 1: a verify endpoint whose accepted code produces a response
+// that clears the full differential (differs from the wrong-code
+// baseline, reproduces, survives a fresh-wrong re-baseline, no lockout)
+// but carries NO real auth/session token must still be REPORTED, yet
+// downgraded to Exploited:false -- never auto-claimed as a bypass.
+// "000000" is the correct code here precisely because randomWrongCode
+// can never produce it (its range is >= 050000), so it can't collide
+// with the random baseline/drift probes.
+func TestBruteForceVerify_DifferentialWithoutAuthTokenIsNotExploited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		json.NewDecoder(r.Body).Decode(&body)
+		w.Header().Set("Content-Type", "application/json")
+		if body["totpToken"] == "000000" {
+			// Accepted, visibly different, but NO auth/session token field --
+			// the "different but not positively a completed auth" case.
+			w.Write([]byte(`{"result":"ok","note":"code accepted, proceed to the next step of the flow now"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"result":"no"}`))
+	}))
+	defer srv.Close()
+
+	ep := apischema.Endpoint{Path: "/rest/2fa/verify", Method: http.MethodPost, BodyFields: []string{"tmpToken", "totpToken"}}
+	findings := BruteForceVerify(context.Background(), nil, srv.URL, ep, "tmpToken", "tmp-abc-123", nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 (downgraded) finding for a marker-less differential, got %d: %+v", len(findings), findings)
+	}
+	if findings[0].Exploited {
+		t.Errorf("a differential without a real auth-token marker must never be Exploited:true, got %+v", findings[0])
+	}
+	if findings[0].Severity != SeverityHigh || !strings.Contains(findings[0].Title, "not positively confirmed") {
+		t.Errorf("expected the downgraded High 'not positively confirmed' finding, got %+v", findings[0])
+	}
+}
+
+// TestBruteForceVerify_MarkerPresentIsExploited is the positive half of
+// Upgrade 1: the same differential plus a real auth/session token absent
+// from the wrong-code baseline keeps Exploited:true Critical. (The fake
+// verify server's success shape is {"authentication":{"token":...}}.)
+func TestBruteForceVerify_MarkerPresentIsExploited(t *testing.T) {
+	srv := newFakeVerifyServer(t, "123456", "tmp-abc-123", 0)
+	defer srv.Close()
+	ep := apischema.Endpoint{Path: "/rest/2fa/verify", Method: http.MethodPost, BodyFields: []string{"tmpToken", "totpToken"}}
+	findings := BruteForceVerify(context.Background(), nil, srv.URL, ep, "tmpToken", "tmp-abc-123", nil)
+	if len(findings) != 1 || !findings[0].Exploited || findings[0].Severity != SeverityCritical {
+		t.Fatalf("expected 1 Critical Exploited:true finding when a real auth token is present, got %+v", findings)
+	}
+}
+
 func TestBruteForceVerify_NoFindingWithoutCodeField(t *testing.T) {
 	ep := apischema.Endpoint{Path: "/rest/2fa/verify", Method: http.MethodPost, BodyFields: []string{"tmpToken", "unrelated"}}
 	findings := BruteForceVerify(context.Background(), nil, "http://example.invalid", ep, "tmpToken", "tmp-abc-123", nil)

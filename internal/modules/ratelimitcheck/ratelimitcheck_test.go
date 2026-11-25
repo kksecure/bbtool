@@ -34,6 +34,9 @@ func TestTestAPIEndpoint_AllSucceedNoThrottle_Flags(t *testing.T) {
 	if findings[0].Exploited {
 		t.Error("expected Exploited=false (absence-of-control signal, not a proven exploit)")
 	}
+	if findings[0].Severity != SeverityInfo {
+		t.Errorf("expected Info severity (absence-of-control is un-provable, must not be a Medium vuln), got %q", findings[0].Severity)
+	}
 	if got := atomic.LoadInt32(&count); got != burstSize {
 		t.Errorf("expected exactly %d requests sent, got %d", burstSize, got)
 	}

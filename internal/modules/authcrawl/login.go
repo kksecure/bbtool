@@ -40,6 +40,7 @@ import (
 
 	"bbtool/internal/browserlaunch"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 // pageTimeout bounds every individual browser operation (navigation,
@@ -346,14 +347,24 @@ func (b *Browser) Close() {
 // opens a new blank tab, and returns it with a release function that
 // must always be called (closes the tab, frees the slot).
 func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
+	// Process-wide tab ceiling first (see browserlaunch.AcquireTab): b.sem
+	// bounds THIS browser's tabs, the global gate bounds the total across
+	// every browser a scan holds at once. Acquired before b.sem, released
+	// after it.
+	releaseGlobal, err := browserlaunch.AcquireTab(ctx)
+	if err != nil {
+		return nil, func() {}, err
+	}
 	select {
 	case b.sem <- struct{}{}:
 	case <-ctx.Done():
+		releaseGlobal()
 		return nil, func() {}, ctx.Err()
 	}
 	page, err := b.rod.Context(ctx).Page(proto.TargetCreateTarget{})
 	if err != nil {
 		<-b.sem
+		releaseGlobal()
 		return nil, func() {}, err
 	}
 	autoDismissDialogs(page)
@@ -362,6 +373,7 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 	return page, func() {
 		_ = page.Close()
 		<-b.sem
+		releaseGlobal()
 	}, nil
 }
 
@@ -1258,7 +1270,12 @@ func HTTPClient(ctx context.Context, cookies []*http.Cookie, forURL string, auth
 		// own already-established in-place-refresh capability (see
 		// scan.go's refreshAuthClientCookies). An empty box is a true
 		// no-op on every request (see authHeaderTransport.RoundTrip).
-		Transport: authHeaderTransport{box: &authHeaderBox{header: authHeader}, inner: transport},
+		// inner wrapped with the scan-wide rate limiter (no-op unless scope
+		// MaxRPS set). Wrapped on the INNER RoundTripper, not the outer
+		// authHeaderTransport, so RefreshAuthHeader's
+		// client.Transport.(authHeaderTransport) assertion still holds while
+		// every request still draws from the one global token budget.
+		Transport: authHeaderTransport{box: &authHeaderBox{header: authHeader}, inner: ratelimit.WrapTransport(ctx, transport)},
 	}
 }
 
@@ -1435,10 +1452,15 @@ func ParseCookieText(raw string) []*http.Cookie {
 // correctly. Returns nil if the text isn't a valid JSON array of cookies.
 func parseCookieJSON(raw string) []*http.Cookie {
 	var items []struct {
-		Name   string `json:"name"`
-		Value  string `json:"value"`
-		Domain string `json:"domain"`
-		Path   string `json:"path"`
+		Name     string `json:"name"`
+		Value    string `json:"value"`
+		Domain   string `json:"domain"`
+		Path     string `json:"path"`
+		Secure   bool   `json:"secure"`
+		HTTPOnly bool   `json:"httpOnly"`
+		// Cookie-Editor / EditThisCookie write sameSite as a string:
+		// "no_restriction" (=None), "lax", "strict", or "unspecified"/null.
+		SameSite string `json:"sameSite"`
 	}
 	if err := json.Unmarshal([]byte(raw), &items); err != nil {
 		return nil
@@ -1448,12 +1470,48 @@ func parseCookieJSON(raw string) []*http.Cookie {
 		if strings.TrimSpace(it.Name) == "" {
 			continue
 		}
-		out = append(out, &http.Cookie{
-			Name:   strings.TrimSpace(it.Name),
-			Value:  it.Value,
-			Domain: strings.TrimSpace(it.Domain),
-			Path:   strings.TrimSpace(it.Path),
-		})
+		// Carry Secure/HttpOnly/SameSite through -- these are NOT cosmetic
+		// for a replayed session. A session cookie minted SameSite=None (the
+		// norm for a cross-subdomain SSO session, e.g. an app on app.x.com
+		// whose auth/API lives on auth.x.com) that is re-injected WITHOUT a
+		// SameSite attribute is treated as SameSite=Lax by Chromium, which
+		// then withholds it from the app's own cross-site auth/token XHRs --
+		// so the replayed browser silently acts logged-out even though the
+		// cookie is present. Confirmed by Chromium's documented default
+		// (missing SameSite => Lax). SameSite=None additionally REQUIRES
+		// Secure or Chromium drops the cookie outright, so force Secure in
+		// that case (a None cookie was necessarily Secure at origin anyway).
+		c := &http.Cookie{
+			Name:     strings.TrimSpace(it.Name),
+			Value:    it.Value,
+			Domain:   strings.TrimSpace(it.Domain),
+			Path:     strings.TrimSpace(it.Path),
+			Secure:   it.Secure,
+			HttpOnly: it.HTTPOnly,
+			SameSite: cookieSameSiteFromString(it.SameSite),
+		}
+		if c.SameSite == http.SameSiteNoneMode {
+			c.Secure = true
+		}
+		out = append(out, c)
 	}
 	return out
+}
+
+// cookieSameSiteFromString maps a Cookie-Editor/EditThisCookie sameSite
+// string to Go's http.SameSite. An unknown/empty/"unspecified" value maps
+// to the zero value (http.SameSite(0)), which NetworkCookieParams leaves
+// unset so Chromium applies its own default -- i.e. we never DOWNGRADE a
+// cookie we can't classify.
+func cookieSameSiteFromString(s string) http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "no_restriction", "none":
+		return http.SameSiteNoneMode
+	case "lax":
+		return http.SameSiteLaxMode
+	case "strict":
+		return http.SameSiteStrictMode
+	default:
+		return 0 // unspecified -- let the browser default apply
+	}
 }

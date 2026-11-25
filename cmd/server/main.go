@@ -10,12 +10,15 @@ import (
 	_ "net/http/pprof" // registers /debug/pprof/* on http.DefaultServeMux -- see debugPprofAddr's own doc comment
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 
 	"bbtool/internal/api"
+	"bbtool/internal/browserlaunch"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/authcrawl"
 	"bbtool/internal/modules/cvematch"
@@ -153,6 +156,15 @@ func main() {
 						"(+ BBTOOL_INTERACTSH_TOKEN if it requires auth).", detail)
 				}
 			}()
+		}
+	}
+
+	if v := strings.TrimSpace(os.Getenv("BBTOOL_MAX_BROWSER_TABS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			browserlaunch.ConfigureMaxTabs(n)
+			log.Printf("browser tab ceiling set to %d (BBTOOL_MAX_BROWSER_TABS): at most that many go-rod tabs open at once, process-wide", n)
+		} else {
+			log.Printf("BBTOOL_MAX_BROWSER_TABS=%q ignored (must be a positive integer); using default", v)
 		}
 	}
 

@@ -122,6 +122,12 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 		bodyBytes = raw
 	}
 
+	// BEFORE the burst: read a baseline occurrence-counter snapshot via a
+	// companion GET on the same resource URL (a read, never a write). When
+	// the resource exposes no count/votes/uses-style counter this stays
+	// empty and the honest "looked successful" fallback is used below.
+	baseline, haveBaseline := readCounterSnapshot(ctx, client, fullURL)
+
 	if onAttempt != nil {
 		onAttempt(fmt.Sprintf("firing %d concurrent duplicate requests at %s %s", n, method, fullURL))
 	}
@@ -163,31 +169,49 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 	close(start)
 	wg.Wait()
 
-	successCount := 0
-	for _, r := range results {
-		if r.err == nil && looksSuccessful(r.status, r.body) {
-			successCount++
+	// AFTER the burst: re-read the same counter and measure the real
+	// double-effect. Only attempted when a baseline counter was found.
+	if haveBaseline {
+		if after, haveAfter := readCounterSnapshot(ctx, client, fullURL); haveAfter {
+			if field, delta, measured := maxCounterDelta(baseline, after); measured {
+				if delta >= 2 {
+					// Measured double-effect: a single-use counter climbed
+					// by >= 2, so at least two concurrent requests truly
+					// took effect -- ground truth, so Exploited is true
+					// regardless of successCount.
+					ev := fmt.Sprintf("%s increased by %s (before %s, after %s) across %d concurrent requests",
+						field,
+						strconv.FormatFloat(delta, 'f', -1, 64),
+						strconv.FormatFloat(baseline[field], 'f', -1, 64),
+						strconv.FormatFloat(after[field], 'f', -1, 64), n)
+					return []Finding{{
+						Title:    "Race condition confirmed: single-use API action applied more than once",
+						Severity: SeverityHigh, Exploited: true,
+						Description: fmt.Sprintf("Firing %d identical concurrent requests at %s %s made the single-use "+
+							"counter %q increase by %s (from %s to %s). A correctly guarded single-use/rate-limited "+
+							"action would increment by at most 1; a measured delta of 2 or more is proof the guard was "+
+							"bypassed by the concurrent burst (a real double-effect), not merely a look-alike success page.",
+							n, method, fullURL, field,
+							strconv.FormatFloat(delta, 'f', -1, 64),
+							strconv.FormatFloat(baseline[field], 'f', -1, 64),
+							strconv.FormatFloat(after[field], 'f', -1, 64)),
+						Evidence: ev, URL: fullURL, RawRequest: raw,
+					}}
+				}
+				// Counter measurable and did NOT double: proof the backend
+				// deduped correctly, so the old "possible race" High would
+				// be a known false positive. Suppress it.
+				return nil
+			}
 		}
 	}
 
-	evidence := strconv.Itoa(successCount) + " of " + strconv.Itoa(n) + " concurrent requests looked successful"
-	if successCount < 2 {
-		// No Finding when no race was observed, deliberately -- see
-		// TestConcurrentDuplicate's own identical reasoning.
-		return nil
-	}
-	return []Finding{{
-		Title: "Possible race condition: concurrent duplicate API requests both succeeded",
-		// Exploited deliberately false -- same reasoning as
-		// TestConcurrentDuplicate's identical finding: no backend-state
-		// check (did the coupon/vote count actually increment more than
-		// once) exists here.
-		Severity: SeverityHigh, Exploited: false,
-		Description: fmt.Sprintf("Firing %d identical concurrent requests at %s %s resulted in %d of them looking successful "+
-			"(no rejection wording, 2xx/3xx status) -- if this action is meant to be single-use or rate-limited (a coupon "+
-			"redemption, a vote, a claim), this suggests a race condition around whatever guard is supposed to prevent that. "+
-			"Verify manually what actually happened server-side (e.g. was the coupon/action actually applied more than once).",
-			n, method, fullURL, successCount),
-		Evidence: evidence, URL: fullURL, RawRequest: raw,
-	}}
+	// No Finding beyond the measured counter-delta path above, deliberately.
+	// The old "possible race" High fired purely on successCount >= 2
+	// (looksSuccessful = 2xx/3xx + no rejection word) whenever no counter
+	// field was extractable -- a known false positive on benign dedup
+	// endpoints. Without a measured double-effect (maxCounterDelta >= 2,
+	// handled above with Exploited:true) there is no ground truth that a
+	// race actually occurred, so nothing actionable is reported here.
+	return nil
 }

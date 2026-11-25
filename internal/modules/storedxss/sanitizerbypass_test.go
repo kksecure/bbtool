@@ -293,27 +293,25 @@ func TestTest_EntityEncodedSchemeTechniqueFiresAgainstRealTarget(t *testing.T) {
 	srv := newFakeSchemeBlacklistOnlyGuestbook(t)
 	defer srv.Close()
 
-	// A real verifier is deliberately used here (not nil): this locks in
-	// that deriveExecPayload correctly recognizes this technique's
-	// alert('marker') as sitting inside a javascript: href (click-
-	// required, never auto-executing) and does NOT attempt headless
-	// re-verification for it -- if that exclusion ever regressed, this
-	// test would start failing (a headless page LOAD never clicks the
-	// link, so a wrongly-attempted verification would always observe no
-	// execution and downgrade this to Medium/Exploited:false).
-	verifier := verifierOrSkip(t)
-	findings := Test(context.Background(), srv.Client(), srv.URL+"/post", guestbookForm, []string{srv.URL + "/view"}, verifier, nil)
+	// nil verifier: the entity-encoded javascript: anchor survives
+	// unescaped (strong structural proof -> High severity), but a
+	// javascript: href only ever executes on a real CLICK, so without a
+	// verifier to simulate one its execution can never be OBSERVED --
+	// Exploited must stay FALSE. (With a real verifier, ConfirmAnchorClick
+	// would click the anchor and, on the flag firing, upgrade this to
+	// Critical/Exploited:true -- the same path linkscheme.go's anchors use.)
+	findings := Test(context.Background(), srv.Client(), srv.URL+"/post", guestbookForm, []string{srv.URL + "/view"}, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly 1 finding (the entity-encoded-scheme technique), got %d: %+v", len(findings), findings)
 	}
 	if !strings.Contains(findings[0].Title, "HTML-entity-encoded javascript") {
 		t.Errorf("expected the entity-encoded-scheme technique to be the one that fired, got title %q", findings[0].Title)
 	}
-	if !findings[0].Exploited {
-		t.Error("expected Exploited=true -- this bug class is structurally proven without needing execution verification")
+	if findings[0].Exploited {
+		t.Error("expected Exploited=false -- a javascript: href's execution is never observed without a simulated click")
 	}
 	if findings[0].Severity != SeverityHigh {
-		t.Errorf("severity = %q, want %q (execution-verification doesn't apply to a click-required javascript: href)", findings[0].Severity, SeverityHigh)
+		t.Errorf("severity = %q, want %q (structural proof of a real, one-click-exploitable anchor)", findings[0].Severity, SeverityHigh)
 	}
 }
 
@@ -374,33 +372,33 @@ func newFakeBaseTagOnlyGuestbook(t *testing.T) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-// TestTest_BaseTagTechniqueFiresAgainstRealTarget locks in the new
-// base-tag-injection technique end to end: a target that allowlists
-// <base> as harmless metadata must be flagged via that technique
-// specifically, and nothing else.
-func TestTest_BaseTagTechniqueFiresAgainstRealTarget(t *testing.T) {
+// TestTest_BaseTagTechniqueIsStructuralInjectionNotXSS locks in the FP-
+// safe grading for the base-tag-injection technique: a target that
+// allowlists <base> as harmless metadata must be flagged via that
+// technique specifically, but a stored <base> tag executes no script on
+// its own, so the finding must be a low-severity "HTML/base-tag
+// injection" -- never titled "XSS" and never Exploited:true. No verifier
+// is needed (there is nothing to execute to observe).
+func TestTest_BaseTagTechniqueIsStructuralInjectionNotXSS(t *testing.T) {
 	srv := newFakeBaseTagOnlyGuestbook(t)
 	defer srv.Close()
 
-	// A real verifier is deliberately used here too: a <base> tag has no
-	// code-execution mechanism at all, so deriveExecPayload must treat
-	// it as non-verifiable and leave this at its original, unconditional
-	// SeverityHigh/Exploited:true -- see the comment on the entity-
-	// encoded-scheme test above for why exercising this with a real
-	// verifier matters.
-	verifier := verifierOrSkip(t)
-	findings := Test(context.Background(), srv.Client(), srv.URL+"/post", guestbookForm, []string{srv.URL + "/view"}, verifier, nil)
+	findings := Test(context.Background(), srv.Client(), srv.URL+"/post", guestbookForm, []string{srv.URL + "/view"}, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly 1 finding (the base-tag technique), got %d: %+v", len(findings), findings)
 	}
-	if !strings.Contains(findings[0].Title, "base-tag injection") {
-		t.Errorf("expected the base-tag technique to be the one that fired, got title %q", findings[0].Title)
+	f := findings[0]
+	if !strings.Contains(f.Title, "base-tag injection") {
+		t.Errorf("expected the base-tag technique to be the one that fired, got title %q", f.Title)
 	}
-	if !findings[0].Exploited {
-		t.Error("expected Exploited=true -- this bug class is structurally proven without needing execution verification")
+	if strings.Contains(f.Title, "XSS") {
+		t.Errorf("a non-executing <base> injection must NOT be titled XSS, got %q", f.Title)
 	}
-	if findings[0].Severity != SeverityHigh {
-		t.Errorf("severity = %q, want %q (execution-verification doesn't apply to a <base> tag)", findings[0].Severity, SeverityHigh)
+	if f.Exploited {
+		t.Error("expected Exploited=false -- a stored <base> tag runs no script by itself")
+	}
+	if f.Severity != SeverityLow {
+		t.Errorf("severity = %q, want %q (a non-executing structural HTML injection)", f.Severity, SeverityLow)
 	}
 }
 

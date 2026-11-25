@@ -44,6 +44,7 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/authcrawl"
+	"bbtool/internal/ratelimit"
 )
 
 // captureBrowserRequest builds a raw HTTP/1.1 request (the same shape
@@ -85,7 +86,7 @@ func captureBrowserRequest(req *rod.HijackRequest) string {
 func hijackClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Transport: transport}
+	return &http.Client{Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // clickLikelySubmitJS finds and clicks whatever control looks like it

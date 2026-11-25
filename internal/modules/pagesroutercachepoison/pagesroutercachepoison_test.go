@@ -77,12 +77,116 @@ func appRouterServer(t *testing.T) *httptest.Server {
 	}))
 }
 
+// substitutionServer models CVE-2026-94543's cross-route content
+// substitution at the page level. Routes /pageA, /pageB, /pageC each serve
+// their own distinctive, stable Next.js page. A response cache keyed by the
+// REQUESTED path is populated on first clean request. When honorHeader is
+// true, a request carrying a routing header (e.g. X-Matched-Path: /pageB)
+// renders the MATCHED route's content but caches it under the REQUESTED
+// path's key -- a later clean request to that path then serves the other
+// route's content. When honorHeader is false (patched), the header is
+// ignored.
+func substitutionServer(t *testing.T, honorHeader bool) *httptest.Server {
+	t.Helper()
+	contents := map[string]string{
+		"/pageA": `<html><body><section data-marker="bbtool-page-a-distinctive-content-0001">alpha</section><script id="__NEXT_DATA__" type="application/json">{"buildId":"x"}</script></body></html>`,
+		"/pageB": `<html><body><section data-marker="bbtool-page-b-distinctive-content-0002">bravo</section><script id="__NEXT_DATA__" type="application/json">{"buildId":"x"}</script></body></html>`,
+		"/pageC": `<html><body><section data-marker="bbtool-page-c-distinctive-content-0003">charlie</section><script id="__NEXT_DATA__" type="application/json">{"buildId":"x"}</script></body></html>`,
+	}
+	var mu sync.Mutex
+	cache := map[string]string{}
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		own, known := contents[path]
+		if !known {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if honorHeader {
+			matched := ""
+			for _, h := range []string{"X-Matched-Path", "X-Invoke-Path", "X-Now-Route-Matches", "X-Nextjs-Matched-Path"} {
+				if v := r.Header.Get(h); v != "" {
+					matched = v
+					break
+				}
+			}
+			if mb, ok := contents[matched]; ok {
+				cache[path] = mb
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(mb))
+				return
+			}
+		}
+
+		if cached, ok := cache[path]; ok {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(cached))
+			return
+		}
+		cache[path] = own
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(own))
+	}))
+}
+
+func TestCheck_AggressiveDetectsCrossRouteSubstitution(t *testing.T) {
+	srv := substitutionServer(t, true)
+	defer srv.Close()
+
+	var logs []string
+	findings := Check(context.Background(), srv.URL+"/pageA", true,
+		[]string{srv.URL + "/pageB", srv.URL + "/pageC"},
+		func(msg string) { logs = append(logs, msg) })
+
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 cross-route-substitution finding, got %d (logs: %v)", len(findings), logs)
+	}
+	f := findings[0]
+	if !f.Exploited {
+		t.Error("expected Exploited=true")
+	}
+	if !strings.Contains(f.Title, "Cross-Route Content Substitution") {
+		t.Errorf("expected cross-route-substitution title, got %q", f.Title)
+	}
+	if !strings.Contains(f.Title, "CVE-2026-94543") {
+		t.Errorf("expected title to reference CVE-2026-94543, got %q", f.Title)
+	}
+}
+
+func TestCheck_AggressiveNoFalsePositiveWhenHeaderIgnored(t *testing.T) {
+	srv := substitutionServer(t, false)
+	defer srv.Close()
+
+	findings := Check(context.Background(), srv.URL+"/pageA", true,
+		[]string{srv.URL + "/pageB", srv.URL + "/pageC"}, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings when the routing header is ignored, got %d: %+v", len(findings), findings)
+	}
+}
+
+func TestCheck_AggressiveOffIsNoOp(t *testing.T) {
+	srv := substitutionServer(t, true) // vulnerable, but aggressive disabled
+	defer srv.Close()
+
+	findings := Check(context.Background(), srv.URL+"/pageA", false,
+		[]string{srv.URL + "/pageB", srv.URL + "/pageC"}, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings with aggressive disabled, got %d: %+v", len(findings), findings)
+	}
+}
+
 func TestCheck_DetectsPersistedPoisoning(t *testing.T) {
 	srv := vulnerableServer(t)
 	defer srv.Close()
 
 	var logs []string
-	findings := Check(context.Background(), srv.URL+"/blog/post-1", func(msg string) { logs = append(logs, msg) })
+	findings := Check(context.Background(), srv.URL+"/blog/post-1", false, nil, func(msg string) { logs = append(logs, msg) })
 
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly 1 finding against the vulnerable lab, got %d (logs: %v)", len(findings), logs)
@@ -103,7 +207,7 @@ func TestCheck_NoFalsePositiveOnPatchedServer(t *testing.T) {
 	srv := patchedServer(t)
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL+"/blog/post-1", nil)
+	findings := Check(context.Background(), srv.URL+"/blog/post-1", false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings against the patched lab, got %d: %+v", len(findings), findings)
 	}
@@ -113,7 +217,7 @@ func TestCheck_NoFalsePositiveOnAppRouter(t *testing.T) {
 	srv := appRouterServer(t)
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL+"/blog/post-1", nil)
+	findings := Check(context.Background(), srv.URL+"/blog/post-1", false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings against an App Router page with no buildId, got %d: %+v", len(findings), findings)
 	}
@@ -125,7 +229,7 @@ func TestCheck_SkipsRootLevelPage(t *testing.T) {
 
 	// "/post-1" has no directory prefix -- that precondition belongs to
 	// internal/modules/nextcachepoison, not this package.
-	findings := Check(context.Background(), srv.URL+"/post-1", nil)
+	findings := Check(context.Background(), srv.URL+"/post-1", false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings for a root-level page path, got %d", len(findings))
 	}
@@ -159,7 +263,7 @@ func TestCheck_NoFalsePositiveOnTransientErrorThatRecovers(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL+"/blog/post-1", nil)
+	findings := Check(context.Background(), srv.URL+"/blog/post-1", false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings for a one-off recovering 500, got %d: %+v", len(findings), findings)
 	}

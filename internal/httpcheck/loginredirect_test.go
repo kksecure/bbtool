@@ -70,6 +70,59 @@ func TestLooksLikeUnrelatedLoginRedirect_RedirectWithoutPasswordFieldNotSuppress
 	}
 }
 
+// TestRedirectedAway covers the generalized catch-all-redirect guard --
+// the live amazon.fr case (every path 301'd to www.amazon.fr/<section>)
+// and the legitimate redirects that must NOT be flagged.
+func TestRedirectedAway(t *testing.T) {
+	cases := []struct {
+		name      string
+		requested string
+		final     string
+		want      bool
+	}{
+		// The live amazon.fr catch-all: off-host bounce.
+		{"off-host bounce (.env)", "https://yourorders.amazon.fr/.env", "https://www.amazon.fr/yourorders", true},
+		{"off-host bounce (random)", "https://cloud.amazon.fr/zzxq-nonexistent", "https://www.amazon.fr/gp/photos", true},
+		{"off-host bounce (actuator)", "https://yourorders.amazon.fr/actuator/health", "https://www.amazon.fr/yourorders", true},
+		// Same host, different path -> bounced away.
+		{"same host different path", "https://ex.com/.env", "https://ex.com/home", true},
+		{"redirect to root", "https://ex.com/foo", "https://ex.com/", true},
+		// Legitimate, must NOT be flagged.
+		{"no redirect", "https://ex.com/.env", "https://ex.com/.env", false},
+		{"empty final", "https://ex.com/.env", "", false},
+		{"trailing-slash directory redirect", "https://ex.com/admin", "https://ex.com/admin/", false},
+		{"http->https scheme upgrade same path", "http://ex.com/.env", "https://ex.com/.env", false},
+		{"query added, same path", "https://ex.com/page", "https://ex.com/page?x=1", false},
+	}
+	for _, c := range cases {
+		if got := RedirectedAway(c.requested, c.final); got != c.want {
+			t.Errorf("%s: RedirectedAway(%q, %q) = %v, want %v", c.name, c.requested, c.final, got, c.want)
+		}
+	}
+}
+
+// TestPathIsLoginShaped locks in the carve-out used so a candidate that is
+// itself login-shaped is not suppressed by RedirectedAway.
+func TestPathIsLoginShaped(t *testing.T) {
+	login := []string{
+		"https://ex.com/login", "https://ex.com/sign-in", "https://ex.com/sso/start",
+		"https://ex.com/authentication", "https://ex.com/admin/login",
+	}
+	for _, u := range login {
+		if !PathIsLoginShaped(u) {
+			t.Errorf("expected %q to be login-shaped", u)
+		}
+	}
+	notLogin := []string{
+		"https://ex.com/.env", "https://ex.com/actuator/health", "https://ex.com/favicon.ico",
+	}
+	for _, u := range notLogin {
+		if PathIsLoginShaped(u) {
+			t.Errorf("expected %q NOT to be login-shaped", u)
+		}
+	}
+}
+
 // TestFetchPathDetailed_ReportsFinalURLAfterRedirect proves the new
 // helper correctly reports the URL actually landed on, not just the
 // originally requested one, when the server issues a redirect.

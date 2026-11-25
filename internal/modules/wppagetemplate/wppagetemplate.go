@@ -70,6 +70,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -108,7 +109,7 @@ const opmlMarker = "<opml version"
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 func fetch(ctx context.Context, client *http.Client, targetURL string) (body string, rawReq string, status int, err error) {

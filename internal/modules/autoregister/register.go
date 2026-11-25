@@ -220,6 +220,14 @@ func Attempt(ctx context.Context, client *http.Client, form htmlform.Form, pageU
 
 	verifyLink, _, foundVerification := PollForVerificationLink(ctx, client, localPart, onEvent)
 	var verificationNote string
+	// verificationFollowed is the ONLY hard confirmation this package can
+	// obtain that the account actually exists and was activated: a real
+	// verification email arrived at the disposable inbox AND its confirmation
+	// link was successfully followed. Without it, the only "success" signal
+	// is a 2xx submission with no rejection wording (describeSubmissionOutcome's
+	// default), which is not proof an account was created -- so the finding's
+	// title stays "Attempted ... (unconfirmed)".
+	verificationFollowed := false
 	switch {
 	case foundVerification:
 		if onEvent != nil {
@@ -237,15 +245,25 @@ func Attempt(ctx context.Context, client *http.Client, form htmlform.Form, pageU
 			break
 		}
 		vresp.Body.Close()
+		verificationFollowed = true
 		verificationNote = fmt.Sprintf(" A verification email arrived and its confirmation link (%s) was followed (HTTP %d).", verifyLink, vresp.StatusCode)
 	default:
 		verificationNote = fmt.Sprintf(" No verification email arrived at %s within the polling window -- the account may already be usable without email verification, or verification may simply take longer than this scan waited; check the inbox manually (mailinator.com) if needed.", email)
 	}
 
+	// Honest title: only claim the account was actually registered when a
+	// verification link was genuinely followed. Otherwise the submission
+	// merely returned a non-rejecting 2xx, which is not confirmation an
+	// account exists -- so the title says "attempted" and "unconfirmed".
+	title := "Attempted auto-registration (unconfirmed) via a discovered registration form"
+	if verificationFollowed {
+		title = "Auto-registered a test account via a discovered registration form (verification link followed)"
+	}
+
 	return &Finding{
-		Title:    "Auto-registered a test account via a discovered registration form",
+		Title:    title,
 		Severity: SeverityInfo,
-		Description: fmt.Sprintf("Found a registration form at %s and submitted it with a fresh, disposable email address, a freshly generated password, and realistic values for every other field, to enable further authenticated testing. %s%s\n\nEmail: %s\nUsername: %s\nPassword: %s\n\nThis is a real account created on the target -- verify it manually, and remove/deactivate it when testing is done if the application supports that.",
+		Description: fmt.Sprintf("Found a registration form at %s and submitted it with a fresh, disposable email address, a freshly generated password, and realistic values for every other field, to enable further authenticated testing. %s%s\n\nEmail: %s\nUsername: %s\nPassword: %s\n\nIf registration succeeded this is a real account created on the target -- verify it manually, and remove/deactivate it when testing is done if the application supports that.",
 			pageURL, submissionOutcome, verificationNote, email, username, password),
 		Evidence:   fmt.Sprintf("email=%s username=%s password=%s", email, username, password),
 		URL:        pageURL,

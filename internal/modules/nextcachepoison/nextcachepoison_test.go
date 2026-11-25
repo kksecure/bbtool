@@ -98,12 +98,117 @@ func notNextJSServer(t *testing.T) *httptest.Server {
 	}))
 }
 
+// substitutionServer models the advisory's cross-route content-
+// substitution impact. Routes /routeA, /routeB, /routeC each serve their
+// own distinctive, stable content. A response cache keyed by the REQUESTED
+// path is populated on first clean request. When honorHeader is true, a
+// request carrying a routing header (e.g. X-Matched-Path: /routeB) renders
+// the MATCHED route's content but writes it under the REQUESTED path's
+// cache key -- the vulnerable cross-route behavior. A later clean request
+// to the requested path then serves that other route's content. When
+// honorHeader is false (patched), the routing header is ignored entirely.
+func substitutionServer(t *testing.T, honorHeader bool) *httptest.Server {
+	t.Helper()
+	contents := map[string]string{
+		"/routeA": `<html><body><section data-marker="bbtool-route-a-distinctive-content-0001">alpha page</section></body><!--__NEXT_DATA__--></html>`,
+		"/routeB": `<html><body><section data-marker="bbtool-route-b-distinctive-content-0002">bravo page</section></body><!--__NEXT_DATA__--></html>`,
+		"/routeC": `<html><body><section data-marker="bbtool-route-c-distinctive-content-0003">charlie page</section></body><!--__NEXT_DATA__--></html>`,
+	}
+	var mu sync.Mutex
+	cache := map[string]string{}
+
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		own, known := contents[path]
+		if !known {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("X-Powered-By", "Next.js")
+
+		mu.Lock()
+		defer mu.Unlock()
+
+		if honorHeader {
+			matched := ""
+			for _, h := range []string{"X-Matched-Path", "X-Invoke-Path", "X-Now-Route-Matches", "X-Nextjs-Matched-Path"} {
+				if v := r.Header.Get(h); v != "" {
+					matched = v
+					break
+				}
+			}
+			if mb, ok := contents[matched]; ok {
+				// Vulnerable: render the MATCHED route's content but cache it
+				// under the REQUESTED path's key.
+				cache[path] = mb
+				w.WriteHeader(http.StatusOK)
+				w.Write([]byte(mb))
+				return
+			}
+		}
+
+		if cached, ok := cache[path]; ok {
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(cached))
+			return
+		}
+		cache[path] = own
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(own))
+	}))
+}
+
+func TestCheck_AggressiveDetectsCrossRouteSubstitution(t *testing.T) {
+	srv := substitutionServer(t, true)
+	defer srv.Close()
+
+	routes := []string{srv.URL + "/routeA", srv.URL + "/routeB", srv.URL + "/routeC"}
+	var logs []string
+	findings := Check(context.Background(), srv.URL, true, routes, func(msg string) { logs = append(logs, msg) })
+
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 cross-route-substitution finding, got %d (logs: %v)", len(findings), logs)
+	}
+	f := findings[0]
+	if !f.Exploited {
+		t.Errorf("expected Exploited=true")
+	}
+	if !strings.Contains(f.Title, "Cross-Route Content Substitution") {
+		t.Errorf("expected cross-route-substitution title, got %q", f.Title)
+	}
+	if !strings.Contains(f.Title, "CVE-2026-94484") {
+		t.Errorf("expected title to reference CVE-2026-94484, got %q", f.Title)
+	}
+}
+
+func TestCheck_AggressiveNoFalsePositiveWhenHeaderIgnored(t *testing.T) {
+	srv := substitutionServer(t, false)
+	defer srv.Close()
+
+	routes := []string{srv.URL + "/routeA", srv.URL + "/routeB", srv.URL + "/routeC"}
+	findings := Check(context.Background(), srv.URL, true, routes, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings when the routing header is ignored, got %d: %+v", len(findings), findings)
+	}
+}
+
+func TestCheck_AggressiveOffIsNoOp(t *testing.T) {
+	srv := substitutionServer(t, true) // vulnerable, but aggressive disabled
+	defer srv.Close()
+
+	routes := []string{srv.URL + "/routeA", srv.URL + "/routeB", srv.URL + "/routeC"}
+	findings := Check(context.Background(), srv.URL, false, routes, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings with aggressive disabled, got %d: %+v", len(findings), findings)
+	}
+}
+
 func TestCheck_DetectsPersistedPoisoning(t *testing.T) {
 	srv := vulnerableServer(t)
 	defer srv.Close()
 
 	var logs []string
-	findings := Check(context.Background(), srv.URL, func(msg string) { logs = append(logs, msg) })
+	findings := Check(context.Background(), srv.URL, false, nil, func(msg string) { logs = append(logs, msg) })
 
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly 1 finding against the vulnerable lab, got %d (logs: %v)", len(findings), logs)
@@ -124,7 +229,7 @@ func TestCheck_NoFalsePositiveOnPatchedServer(t *testing.T) {
 	srv := patchedServer(t)
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL, nil)
+	findings := Check(context.Background(), srv.URL, false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings against the patched lab, got %d: %+v", len(findings), findings)
 	}
@@ -134,7 +239,7 @@ func TestCheck_NoFalsePositiveOnNonNextJSServer(t *testing.T) {
 	srv := notNextJSServer(t)
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL, nil)
+	findings := Check(context.Background(), srv.URL, false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings against a non-Next.js server even though every path 200s, got %d: %+v", len(findings), findings)
 	}
@@ -169,7 +274,7 @@ func TestCheck_NoFalsePositiveOnTransientErrorThatRecovers(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	findings := Check(context.Background(), srv.URL, nil)
+	findings := Check(context.Background(), srv.URL, false, nil, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings for a one-off recovering 500, got %d: %+v", len(findings), findings)
 	}

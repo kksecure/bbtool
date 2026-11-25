@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -44,7 +45,7 @@ var batchMarkerCodes = []string{"parse_path_failed", "block_cannot_read", "rest_
 func newHTTPClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // batchResponse is one fetch against the target's own batch endpoint.

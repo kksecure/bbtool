@@ -125,9 +125,16 @@ func TestCrossAccess(ctx context.Context, testerClient *http.Client, baseHost, t
 	}
 	var legitStatus, legitLen int
 	var haveLegitBaseline bool
+	// testerBaseBody is the tester's own authenticated page content --
+	// captured here (not just its length) so the content-ownership proof
+	// below can exclude any PII that's the tester's own or a sitewide
+	// constant (a support@ footer, the logged-in user's own email on
+	// their own dashboard) from being mistaken for leaked foreign data.
+	var testerBaseBody string
 	if testerOwnPage != "" {
-		if s, l, _, err := fetch(ctx, testerClient, testerOwnPage); err == nil {
-			legitStatus, legitLen = s, l
+		if s, b, _, err := fetchBody(ctx, testerClient, testerOwnPage); err == nil {
+			legitStatus, legitLen = s, len(b)
+			testerBaseBody = b
 			haveLegitBaseline = true
 		}
 	}
@@ -137,10 +144,11 @@ func TestCrossAccess(ctx context.Context, testerClient *http.Client, baseHost, t
 		if onAttempt != nil {
 			onAttempt("trying " + testerRole + "'s session against a page only found under " + ownerRole + ": " + target)
 		}
-		status, bodyLen, raw, err := fetch(ctx, testerClient, target)
+		status, body, raw, err := fetchBody(ctx, testerClient, target)
 		if err != nil {
 			continue
 		}
+		bodyLen := len(body)
 
 		matchesNotFound := status == notFoundStatus && closeEnough(bodyLen, notFoundLen)
 		if matchesNotFound {
@@ -160,35 +168,67 @@ func TestCrossAccess(ctx context.Context, testerClient *http.Client, baseHost, t
 			continue
 		}
 
-		out = append(out, Finding{
-			Title: "Possible BOLA/IDOR: " + testerRole + " can access a resource only found under " + ownerRole,
-			// Medium, not High: the ENTIRE signal here is "not in
-			// tester's own crawl" -- and crawl coverage is separately
-			// known to be incomplete/nondeterministic (different runs
-			// can reach different subsets of a site), so this alone
-			// can't distinguish a genuinely owner-only page from public/
-			// shared content the tester's crawl simply never happened to
-			// reach. High would overstate confidence a coverage-only
-			// signal doesn't earn.
-			Severity: SeverityMedium,
-			// Exploited deliberately false -- the title says "Possible"
-			// and the description below says outright "verify manually
-			// that the returned content actually belongs to" the owner
-			// role, which Exploited:true would contradict. Unlike a JSON
-			// API's own object-level check (which can confirm a specific
-			// owned object's data came back), a crawled HTML page's
-			// content ownership isn't something this check parses/
-			// verifies -- only that the page wasn't rejected the same way
-			// a nonexistent one would be.
-			Exploited: false,
-			Description: "This page only turned up while crawling as \"" + ownerRole + "\", never while crawling as \"" + testerRole + "\". Fetching it directly using \"" + testerRole +
-				"\"'s own authenticated session returned status " + strconv.Itoa(status) + " (a nonexistent-resource baseline for this role returned " + strconv.Itoa(notFoundStatus) +
-				"), suggesting cross-account access rather than a proper denial. IMPORTANT: this page may simply be public/shared content that \""+testerRole+"\"'s own crawl "+
-				"didn't happen to reach (crawl coverage between two separate authenticated crawls is not guaranteed to be identical) -- this is NOT independent confirmation "+
-				"the content is actually owner-restricted. Verify manually that the returned content genuinely belongs to \"" + ownerRole + "\" before treating this as a real finding.",
-			Evidence: target,
-			URL:      target, RawRequest: raw,
-		})
+		// Content-ownership proof. The checks above only establish that
+		// the tester's session wasn't denied the page the way a
+		// nonexistent one would be -- not that the returned content
+		// actually belongs to the OTHER user. Reuse this package's proven
+		// foreign-PII pattern (singleaccountidor.leakedForeignEmail): look
+		// in the tester-session body for an email address that is NOT
+		// present in the tester's own baseline page. The tester-own-page
+		// exclusion is what rules out a same-account echo (the tester's
+		// own identity, shown on their own dashboard) and any sitewide
+		// constant (a support@ footer that appears on both pages) -- so a
+		// surviving match is genuinely foreign, owner-identifying data the
+		// tester should never have been able to read. Only attempted when
+		// a real tester baseline body exists; without one there's nothing
+		// to exclude against and any email would be an unsafe guess, so no
+		// finding is emitted (the coverage-only Medium fallback was removed
+		// as a false positive).
+		//
+		// ownIdentity is passed empty: TestCrossAccess's caller (scan.go)
+		// doesn't thread the tester's own identity string through to here,
+		// so the tester-baseline-body exclusion is the sole same-account
+		// guard -- sound in practice because an authenticated dashboard
+		// shows its own logged-in user's identity, which is therefore in
+		// testerBaseBody and excluded.
+		var leaked string
+		if haveLegitBaseline && testerBaseBody != "" {
+			leaked = leakedForeignEmail(body, testerBaseBody, "")
+		}
+		if leaked != "" {
+			out = append(out, Finding{
+				Title:    "BOLA/IDOR: " + testerRole + " can read " + ownerRole + "'s data (foreign identity leaked)",
+				Severity: SeverityHigh,
+				// Exploited:true is earned here: the returned content was
+				// parsed and shown to contain another user's email address
+				// that is absent from the tester's own page -- real,
+				// differing, owner-owned data, not merely a page the
+				// tester's crawl didn't reach. The old coverage-only Medium
+				// fallback (a page present only in the owner's crawl, fetched
+				// 2xx) was dropped as a false positive; only this confirmed
+				// foreign-PII leak is reported.
+				Exploited: true,
+				Description: "This page only turned up while crawling as \"" + ownerRole + "\", never while crawling as \"" + testerRole +
+					"\". Fetching it directly with \"" + testerRole + "\"'s own authenticated session returned status " + strconv.Itoa(status) +
+					" AND the body contains an email address (" + leaked + ") that does NOT appear anywhere on \"" + testerRole +
+					"\"'s own authenticated page -- i.e. foreign, owner-identifying data. The server returned another user's data to \"" + testerRole +
+					"\" without verifying the object belongs to the requesting account. This is independent confirmation of cross-account access, not just a coverage difference.",
+				Evidence: "leaked foreign identity " + leaked + " at " + target,
+				URL:      target, RawRequest: raw,
+			})
+			continue
+		}
+
+		// No finding beyond the leaked-foreign-PII High above, deliberately.
+		// The old Medium branch here fired purely on a coverage difference:
+		// a URL that appeared in the owner's crawl but not the tester's, that
+		// the tester could then fetch with a non-not-found 2xx. That signal
+		// is crawl-nondeterminism, not proof of cross-account access -- two
+		// separate authenticated crawls are not guaranteed to reach the same
+		// pages, and the page may simply be public/shared content the
+		// tester's crawl never happened to hit. Without the parsed foreign
+		// identity the High branch confirms, there is no ground truth of an
+		// IDOR, so nothing is reported here.
 	}
 	return out
 }

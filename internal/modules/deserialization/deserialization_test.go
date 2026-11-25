@@ -61,17 +61,17 @@ func TestDetectSignatures_DotNetBinaryFormatter(t *testing.T) {
 	}
 }
 
-func TestDetectSignatures_ViewState(t *testing.T) {
+// TestDetectSignatures_ViewStateNotFlagged locks in the FP fix: a plain
+// __VIEWSTATE hidden field is present on EVERY ASP.NET WebForms page, so
+// its mere presence is no longer flagged (MAC-absence, the only thing that
+// would make it reportable, isn't observable from the value alone).
+func TestDetectSignatures_ViewStateNotFlagged(t *testing.T) {
 	content := `<input type="hidden" name="__VIEWSTATE" value="dDwtMTQyODmZmNzY0MDdkZGtleSBub3QgcmVhbA==xyzabc" />`
 	findings := DetectSignatures(content, "https://example.com/form", "page body", "raw-request-placeholder")
-	found := false
 	for _, f := range findings {
 		if strings.Contains(f.Title, "__VIEWSTATE") {
-			found = true
+			t.Errorf("__VIEWSTATE presence must no longer be flagged (always-fires FP), got %+v", f)
 		}
-	}
-	if !found {
-		t.Errorf("expected a __VIEWSTATE finding, got %+v", findings)
 	}
 }
 

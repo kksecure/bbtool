@@ -2,6 +2,7 @@ package nuclei
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -325,5 +326,73 @@ func TestScan_CatchesRealVulnerabilitiesAcrossBothPasses(t *testing.T) {
 	if !sawDefaultCorpusMatch {
 		t.Errorf("expected a default-corpus template (missing-security-headers/tech-detect) to match -- "+
 			"this is exactly what a -dast-only invocation would miss, got %d finding(s): %+v", len(findings), findings)
+	}
+}
+
+// TestIsPoCConfirmed_DistinguishesDetectionFromExploitation locks in the
+// core of the RunCVETemplate overclaim fix: a version/banner/panel
+// DETECTION match must NOT clear the Exploited bar, while a hand-vetted
+// request/response PoC match must. The inputs are real nuclei JSONL
+// lines parsed through the exact same nucleiResult struct RunCVETemplate
+// uses, so this also pins the "type" / "matcher-status" json tags.
+func TestIsPoCConfirmed_DistinguishesDetectionFromExploitation(t *testing.T) {
+	cases := []struct {
+		name  string
+		jsonl string
+		want  bool
+	}{
+		{
+			// Version-only detection: a CVE template that merely confirms a
+			// vulnerable-looking version. Real HTTP request + matcher-status
+			// true, but the template is NOT on the PoC allowlist -> weak.
+			name: "version-only matcher (not allowlisted) -> not confirmed",
+			jsonl: `{"template-id":"CVE-2021-24762","type":"http","matcher-status":true,` +
+				`"host":"https://t.example","matched-at":"https://t.example/readme.txt",` +
+				`"extracted-results":["1.2.3"],"info":{"name":"Plugin x <1.2.4","severity":"high"},` +
+				`"request":"GET /readme.txt HTTP/1.1\r\nHost: t.example\r\n\r\n"}`,
+			want: false,
+		},
+		{
+			// Hand-vetted response-matcher PoC template on the allowlist,
+			// real HTTP request, matcher fired -> confirmed exploitation.
+			name: "allowlisted response-matcher PoC -> confirmed",
+			jsonl: `{"template-id":"CVE-2018-17207","type":"http","matcher-status":true,` +
+				`"host":"https://t.example","matched-at":"https://t.example/installer-backup.php",` +
+				`"info":{"name":"Duplicator installer exposure","severity":"high"},` +
+				`"request":"GET /installer-backup.php HTTP/1.1\r\nHost: t.example\r\n\r\n"}`,
+			want: true,
+		},
+		{
+			// Allowlisted CVE but a raw-protocol (network) banner grab: the
+			// "request" field is non-HTTP bytes -> httpShapedRawRequest gate
+			// rejects it, so never confirmed.
+			name: "allowlisted but non-HTTP banner request -> not confirmed",
+			jsonl: `{"template-id":"CVE-2018-17207","type":"network","matcher-status":true,` +
+				`"host":"t.example:5432","matched-at":"t.example:5432",` +
+				`"info":{"name":"pg banner","severity":"high"},` +
+				`"request":"\u0000\u0000\u0000\u0008\u0004Òpostgres"}`,
+			want: false,
+		},
+		{
+			// Allowlisted + HTTP request but no matcher actually fired
+			// (extractor-only line) -> not confirmed.
+			name: "allowlisted http but matcher-status false -> not confirmed",
+			jsonl: `{"template-id":"CVE-2018-17207","type":"http","matcher-status":false,` +
+				`"host":"https://t.example","matched-at":"https://t.example/",` +
+				`"info":{"name":"Duplicator","severity":"high"},` +
+				`"request":"GET / HTTP/1.1\r\nHost: t.example\r\n\r\n"}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var r nucleiResult
+			if err := json.Unmarshal([]byte(tc.jsonl), &r); err != nil {
+				t.Fatalf("unmarshal JSONL: %v", err)
+			}
+			if got := isPoCConfirmed(r); got != tc.want {
+				t.Errorf("isPoCConfirmed = %v, want %v (parsed: %+v)", got, tc.want, r)
+			}
+		})
 	}
 }

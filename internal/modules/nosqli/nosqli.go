@@ -54,6 +54,7 @@ import (
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -149,7 +150,7 @@ func newClient(ctx context.Context) *http.Client {
 	jar, _ := cookiejar.New(nil)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		Jar:       jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {

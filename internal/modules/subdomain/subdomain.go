@@ -128,7 +128,7 @@ func Discover(ctx context.Context, domain string, enableBruteforce bool, onHost 
 	}
 
 	if AmassAvailable() {
-		if err := runAmass(ctx, root, add); err != nil && onLog != nil {
+		if err := runAmass(ctx, root, add, onLog); err != nil && onLog != nil {
 			onLog("amass: " + err.Error())
 		}
 	} else if onLog != nil {

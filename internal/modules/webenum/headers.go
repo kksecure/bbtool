@@ -1,10 +1,40 @@
 package webenum
 
 import (
+	"net/url"
 	"strings"
 
 	"bbtool/internal/modules/probe"
 )
+
+// redirectedToDifferentHost reports whether probing this host's root
+// landed on a DIFFERENT host after following redirects -- i.e. the host
+// serves no content of its own, it just 301/302s elsewhere. The headers
+// and cookies probe.Result captured in that case belong to the REDIRECT
+// TARGET, not to this host, so attributing header/cookie-hygiene findings
+// to this host is both wrong (misattributed to a host that has no content)
+// and massively duplicated (confirmed live 2026-11-17: 89 amazon.fr
+// subdomains each 301'd to www.amazon.fr, so www.amazon.fr's one set of
+// missing-header/cookie findings was reported 89 times, once per
+// redirecting subdomain -- 196x "Missing Referrer-Policy", etc.). The
+// redirect target is assessed on its own when it is probed directly. A
+// same-host redirect (http->https, or to a different path on the SAME
+// host) is NOT flagged: the content, and therefore the headers, genuinely
+// belong to this host.
+func redirectedToDifferentHost(res probe.Result) bool {
+	if res.FinalURL == "" {
+		return false
+	}
+	u, err := url.Parse(res.FinalURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	finalHost := u.Host
+	if h, _, ok := strings.Cut(finalHost, ":"); ok {
+		finalHost = h // drop any :port the final URL carried
+	}
+	return !strings.EqualFold(finalHost, res.Host)
+}
 
 // analyzeHeaders flags missing security headers. These are informational
 // by default -- a missing header is a weakened defense-in-depth control,
@@ -14,6 +44,12 @@ import (
 // missing X-Frame-Options/frame-ancestors).
 func analyzeHeaders(res probe.Result) []Finding {
 	if !res.Live {
+		return nil
+	}
+	if redirectedToDifferentHost(res) {
+		// This host only redirects to another host -- its "headers" are the
+		// redirect target's, assessed when that host is probed directly. See
+		// redirectedToDifferentHost.
 		return nil
 	}
 	var out []Finding
@@ -110,6 +146,11 @@ func analyzeHeaders(res probe.Result) []Finding {
 // analyzeCookies flags cookies missing Secure/HttpOnly/SameSite attributes.
 func analyzeCookies(res probe.Result) []Finding {
 	if !res.Live || len(res.Cookies) == 0 {
+		return nil
+	}
+	if redirectedToDifferentHost(res) {
+		// Same reason as analyzeHeaders: these Set-Cookie headers belong to
+		// the redirect target host, not this one. See redirectedToDifferentHost.
 		return nil
 	}
 	var out []Finding

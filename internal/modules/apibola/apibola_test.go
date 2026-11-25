@@ -199,7 +199,7 @@ func TestTestCrossRole_FindsRealBOLAOnUnguardedAPI(t *testing.T) {
 	srv, cases := newTestAPI(t, false)
 	roles := roleSessions("owner", "tester")
 
-	findings := TestCrossRole(context.Background(), srv.URL, testEndpoints, roles, nil)
+	findings := TestCrossRole(context.Background(), srv.URL, testEndpoints, roles, false, nil)
 
 	var sawRead, sawWrite bool
 	for _, f := range findings {
@@ -258,7 +258,7 @@ func TestTestWriteEndpoints_SkipsSensitiveActionEndpoints(t *testing.T) {
 		{Path: "/v1/api/accounts/{id}/withdraw", Method: "POST", BodyFields: []string{"balance"}},
 	}
 	getURL := srv.URL + "/v1/api/accounts/1"
-	findings := testWriteEndpoints(context.Background(), srv.URL, getURL, "id", "1", roles[0], roles[1], writes, nil)
+	findings := testWriteEndpoints(context.Background(), srv.URL, getURL, "id", "1", roles[0], roles[1], writes, false, nil)
 
 	if atomic.LoadInt32(&sensitiveCalls) != 0 {
 		t.Error("expected the sensitive-action (withdraw) endpoint to never be called at all")
@@ -284,7 +284,7 @@ func TestTestCrossRole_NoFindingsOnProperlyGuardedAPI(t *testing.T) {
 	srv, _ := newTestAPI(t, true)
 	roles := roleSessions("owner", "tester")
 
-	findings := TestCrossRole(context.Background(), srv.URL, testEndpoints, roles, nil)
+	findings := TestCrossRole(context.Background(), srv.URL, testEndpoints, roles, false, nil)
 	for _, f := range findings {
 		if f.Exploited {
 			t.Errorf("expected no exploited findings against a properly-guarded API, got %+v", f)
@@ -684,5 +684,321 @@ func TestTestBodyFieldCrossRole_SkipsSensitiveActionPaths(t *testing.T) {
 	findings := TestBodyFieldCrossRole(context.Background(), srv.URL, sensitiveEndpoints, roles, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected no findings for a payment/financial-shaped path regardless of vulnerability, got %+v", findings)
+	}
+}
+
+// newReadBackAPI exposes a companion GET on the same path as the write,
+// so TestBodyFieldCrossRole can read the written value back. Each role's
+// profile starts owned by its own id; an unguarded PUT stores whatever
+// ownerId it's handed. When takesEffect is true the stored value changes
+// (so the companion GET reflects it afterward); when false the write is
+// still ACCEPTED (200) but silently ignored (so nothing reflects back).
+func newReadBackAPI(t *testing.T, takesEffect bool) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	store := map[string]string{"alice": "id-alice", "bob": "id-bob"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/api/profile", func(w http.ResponseWriter, r *http.Request) {
+		role := r.Header.Get("X-Role")
+		switch r.Method {
+		case http.MethodGet:
+			mu.Lock()
+			cur, ok := store[role]
+			mu.Unlock()
+			if !ok {
+				cur = "id-" + role
+			}
+			json.NewEncoder(w).Encode(map[string]any{"ownerId": cur})
+		case http.MethodPut:
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if takesEffect {
+				if v, _ := body["ownerId"].(string); v != "" {
+					mu.Lock()
+					store[role] = v
+					mu.Unlock()
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"success":true}`))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	return httptest.NewServer(mux)
+}
+
+var readBackEndpoints = []apischema.Endpoint{
+	{Path: "/v1/api/profile", Method: "GET"},
+	{Path: "/v1/api/profile", Method: "PUT", BodyFields: []string{"ownerId", "name"}},
+}
+
+// TestTestBodyFieldCrossRole_ReadBackConfirmsExploited: when a companion
+// GET reflects the substituted victim id after the write (and it was
+// absent before), the finding is upgraded to Exploited:true.
+func TestTestBodyFieldCrossRole_ReadBackConfirmsExploited(t *testing.T) {
+	srv := newReadBackAPI(t, true)
+	defer srv.Close()
+	roles := roleSessions("alice", "bob")
+
+	findings := TestBodyFieldCrossRole(context.Background(), srv.URL, readBackEndpoints, roles, nil)
+	if len(findings) == 0 {
+		t.Fatal("expected a body-field BOLA finding on an unguarded API with a companion read")
+	}
+	var sawExploited bool
+	for _, f := range findings {
+		if f.Exploited {
+			sawExploited = true
+			if f.Severity != SeverityHigh {
+				t.Errorf("exploited finding severity = %q, want high", f.Severity)
+			}
+			if f.RawRequest == "" {
+				t.Error("expected a captured raw request on the exploited finding")
+			}
+		}
+	}
+	if !sawExploited {
+		t.Errorf("expected at least one Exploited=true finding once the write is read-back confirmed, got %+v", findings)
+	}
+}
+
+// TestTestBodyFieldCrossRole_AcceptedButNotReflectedStaysUnexploited: the
+// write is ACCEPTED (200) but the companion read never reflects the
+// substituted id, so the finding must stay Exploited:false -- acceptance
+// alone is not proof the write took effect.
+func TestTestBodyFieldCrossRole_AcceptedButNotReflectedStaysUnexploited(t *testing.T) {
+	srv := newReadBackAPI(t, false)
+	defer srv.Close()
+	roles := roleSessions("alice", "bob")
+
+	findings := TestBodyFieldCrossRole(context.Background(), srv.URL, readBackEndpoints, roles, nil)
+	if len(findings) == 0 {
+		t.Fatal("expected the accepted-write finding to still be reported (as Exploited:false)")
+	}
+	for _, f := range findings {
+		if f.Exploited {
+			t.Errorf("expected Exploited=false when the companion read never reflects the substituted id, got %+v", f)
+		}
+	}
+}
+
+// newMutableCaseAPI serves one "case" object with a safe descriptive
+// "description" field (plus a sensitive "balance" field that must never be
+// touched) a GET detail endpoint reflects, and a PUT that mutates it. mode
+// controls behavior: "mutable" applies every write and reflects it;
+// "immutable" accepts the write (200) but silently ignores the field;
+// "revert-fails" applies the FIRST write but returns 500 on every write
+// afterward (so the mutate takes effect but the automatic revert cannot).
+func newMutableCaseAPI(t *testing.T, mode string) (*httptest.Server, func() (string, string)) {
+	t.Helper()
+	var mu sync.Mutex
+	writeCount := 0
+	store := map[string]map[string]any{
+		"case-owner": {"description": "original description", "balance": "500"},
+		"case-other": {"description": "tester own description", "balance": "7"},
+	}
+	ownerOf := map[string]string{"case-owner": "owner", "case-other": "tester"}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/api/cases/my-list", func(w http.ResponseWriter, r *http.Request) {
+		role := r.Header.Get("X-Role")
+		mu.Lock()
+		defer mu.Unlock()
+		var out []map[string]any
+		for id, owner := range ownerOf {
+			if owner == role {
+				out = append(out, map[string]any{"caseId": id})
+			}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": out})
+	})
+	mux.HandleFunc("/v1/api/cases/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/api/cases/")
+		if id == "my-list" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		obj, exists := store[id]
+		switch r.Method {
+		case http.MethodGet:
+			if !exists {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"caseId": id, "description": obj["description"], "balance": obj["balance"],
+			}})
+		case http.MethodPut:
+			if !exists {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			writeCount++
+			if mode == "revert-fails" && writeCount > 1 {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			var body map[string]any
+			json.NewDecoder(r.Body).Decode(&body)
+			if mode != "immutable" {
+				if d, ok := body["description"].(string); ok {
+					obj["description"] = d
+				}
+				// "balance" is deliberately NOT applied here even if sent --
+				// the test asserts it is never changed regardless.
+			}
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(`{"success":true}`))
+		case http.MethodDelete:
+			t.Error("DELETE must never be called by apibola")
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	read := func() (string, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		d, _ := store["case-owner"]["description"].(string)
+		b, _ := store["case-owner"]["balance"].(string)
+		return d, b
+	}
+	return srv, read
+}
+
+var mutableCaseEndpoints = []apischema.Endpoint{
+	{Path: "/v1/api/cases/my-list", Method: "GET"},
+	{Path: "/v1/api/cases/{caseId}", Method: "GET"},
+	{Path: "/v1/api/cases/{caseId}", Method: "PUT", BodyFields: []string{"description", "balance"}},
+	{Path: "/v1/api/cases/{caseId}", Method: "DELETE"},
+}
+
+// TestTestCrossRole_AggressiveMutateRevertProvesAndRestores: with the
+// aggressive gate ON, a confirmed cross-role write is positively proven by
+// changing the safe "description" field, confirming it via the owner's own
+// read-back, then reverting it -- Exploited:true, and the object left
+// exactly as it was (and the sensitive "balance" never touched).
+func TestTestCrossRole_AggressiveMutateRevertProvesAndRestores(t *testing.T) {
+	srv, read := newMutableCaseAPI(t, "mutable")
+	roles := roleSessions("owner", "tester")
+
+	findings := TestCrossRole(context.Background(), srv.URL, mutableCaseEndpoints, roles, true, nil)
+
+	var sawProof bool
+	for _, f := range findings {
+		if strings.Contains(f.Title, "mutate-and-revert") {
+			sawProof = true
+			if !f.Exploited {
+				t.Errorf("expected the mutate-and-revert finding to be Exploited=true, got %+v", f)
+			}
+			if f.RawRequest == "" {
+				t.Error("expected a captured raw request on the proof finding")
+			}
+			if strings.Contains(f.Description, "COULD NOT REVERT") {
+				t.Errorf("expected a clean revert, not a COULD NOT REVERT note: %q", f.Description)
+			}
+		}
+	}
+	if !sawProof {
+		t.Fatalf("expected a mutate-and-revert proof finding with the aggressive gate on, got %+v", findings)
+	}
+	desc, bal := read()
+	if desc != "original description" {
+		t.Errorf("object not restored: description = %q, want the original", desc)
+	}
+	if bal != "500" {
+		t.Errorf("sensitive field was touched: balance = %q, want 500 unchanged", bal)
+	}
+}
+
+// TestTestCrossRole_AggressiveOffIsNoOp: with the gate OFF, behavior is
+// identical to before -- no mutate-and-revert finding, and the object is
+// never changed (the write follow-up only replays the owner's own values).
+func TestTestCrossRole_AggressiveOffIsNoOp(t *testing.T) {
+	srv, read := newMutableCaseAPI(t, "mutable")
+	roles := roleSessions("owner", "tester")
+
+	findings := TestCrossRole(context.Background(), srv.URL, mutableCaseEndpoints, roles, false, nil)
+	for _, f := range findings {
+		if strings.Contains(f.Title, "mutate-and-revert") {
+			t.Errorf("expected no mutate-and-revert finding when the aggressive gate is off, got %+v", f)
+		}
+	}
+	if desc, _ := read(); desc != "original description" {
+		t.Errorf("object was changed with the gate off: description = %q", desc)
+	}
+}
+
+// TestTestCrossRole_AggressiveRevertFailureIsLoudlyNoted: when the mutate
+// takes effect but the automatic revert cannot be confirmed, the finding is
+// still Exploited:true but carries a loud COULD NOT REVERT note naming the
+// left and original values.
+func TestTestCrossRole_AggressiveRevertFailureIsLoudlyNoted(t *testing.T) {
+	srv, _ := newMutableCaseAPI(t, "revert-fails")
+	roles := roleSessions("owner", "tester")
+
+	findings := TestCrossRole(context.Background(), srv.URL, mutableCaseEndpoints, roles, true, nil)
+
+	var sawLoudNote bool
+	for _, f := range findings {
+		if strings.Contains(f.Title, "mutate-and-revert") {
+			if !f.Exploited {
+				t.Errorf("expected Exploited=true even when revert fails (the write was proven), got %+v", f)
+			}
+			if strings.Contains(f.Description, "COULD NOT REVERT") && strings.Contains(f.Evidence, "COULD NOT REVERT") {
+				sawLoudNote = true
+			}
+		}
+	}
+	if !sawLoudNote {
+		t.Fatalf("expected a loud COULD NOT REVERT note when the revert fails, got %+v", findings)
+	}
+}
+
+// TestTestWriteEndpoints_AggressiveNoSafeFieldIsNoOp: when the write
+// endpoint exposes only a sensitive field (no safe descriptive field),
+// selectSafeMutableField finds nothing, so the aggressive path is a pure
+// no-op and the object is never changed.
+func TestTestWriteEndpoints_AggressiveNoSafeFieldIsNoOp(t *testing.T) {
+	srv, read := newMutableCaseAPI(t, "mutable")
+	roles := roleSessions("owner", "tester")
+
+	sensitiveOnlyWrites := []apischema.Endpoint{
+		{Path: "/v1/api/cases/{caseId}", Method: "PUT", BodyFields: []string{"balance"}},
+	}
+	getURL := srv.URL + "/v1/api/cases/case-owner"
+	findings := testWriteEndpoints(context.Background(), srv.URL, getURL, "caseId", "case-owner", roles[0], roles[1], sensitiveOnlyWrites, true, nil)
+
+	for _, f := range findings {
+		if strings.Contains(f.Title, "mutate-and-revert") {
+			t.Errorf("expected no mutate-and-revert finding when only a sensitive field exists, got %+v", f)
+		}
+	}
+	desc, bal := read()
+	if desc != "original description" || bal != "500" {
+		t.Errorf("object must be untouched when no safe field exists: description=%q balance=%q", desc, bal)
+	}
+}
+
+// TestTestWriteEndpoints_AggressiveImmutableNotExploited: the write is
+// accepted (200) but silently ignored, so the owner read-back never reflects
+// the new value -- no mutate-and-revert Exploited finding is produced.
+func TestTestWriteEndpoints_AggressiveImmutableNotExploited(t *testing.T) {
+	srv, read := newMutableCaseAPI(t, "immutable")
+	roles := roleSessions("owner", "tester")
+
+	writes := []apischema.Endpoint{
+		{Path: "/v1/api/cases/{caseId}", Method: "PUT", BodyFields: []string{"description", "balance"}},
+	}
+	getURL := srv.URL + "/v1/api/cases/case-owner"
+	findings := testWriteEndpoints(context.Background(), srv.URL, getURL, "caseId", "case-owner", roles[0], roles[1], writes, true, nil)
+
+	for _, f := range findings {
+		if strings.Contains(f.Title, "mutate-and-revert") {
+			t.Errorf("expected no mutate-and-revert proof when the write is silently ignored, got %+v", f)
+		}
+	}
+	if desc, _ := read(); desc != "original description" {
+		t.Errorf("object changed unexpectedly: description = %q", desc)
 	}
 }

@@ -364,10 +364,19 @@ func runFuzz(ctx context.Context, client *http.Client, baseURL string, candidate
 				status, length, body, rawReq := res.Status, res.Length, res.Body, res.RawReq
 				time.Sleep(100 * time.Millisecond) // stay a polite scanner, per worker
 
-				if status != 0 && httpcheck.LooksLikeUnrelatedLoginRedirect(requestedURL, res.FinalURL, body) {
-					// See LooksLikeUnrelatedLoginRedirect's own doc comment --
-					// this candidate got silently bounced to an unrelated
-					// login wall, not genuinely found.
+				if status != 0 && httpcheck.RedirectedAway(requestedURL, res.FinalURL) && !httpcheck.PathIsLoginShaped(requestedURL) {
+					// The server bounced this candidate to a different host/
+					// path entirely -- it does not serve its own content at the
+					// requested path, so this is not a genuine content-discovery
+					// hit. See httpcheck.RedirectedAway's doc comment for the
+					// live amazon.fr case (every path 301'd to www.amazon.fr,
+					// turning 2031 random paths into bogus reachable-path hits).
+					// This subsumes the older login-wall-only check
+					// (LooksLikeUnrelatedLoginRedirect) -- any off-path bounce,
+					// not just one that lands on a login form, is suppressed --
+					// while the PathIsLoginShaped carve-out keeps a candidate
+					// that is itself login-shaped (landing on a login page is
+					// the interesting result there).
 					continue
 				}
 
@@ -444,6 +453,43 @@ feed:
 	return findings(hits, baseURL, httpcheck.GroupSimilarCounts(lengths, bodies), label, dedup)
 }
 
+// ubiquitousNoisePaths are files that are standard/present on essentially
+// every web server or platform, so a 200 for one is never itself a
+// content-discovery finding -- reporting them as "reachable path" hits is
+// pure client-report noise (confirmed live 2026-11-17, amazon.fr: after
+// the catch-all-redirect FPs were removed, favicon.ico / robots.txt /
+// crossdomain.xml / .well-known/* were the bulk of what remained). Every
+// entry here is either auto-served by the platform or, by spec, meant to
+// be publicly fetchable (assetlinks.json, apple-app-site-association,
+// security.txt, web manifests). A hit whose BODY is genuinely secret-
+// shaped is still kept -- see findings().
+var ubiquitousNoisePaths = map[string]bool{
+	"/favicon.ico":                            true,
+	"/robots.txt":                             true,
+	"/sitemap.xml":                            true,
+	"/sitemap_index.xml":                      true,
+	"/crossdomain.xml":                        true,
+	"/clientaccesspolicy.xml":                 true,
+	"/humans.txt":                             true,
+	"/ads.txt":                                true,
+	"/app-ads.txt":                            true,
+	"/browserconfig.xml":                      true,
+	"/manifest.json":                          true,
+	"/site.webmanifest":                       true,
+	"/.well-known/assetlinks.json":            true,
+	"/.well-known/apple-app-site-association": true,
+	"/apple-app-site-association":             true,
+	"/.well-known/security.txt":               true,
+	"/security.txt":                           true,
+}
+
+// isUbiquitousNoisePath reports whether p is one of the standard,
+// present-on-every-server files that should never be a reachable-path
+// finding on its own.
+func isUbiquitousNoisePath(p string) bool {
+	return ubiquitousNoisePaths[strings.ToLower(strings.TrimRight(p, "/"))]
+}
+
 // fuzzHit is one candidate path that passed the soft-404 baseline check.
 type fuzzHit struct {
 	path   string
@@ -458,6 +504,15 @@ func findings(hits []fuzzHit, baseURL string, sharedCounts []int, label string, 
 	for i, h := range hits {
 		if sharedCounts != nil && sharedCounts[i] >= 2 {
 			continue // shared login-wall/WAF/error/SPA-shell page, not a genuine hit
+		}
+		// Ubiquitous standard files (favicon/robots/.well-known/...) are
+		// present on nearly every server and are not findings on their own.
+		// Keep one only if its body is genuinely secret-shaped (handled
+		// below); otherwise it is pure noise. See isUbiquitousNoisePath.
+		if isUbiquitousNoisePath(h.path) {
+			if _, ok := httpcheck.ClassifySensitiveContent(h.body); !ok {
+				continue
+			}
 		}
 		title := label + " found a reachable path: " + h.path
 		severity := SeverityLow

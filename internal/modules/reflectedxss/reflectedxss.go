@@ -71,6 +71,7 @@ import (
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/modules/xssverify"
 	"bbtool/internal/oob"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -789,7 +790,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -981,7 +982,12 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 			}
 			severity, exploited := severityForExecution(false)
 			f := Finding{
-				Title:    "Reflected Cross-Site Scripting (XSS) confirmed via JSON " + kind + " " + name,
+				// This path has no verifier and no navigable page to replay
+				// against (a raw JSON API response body is never executed by
+				// a browser -- see this function's own doc comment), so
+				// execution is never OBSERVED here: the title must stay
+				// honestly "unconfirmed", never "confirmed".
+				Title:    reflectedTitle(false, "JSON "+kind+" "+name),
 				Severity: severity, Exploited: exploited,
 				Description: fmt.Sprintf("Submitting %s=%s as a JSON %s (method %s) to %s returned that exact tag verbatim, unescaped, "+
 					"in the HTML response (%s) -- the server reflects this field into the page without HTML-escaping it.%s",
@@ -2025,6 +2031,21 @@ func severityForExecution(confirmedExec bool) (severity string, exploited bool) 
 	return SeverityMedium, false
 }
 
+// reflectedTitle returns a finding's title for a reflected-XSS match,
+// honestly distinguishing a real, headless-browser-OBSERVED execution
+// from a mere unescaped-reflection floor (execution attempted but not
+// observed, or no verifier/navigable page available to attempt it at
+// all). Only an observed execution may carry the word "confirmed";
+// every other case is explicitly labeled "unconfirmed -- reflected
+// unescaped, execution not observed" so a structural-reflection floor
+// can never masquerade as a proven XSS in the title the way it used to.
+func reflectedTitle(confirmedExec bool, via string) string {
+	if confirmedExec {
+		return "Reflected Cross-Site Scripting (XSS) confirmed via " + via
+	}
+	return "Reflected XSS (unconfirmed -- reflected unescaped, execution not observed) via " + via
+}
+
 // executionNote is appended to a finding's Description, explaining
 // which of the two confirmation levels above actually applied.
 func executionNote(confirmedExec bool) string {
@@ -2155,7 +2176,7 @@ func testPathSegments(ctx context.Context, client *http.Client, pageURL string, 
 				}
 
 				f := Finding{
-					Title:    "Reflected Cross-Site Scripting (XSS) confirmed via URL path segment",
+					Title:    reflectedTitle(confirmedExec, "URL path segment"),
 					Severity: severity, Exploited: exploited,
 					Description: desc,
 					Evidence:    testURL.Path,
@@ -2270,7 +2291,7 @@ func testQueryParams(ctx context.Context, client *http.Client, pageURL string, v
 				}
 
 				f := Finding{
-					Title:    "Reflected Cross-Site Scripting (XSS) confirmed via query parameter " + name,
+					Title:    reflectedTitle(confirmedExec, "query parameter "+name),
 					Severity: severity, Exploited: exploited,
 					Description: desc,
 					Evidence:    name + "=" + payload,
@@ -2493,7 +2514,7 @@ func testForm(ctx context.Context, client *http.Client, pageURL string, form htm
 				}
 
 				f := Finding{
-					Title:    "Reflected Cross-Site Scripting (XSS) confirmed via field " + field,
+					Title:    reflectedTitle(confirmedExec, "field "+field),
 					Severity: severity, Exploited: exploited,
 					Description: desc,
 					Evidence:    field + "=" + payload,

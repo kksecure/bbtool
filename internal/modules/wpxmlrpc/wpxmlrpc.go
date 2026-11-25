@@ -42,6 +42,7 @@ import (
 
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/oob"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -65,7 +66,7 @@ type Finding struct {
 func newClient(ctx context.Context, timeout time.Duration) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: timeout, Transport: transport}
+	return &http.Client{Timeout: timeout, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 func xmlrpcURL(baseURL string) string {

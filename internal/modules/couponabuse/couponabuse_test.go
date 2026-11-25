@@ -245,7 +245,14 @@ func TestTestReapplication_NoFindingWhenFirstApplicationAlreadyFails(t *testing.
 	}
 }
 
-func TestTestReapplication_WeakFindingWhenNoMonetaryDataButBothSucceed(t *testing.T) {
+// TestTestReapplication_NoFindingWhenNoMonetaryDataEvenIfBothSucceed is
+// the FP-kill: a benign endpoint that re-acks the same code twice (both
+// 2xx, no rejection) but carries NO monetary/count field to compare must
+// produce NO finding. The old code emitted a Medium "possible coupon
+// reuse" purely from that look-alike "both succeeded" signal -- a false
+// positive on endpoints that simply acknowledge a code without re-applying
+// it. Only a measured monetary/count change (the proven path) is reported.
+func TestTestReapplication_NoFindingWhenNoMonetaryDataEvenIfBothSucceed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/cart/coupon", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -260,14 +267,8 @@ func TestTestReapplication_WeakFindingWhenNoMonetaryDataButBothSucceed(t *testin
 	}
 
 	findings := TestReapplication(context.Background(), srv.Client(), srv.URL, ep, "code", "NIGHT20", nil, nil)
-	if len(findings) != 1 {
-		t.Fatalf("expected exactly 1 (weak) finding, got %d: %+v", len(findings), findings)
-	}
-	if findings[0].Exploited {
-		t.Error("expected Exploited=false when there's no monetary field to prove real impact -- only a heuristic 'both succeeded' signal")
-	}
-	if findings[0].Severity != SeverityMedium {
-		t.Errorf("expected SeverityMedium for the weak tier, got %q", findings[0].Severity)
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding without a measurable monetary/count change, got %d: %+v", len(findings), findings)
 	}
 }
 

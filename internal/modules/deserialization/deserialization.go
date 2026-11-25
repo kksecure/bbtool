@@ -63,11 +63,17 @@ var (
 	// ViewState-deserialization signature.
 	dotnetBinFormatterB64Re = regexp.MustCompile(`\bAAEAAAD[A-Za-z0-9+/_\-]{10,}={0,2}`)
 
-	// viewStateRe matches a raw ASP.NET __VIEWSTATE hidden-field value
-	// (also base64, but distinguishable by the field name it's always
-	// carried in rather than its own byte content, since a MAC'd/
-	// encrypted ViewState's plaintext bytes don't otherwise stand out).
-	viewStateRe = regexp.MustCompile(`(?i)name=["']__VIEWSTATE["'][^>]*value=["']([^"']{20,})["']`)
+	// NOTE: an "ASP.NET __VIEWSTATE field present" (Info) finding was
+	// deliberately REMOVED here (FP fix): a __VIEWSTATE hidden field is
+	// present on EVERY ASP.NET WebForms page, so flagging its mere
+	// presence fired on every such page and said nothing about a real
+	// vulnerability. The only thing that would make it reportable --
+	// ViewState MAC validation being disabled/absent -- is not observable
+	// from the field value alone (a MAC'd and a non-MAC'd value look
+	// identical statically), so there is nothing honest to assert here.
+	// A genuine, behavior-confirmed ViewState deserialization check would
+	// need an active tampered-value probe, which this passive package
+	// deliberately does not do.
 )
 
 // DetectSignatures scans content (a page body, script body, or cookie
@@ -106,22 +112,6 @@ func DetectSignatures(content, sourceURL, kind, rawReq string) []Finding {
 	}
 	for _, m := range dotnetBinFormatterB64Re.FindAllString(content, -1) {
 		add(".NET BinaryFormatter", m)
-	}
-	for _, m := range viewStateRe.FindAllStringSubmatch(content, -1) {
-		// __VIEWSTATE is only worth flagging if MAC validation looks
-		// disabled/absent -- but that's not visible from the value
-		// alone, so this is reported at info (not low, unlike the
-		// others) purely as an FYI that ViewState is in use at all.
-		out = append(out, Finding{
-			Title:    "ASP.NET __VIEWSTATE field present",
-			Severity: SeverityInfo,
-			Description: "This page carries a __VIEWSTATE hidden field. If ViewState MAC validation (or encryption) is " +
-				"disabled or its key is otherwise recoverable, this can be a deserialization RCE vector (the classic " +
-				"ysoserial.net ViewState attack) -- worth checking manually whether MAC validation is actually enforced " +
-				"(e.g. via a tampered-value request returning a MAC-failure error rather than being silently accepted).",
-			Evidence: truncate(m[1], 200),
-			URL:      sourceURL, RawRequest: rawReq,
-		})
 	}
 	return out
 }

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 const shellMarker = "WP2SHELL"
@@ -50,7 +51,7 @@ func NewAdminSession(ctx context.Context, root string) *AdminSession {
 	httpproxy.Apply(ctx, transport)
 	return &AdminSession{
 		root:   strings.TrimRight(root, "/"),
-		client: &http.Client{Timeout: 30 * time.Second, Transport: transport, Jar: jar},
+		client: &http.Client{Timeout: 30 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport), Jar: jar},
 		slug:   "wp2shell_" + randomHex(4),
 		token:  randomHex(16),
 	}

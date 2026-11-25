@@ -29,6 +29,7 @@ import (
 
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -96,7 +97,7 @@ func newClient(ctx context.Context) *http.Client {
 	// been silently going out over http.DefaultTransport (no
 	// InsecureSkipVerify, no Burp proxy) regardless of this function's
 	// own config. Fixed here.
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // rejectionWordRe mirrors bizlogic's heuristic: content suggesting the
@@ -146,6 +147,17 @@ func TestConcurrentDuplicate(ctx context.Context, pageURL string, form htmlform.
 		method = http.MethodPost
 	}
 
+	client := newClient(ctx)
+
+	// BEFORE the burst: read a baseline occurrence-counter snapshot from
+	// the page the form lives on (a plain GET -- the same navigable page a
+	// crawler already fetches, so it adds no new write; the POST action
+	// endpoint is deliberately NOT GET-probed, since a GET there could
+	// itself trigger the state-changing action on a misbehaving target).
+	// When the page exposes no count/votes/uses-style counter this stays
+	// empty and the honest "looked successful" fallback is used below.
+	baseline, haveBaseline := readCounterSnapshot(ctx, client, pageURL)
+
 	if onAttempt != nil {
 		onAttempt("firing " + strconv.Itoa(n) + " concurrent duplicate requests at " + actionURL)
 	}
@@ -160,7 +172,6 @@ func TestConcurrentDuplicate(ctx context.Context, pageURL string, form htmlform.
 		raw = rawreq.Capture(repReq)
 	}
 
-	client := newClient(ctx)
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	results := make([]struct {
@@ -194,37 +205,52 @@ func TestConcurrentDuplicate(ctx context.Context, pageURL string, form htmlform.
 	close(start)
 	wg.Wait()
 
-	successCount := 0
-	for _, r := range results {
-		if r.err == nil && looksSuccessful(r.status, r.body) {
-			successCount++
+	// AFTER the burst: re-read the same counter and measure the real
+	// double-effect. Only attempted when a baseline counter was actually
+	// found -- otherwise there is nothing to compare against.
+	if haveBaseline {
+		if after, haveAfter := readCounterSnapshot(ctx, client, pageURL); haveAfter {
+			if field, delta, measured := maxCounterDelta(baseline, after); measured {
+				if delta >= 2 {
+					// Measured double-effect: a single-use counter climbed
+					// by >= 2, so at least two concurrent requests truly
+					// took effect. This is ground truth, not a look-alike,
+					// so Exploited is true regardless of successCount.
+					ev := field + " increased by " + strconv.FormatFloat(delta, 'f', -1, 64) +
+						" (before " + strconv.FormatFloat(baseline[field], 'f', -1, 64) +
+						", after " + strconv.FormatFloat(after[field], 'f', -1, 64) + ") across " +
+						strconv.Itoa(n) + " concurrent requests"
+					return []Finding{{
+						Title:    "Race condition confirmed: single-use action applied more than once",
+						Severity: SeverityHigh, Exploited: true,
+						Description: "Firing " + strconv.Itoa(n) + " identical concurrent requests at " + actionURL +
+							" made the single-use counter \"" + field + "\" increase by " +
+							strconv.FormatFloat(delta, 'f', -1, 64) + " (from " +
+							strconv.FormatFloat(baseline[field], 'f', -1, 64) + " to " +
+							strconv.FormatFloat(after[field], 'f', -1, 64) + "). A correctly guarded single-use/" +
+							"rate-limited action would increment by at most 1; a measured delta of 2 or more is proof " +
+							"the guard was bypassed by the concurrent burst (a real double-effect), not merely a " +
+							"look-alike success page.",
+						Evidence: ev, URL: actionURL, RawRequest: raw,
+					}}
+				}
+				// Counter was measurable and did NOT double (delta < 2):
+				// we have proof the backend deduped correctly, so emitting
+				// the old "possible race" High here would be a known false
+				// positive. Suppress it.
+				return nil
+			}
 		}
 	}
 
-	evidence := strconv.Itoa(successCount) + " of " + strconv.Itoa(n) + " concurrent requests looked successful"
-	if successCount >= 2 {
-		return []Finding{{
-			Title: "Possible race condition: concurrent duplicate requests both succeeded",
-			// Exploited deliberately false -- the title says "Possible"
-			// and the description below says outright "verify manually
-			// what actually happened server-side," which Exploited:true
-			// would contradict. No backend-state check (did the coupon/
-			// vote count actually increment more than once) exists here:
-			// many properly-deduped backends still render an identical
-			// generic success page to a rejected duplicate.
-			Severity: SeverityHigh, Exploited: false,
-			Description: "Firing " + strconv.Itoa(n) + " identical concurrent requests at " + actionURL + " resulted in " +
-				strconv.Itoa(successCount) + " of them looking successful (no rejection wording, 2xx/3xx status) -- if this " +
-				"action is meant to be single-use or rate-limited (a coupon redemption, a vote, a claim), this suggests " +
-				"a race condition around whatever guard is supposed to prevent that. Verify manually what actually " +
-				"happened server-side (e.g. was the coupon/action actually applied more than once).",
-			Evidence: evidence, URL: actionURL, RawRequest: raw,
-		}}
-	}
-	// No Finding when no race was observed, deliberately: persisting one
-	// "not observed" Info row per tested candidate form is the same
-	// "attempted, not confirmed" noise class the 403/401-bypass listing
-	// rule exists to avoid elsewhere -- nothing actionable comes from a
-	// clean result.
+	// No Finding beyond the measured counter-delta path above, deliberately.
+	// The old "possible race" High fired purely on successCount >= 2
+	// (looksSuccessful = 2xx/3xx + no rejection word) whenever no counter
+	// field was extractable -- a known false positive on benign dedup
+	// endpoints, which routinely render an identical generic success page to
+	// a correctly-rejected duplicate. Without a measured double-effect
+	// (maxCounterDelta >= 2, handled above with Exploited:true) there is no
+	// ground truth that a race actually occurred, so nothing actionable is
+	// reported here. onAttempt already carries the attempt to the live log.
 	return nil
 }

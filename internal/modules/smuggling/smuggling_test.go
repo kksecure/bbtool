@@ -383,8 +383,17 @@ func TestTest_CLTEVulnerableFixtureFlagsOnlyCLTE(t *testing.T) {
 		if strings.Contains(f.Title, "TE.CL") {
 			sawTECL = true
 		}
-		if !f.Exploited {
-			t.Errorf("finding %q not marked Exploited", f.Title)
+		// clteVulnHandler reproduces the HANG deterministically but its
+		// connections are genuinely independent (no shared pooled backend
+		// / leftover-fragment reuse), so the differential-response split
+		// PoC cannot reproduce against it -- this is the timing-only case,
+		// which must now be reported Exploited:false (strongly suspected),
+		// not Exploited:true.
+		if f.Exploited {
+			t.Errorf("timing-only finding %q must NOT be marked Exploited (no observed differential split against a non-pooled fixture)", f.Title)
+		}
+		if !strings.Contains(f.Title, "Suspected") {
+			t.Errorf("expected a timing-only finding to be titled as suspected, got %q", f.Title)
 		}
 		if f.RawRequest == "" {
 			t.Errorf("finding %q has no captured raw request", f.Title)
@@ -439,8 +448,12 @@ func TestTest_TETEVulnerableFixtureFlagsOnlyTETE(t *testing.T) {
 		switch {
 		case strings.Contains(f.Title, "TE.TE"):
 			sawTETE = true
-			if !f.Exploited {
-				t.Errorf("finding %q not marked Exploited", f.Title)
+			// teteVulnHandler reproduces the hang but, like clteVulnHandler,
+			// its connections are independent (no pooled-backend reuse), so
+			// the differential split PoC can't reproduce -- timing-only,
+			// now Exploited:false.
+			if f.Exploited {
+				t.Errorf("timing-only finding %q must NOT be marked Exploited (no observed differential split against a non-pooled fixture)", f.Title)
 			}
 			// Only the specific exact-duplicate variant's raw request is
 			// expected to carry the literal header twice -- the fixture
@@ -733,5 +746,147 @@ func TestAttemptDifferentialPoCTwice_RequiresBothAttemptsToSucceed(t *testing.T)
 
 	if _, _, ok := attemptDifferentialPoCTwice(context.Background(), u, probes[0], 200, nil); ok {
 		t.Error("expected attemptDifferentialPoCTwice to reject a signal that didn't reproduce on the second attempt")
+	}
+}
+
+// clteStrictVulnPoisonedPoolHandler is the one fixture that drives
+// Test()'s FULL confirmed path to Exploited:true. It recognizes ONLY a
+// strict, canonical single "Transfer-Encoding: chunked" header (so none
+// of the TE.TE/obfuscation probes trip it -- keeping exactly ONE probe,
+// the canonical CL.TE one, in play and the test deterministic), and for
+// such a request it behaves as a CL.TE-vulnerable shared backend: the
+// front hop trusts Content-Length (forwards declaredCL bytes), the back
+// hop trusts Transfer-Encoding (chunk-decodes the forwarded slice). An
+// incomplete forwarded chunked stream HANGS (the timing signal, so it
+// reproduces twice); a complete one has any bytes left after the chunk
+// terminator PREPENDED onto the next accepted connection (the shared,
+// reused backend connection the differential-response PoC poisons). A
+// (possibly poisoned) request whose request line names the smuggled
+// bbtool-smuggling-poc- path returns 404; everything else returns 200.
+func clteStrictVulnPoisonedPoolHandler() func(net.Conn) {
+	var mu sync.Mutex
+	var pending []byte
+	return func(conn net.Conn) {
+		defer conn.Close()
+		all := readAvailable(conn, 300*time.Millisecond)
+		mu.Lock()
+		combined := append(append([]byte{}, pending...), all...)
+		pending = nil
+		mu.Unlock()
+
+		idx := bytes.Index(combined, []byte("\r\n\r\n"))
+		if idx < 0 {
+			return
+		}
+		headerBlock := string(combined[:idx])
+		body := combined[idx+4:]
+		requestLine := strings.SplitN(headerBlock, "\r\n", 2)[0]
+
+		// A (possibly poisoned) request naming the smuggled, nonexistent
+		// path -- the differential signal attemptDifferentialPoC looks for.
+		if strings.Contains(strings.ToLower(requestLine), "bbtool-smuggling-poc-") {
+			conn.Write([]byte("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+			return
+		}
+
+		var anyTECount, exactChunkedCount int
+		for _, line := range strings.Split(headerBlock, "\r\n") {
+			if strings.HasPrefix(strings.ToLower(line), "transfer-encoding:") {
+				anyTECount++
+			}
+			if line == "Transfer-Encoding: chunked" {
+				exactChunkedCount++
+			}
+		}
+		if anyTECount != 1 || exactChunkedCount != 1 || !strings.Contains(strings.ToLower(headerBlock), "content-length:") {
+			writeOK(conn) // plain GET or a non-canonical TE shape -- safe fast 200
+			return
+		}
+
+		declaredCL := parseContentLength(headerBlock)
+		forwarded := body
+		if len(forwarded) > declaredCL {
+			forwarded = forwarded[:declaredCL]
+		}
+		consumed, complete := chunkedComplete(forwarded)
+		if !complete {
+			hangThenClose(conn) // back hop waiting for bytes that never arrive
+			return
+		}
+		if leftover := forwarded[consumed:]; len(leftover) > 0 {
+			mu.Lock()
+			pending = append([]byte{}, leftover...)
+			mu.Unlock()
+		}
+		writeOK(conn)
+	}
+}
+
+// TestTest_TimingOnlyIsNotExploited locks in the re-gated Exploited flag:
+// a fixture that deterministically reproduces the HANG (timing signal,
+// twice) but has genuinely independent connections (no pooled-backend
+// reuse, so the differential split PoC cannot reproduce) must now be
+// reported HIGH but Exploited:false -- strong timing evidence is no
+// longer, on its own, enough to claim an observed desync.
+func TestTest_TimingOnlyIsNotExploited(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, clteVulnHandler)
+	findings := Test(context.Background(), "http://"+addr+"/", nil)
+
+	var sawCLTE bool
+	for _, f := range findings {
+		if !strings.Contains(f.Title, "CL.TE") {
+			continue
+		}
+		sawCLTE = true
+		if f.Exploited {
+			t.Errorf("timing-only finding %q must be Exploited:false", f.Title)
+		}
+		if f.Severity != SeverityHigh {
+			t.Errorf("expected timing-only finding to stay HIGH, got %q", f.Severity)
+		}
+		if !strings.Contains(f.Title, "Suspected") {
+			t.Errorf("expected timing-only finding titled as suspected, got %q", f.Title)
+		}
+		if !strings.Contains(strings.ToLower(f.Description), "not reproduce") {
+			t.Errorf("expected timing-only description to say the split PoC did not reproduce, got %q", f.Description)
+		}
+	}
+	if !sawCLTE {
+		t.Errorf("expected a CL.TE timing finding against a hanging fixture, got %+v", findings)
+	}
+}
+
+// TestTest_DifferentialSplitSuccessIsExploited is the positive half: a
+// fixture that both HANGS on the crafted timing probe AND poisons its
+// shared backend pool (so the differential split PoC reproduces twice)
+// must earn Exploited:true -- the only outcome that now does.
+func TestTest_DifferentialSplitSuccessIsExploited(t *testing.T) {
+	withTightBudget(t)
+	addr := startFixture(t, clteStrictVulnPoisonedPoolHandler())
+	findings := Test(context.Background(), "http://"+addr+"/", nil)
+
+	var sawExploitedCLTE bool
+	for _, f := range findings {
+		if !strings.Contains(f.Title, "CL.TE") {
+			continue
+		}
+		if !f.Exploited {
+			t.Errorf("expected a confirmed differential-split CL.TE finding to be Exploited:true, got %q (%s)", f.Title, f.Evidence)
+			continue
+		}
+		sawExploitedCLTE = true
+		if strings.Contains(f.Title, "Suspected") {
+			t.Errorf("a confirmed finding must not be titled as suspected, got %q", f.Title)
+		}
+		if !strings.Contains(f.Evidence, "differential-response PoC") {
+			t.Errorf("expected confirmed finding evidence to carry the differential PoC proof, got %q", f.Evidence)
+		}
+		if !strings.Contains(f.RawRequest, "bbtool-smuggling-poc-") {
+			t.Errorf("expected the raw request to include the smuggled PoC path, got %q", f.RawRequest)
+		}
+	}
+	if !sawExploitedCLTE {
+		t.Fatalf("expected a confirmed, Exploited:true CL.TE finding against a hang+poisoned-pool fixture, got %+v", findings)
 	}
 }

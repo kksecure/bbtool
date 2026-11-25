@@ -39,6 +39,7 @@ import (
 
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/cvematch"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -87,7 +88,7 @@ type Finding struct {
 func NewClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 10 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // existsOnNpmRegistry queries the real npm registry (registry.npmjs.org

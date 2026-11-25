@@ -128,18 +128,95 @@ func checkH2CPriorKnowledge(ctx context.Context, u *url.URL, path string, onAtte
 	if err != nil || resp == nil || resp.Status == 0 {
 		return nil // no valid HTTP/2 response over cleartext -- not h2c
 	}
+	// A 3xx redirect (overwhelmingly "force HTTPS": a bare 301/302 whose
+	// Location is the https:// version of the same URL, content-length 0, no
+	// body) does NOT demonstrate a smuggling vector. It means the cleartext
+	// listener is just a CDN/edge that bounces every request to HTTPS -- it
+	// exposes no backend application content over h2c, and you are talking
+	// to the front-end directly (nothing to smuggle PAST). Reporting it was
+	// a false positive: confirmed live 2026-11-17 against boursobank.com,
+	// tradingboard/clients/souscrire/ouvrir-un-compte.boursobank.com -- all
+	// genuinely spoke h2c but every response was a 301/302 to the HTTPS
+	// site, which the program's own rules class as a non-qualifying
+	// "open port / issue without exploitation". Only an h2c response that
+	// actually serves an application (non-redirect status) is reported, and
+	// even then as a precondition (Exploited:false), never a proven exploit.
+	if resp.Status >= 300 && resp.Status < 400 {
+		if onAttempt != nil {
+			onAttempt("h2c spoke on " + target + " but only redirected (status " + itoa(resp.Status) + ") -- redirect-only cleartext listener, not a demonstrated smuggling vector; not reporting")
+		}
+		return nil
+	}
+	// h2c being reachable PROVES NOTHING on its own: a backend merely
+	// speaking h2c on a cleartext port is only a smuggling vector if there
+	// is an HTTP/1.1-only front end to tunnel PAST -- otherwise you are
+	// talking to that backend directly and there is nothing to bypass. This
+	// was the live false positive (boursobank, 2026-11-17: several cleartext
+	// hosts genuinely spoke h2c, but every one just redirected/served
+	// directly with no HTTP/1.1-only edge to desync across). Require
+	// concrete evidence of that front end (the HTTPS/:443 edge negotiating
+	// http/1.1 rather than h2 via ALPN while this cleartext port speaks raw
+	// h2c) before reporting; drop otherwise -- OOB-confirm-or-drop in spirit,
+	// matching ssrf's precondition-only fix.
+	frontEnd, frontEndEvidence := http1FrontEndEvidence(ctx, u, onAttempt)
+	if !frontEnd {
+		if onAttempt != nil {
+			onAttempt("h2c spoke on " + target + " but no HTTP/1.1-only front end found to smuggle past (the TLS edge speaks h2 too, or none is reachable) -- precondition only, not reporting")
+		}
+		return nil
+	}
 	return &Finding{
-		Title:    "HTTP/2 cleartext (h2c) enabled -- request-smuggling vector",
+		Title:    "HTTP/2 cleartext (h2c) enabled behind an HTTP/1.1 front end -- request-smuggling vector",
 		Severity: SeverityMedium,
 		Description: "The cleartext port at " + target + " answered a raw HTTP/2 (h2c) request with prior knowledge, returning a valid HTTP/2 response (status " +
-			itoa(resp.Status) + "). A server that speaks h2c directly on a port fronted by an HTTP/1.1-only reverse proxy/CDN is exposed to h2c request smuggling: an attacker who can reach the backend sends an h2c upgrade/preface that the front-end forwards without understanding, then tunnels raw HTTP/2 frames straight to the backend, bypassing every access-control, routing, and WAF rule the front-end enforces (James Kettle, \"HTTP/2: The Sequel is Always Worse\"). Confirm the front-end topology, and disable h2c on any backend reachable through an HTTP/1.1 proxy (or ensure the proxy strips Upgrade/Connection and never forwards h2c).",
-		Evidence: "raw HTTP/2 prior-knowledge request to cleartext " + target + " returned HTTP/2 status " + itoa(resp.Status),
+			itoa(resp.Status) + "), AND the TLS front end for the same host negotiates HTTP/1.1 rather than HTTP/2 (" + frontEndEvidence + "). A backend that speaks h2c directly while the edge an external client reaches only understands HTTP/1.1 is exposed to h2c request smuggling: an attacker sends an h2c upgrade/preface that the HTTP/1.1 front-end forwards without understanding, then tunnels raw HTTP/2 frames straight to the backend, bypassing every access-control, routing, and WAF rule the front-end enforces (James Kettle, \"HTTP/2: The Sequel is Always Worse\"). Confirm the exact front-end topology, and disable h2c on any backend reachable through an HTTP/1.1 proxy (or ensure the proxy strips Upgrade/Connection and never forwards h2c).",
+		Evidence: "raw HTTP/2 prior-knowledge request to cleartext " + target + " returned HTTP/2 status " + itoa(resp.Status) + "; " + frontEndEvidence,
 		URL:      u.Scheme + "://" + u.Host + path,
-		// Exploited:false -- h2c being reachable is the confirmed precondition;
-		// whether it bypasses a SPECIFIC front-end rule is a manual, topology-
-		// dependent step this check deliberately doesn't assert.
+		// Exploited:false -- the h2c backend + HTTP/1.1 front end topology is
+		// the confirmed precondition; whether it bypasses a SPECIFIC front-end
+		// rule is a manual step this check deliberately doesn't assert.
 		Exploited: false,
 	}
+}
+
+// http1FrontEndEvidence reports whether there is concrete evidence of an
+// HTTP/1.1-only front end in front of this host -- the thing an h2c
+// backend is actually smuggled PAST. The generic, confirmable signal: the
+// HTTPS/:443 edge negotiates "http/1.1" via ALPN (or does no ALPN / does
+// not speak h2 over TLS at all) while the cleartext port speaks raw h2c,
+// i.e. the edge an external client reaches only understands HTTP/1.1 but
+// the backend behind it understands HTTP/2. If :443 itself negotiates
+// "h2", the edge speaks HTTP/2 too, so there is no HTTP/1.1 boundary to
+// desync across -> no evidence. If no TLS edge is reachable at all, there
+// is nothing to prove a front end with -> no evidence. Either way the
+// caller drops the h2c finding rather than report an unproven precondition.
+func http1FrontEndEvidence(ctx context.Context, u *url.URL, onAttempt func(string)) (bool, string) {
+	host := u.Hostname()
+	port := "443"
+	if u.Scheme == "https" {
+		if p := u.Port(); p != "" {
+			port = p
+		}
+	}
+	target := net.JoinHostPort(host, port)
+	if onAttempt != nil {
+		onAttempt("checking TLS front end at " + target + " for an HTTP/1.1-only edge (ALPN) before reporting h2c")
+	}
+	dctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	conn, alpn, err := h2raw.DialTLSH2(dctx, target, true)
+	if err != nil {
+		return false, "" // no reachable TLS edge to prove an HTTP/1.1-only front end
+	}
+	conn.Close()
+	if alpn == "h2" {
+		return false, "" // the edge speaks HTTP/2 too -- no HTTP/1.1-only boundary
+	}
+	proto := alpn
+	if proto == "" {
+		proto = "no ALPN (HTTP/1.1)"
+	}
+	return true, "TLS edge at " + target + " negotiated " + proto + " (not h2) -- HTTP/1.1-only front end over an h2c-speaking backend"
 }
 
 // checkH2CRLFInjection sends, over a real TLS HTTP/2 connection, a request
@@ -197,12 +274,12 @@ func checkH2CRLFInjection(ctx context.Context, u *url.URL, path string, onAttemp
 		return nil // accepted but not demonstrably split/reflected -- not confirmed, don't report
 	}
 	return &Finding{
-		Title:    "HTTP/2 header-value CRLF injection (request/response splitting) confirmed",
-		Severity: SeverityHigh,
+		Title:       "HTTP/2 header-value CRLF injection (request/response splitting) confirmed",
+		Severity:    SeverityHigh,
 		Description: "Sending an HTTP/2 request to " + target + " with a header value containing an embedded CRLF and an injected \"x-bbtool-smuggle\" header caused that injected header's unique marker to appear in the response -- proof the server (or an HTTP/1.1 backend it down-converts to) split the single HTTP/2 field value into a second, real header rather than rejecting it as RFC 9113 requires. This is an HTTP/2 -> HTTP/1.1 request/response-splitting primitive: an attacker can inject arbitrary headers into the backend request (host override, cache-key manipulation, auth header smuggling) and, chained, desync the backend connection to poison another user's response. Reject CR/LF in HTTP/2 field values at the h2 front-end, and never build the downstream HTTP/1.1 request by naive header concatenation.",
-		Evidence:  "injected \"x-bbtool-probe: bbtool\\r\\nx-bbtool-smuggle: " + mk + "\" over HTTP/2; marker " + mk + " reflected back in the response",
-		URL:       u.Scheme + "://" + u.Host + path,
-		Exploited: true,
+		Evidence:    "injected \"x-bbtool-probe: bbtool\\r\\nx-bbtool-smuggle: " + mk + "\" over HTTP/2; marker " + mk + " reflected back in the response",
+		URL:         u.Scheme + "://" + u.Host + path,
+		Exploited:   true,
 	}
 }
 

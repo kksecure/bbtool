@@ -156,6 +156,14 @@ func TestCheckBucketExposure_NonexistentBucketFlaggedAsTakeoverRisk(t *testing.T
 	if !strings.Contains(strings.ToLower(findings[0].Title), "does not exist") {
 		t.Errorf("expected a takeover-risk finding, got: %+v", findings[0])
 	}
+	// FP fix: a name-only NoSuchBucket 404 must NOT be reported High
+	// (registerability/live-load is unproven) -- it is capped Medium.
+	if findings[0].Severity != SeverityMedium {
+		t.Errorf("name-only NoSuchBucket 404 severity = %q, want %q", findings[0].Severity, SeverityMedium)
+	}
+	if findings[0].Exploited {
+		t.Errorf("a name-only 404 must not be Exploited, got %+v", findings[0])
+	}
 }
 
 func TestCheckBucketExposure_AzurePubliclyListable(t *testing.T) {

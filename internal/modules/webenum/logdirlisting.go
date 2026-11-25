@@ -212,8 +212,8 @@ func TestLogDirectoryListing(ctx context.Context, client *http.Client, baseURL s
 		if res.Status != 200 {
 			continue
 		}
-		if httpcheck.LooksLikeUnrelatedLoginRedirect(requestedURL, res.FinalURL, res.Body) {
-			continue
+		if httpcheck.RedirectedAway(requestedURL, res.FinalURL) && !httpcheck.PathIsLoginShaped(requestedURL) {
+			continue // bounced to a different host/path -- not served here (see httpcheck.RedirectedAway)
 		}
 		ok, fileLinks := looksLikeDirectoryListing(res.Body)
 		if !ok {

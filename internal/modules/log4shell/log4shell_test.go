@@ -136,7 +136,7 @@ func TestTestHeaders_GlobalVolatilityProducesNoFinding(t *testing.T) {
 	srv := newGlobalSlowdownServer(t, 90*time.Millisecond)
 	defer srv.Close()
 
-	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil)
+	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings when the WHOLE target (not just the JNDI payload) is slow, got %+v", findings)
 	}
@@ -147,31 +147,27 @@ func TestTestParams_GlobalVolatilityProducesNoFinding(t *testing.T) {
 	srv := newGlobalSlowdownServer(t, 90*time.Millisecond)
 	defer srv.Close()
 
-	findings := TestParams(context.Background(), srv.URL+"/?q=x", nil, nil, nil)
+	findings := TestParams(context.Background(), srv.URL+"/?q=x", nil, nil, nil, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings when the WHOLE target (not just the JNDI payload) is slow, got %+v", findings)
 	}
 }
 
-func TestTestHeaders_ConfirmsReproducibleDelay(t *testing.T) {
+// TestTestHeaders_NoConfirmer_DropsTimingHit locks in the OOB-confirm-or-
+// drop fix: with no OOB provider wired (nil confirmer), a reproducible
+// timing anomaly is NOT reported at all. The old Medium/Exploited:false
+// timing-only hedge was a false-positive class (the signal can't
+// discriminate log4j from unrelated network behavior -- WAF egress
+// checks, SSRF-prone code, etc.) and is gone; the timing observation
+// survives only on the live-log channel.
+func TestTestHeaders_NoConfirmer_DropsTimingHit(t *testing.T) {
 	withShortTimingGap(t)
 	srv := newFakeVulnerableServer(t, 80*time.Millisecond)
 	defer srv.Close()
 
-	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil)
-	if len(findings) != 1 {
-		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
-	}
-	// Exploited is deliberately false: this is a timing side-channel,
-	// not a real OOB callback proof. Severity is Medium, not Critical --
-	// confirmed live (2026-09-08) that this signal can't discriminate
-	// log4j from unrelated network behavior (WAF egress checks, blind
-	// SSRF-prone code, etc.) -- see buildFinding's doc comment.
-	if findings[0].Exploited || findings[0].Severity != SeverityMedium {
-		t.Errorf("expected Exploited=false, Medium severity, got %+v", findings[0])
-	}
-	if !strings.Contains(findings[0].Title, "header") {
-		t.Errorf("expected a header-based title, got %q", findings[0].Title)
+	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected a bare timing hit with no OOB provider to be dropped, got %d: %+v", len(findings), findings)
 	}
 }
 
@@ -182,7 +178,7 @@ func TestTestHeaders_NoFindingWhenNothingDelays(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil)
+	findings := TestHeaders(context.Background(), srv.URL+"/", nil, nil, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings against a safe app, got %+v", findings)
 	}
@@ -193,9 +189,16 @@ func TestTestParams_ConfirmsReproducibleDelayViaQueryParam(t *testing.T) {
 	srv := newFakeVulnerableServer(t, 80*time.Millisecond)
 	defer srv.Close()
 
-	findings := TestParams(context.Background(), srv.URL+"/?x=1", nil, nil, nil)
+	// A real OOB confirmer is required for ANYTHING to be reported now --
+	// a timing hit alone is dropped. With a confirmed callback the query-
+	// param path produces the Critical confirmed finding.
+	confirmer := &fakeConfirmer{confirmed: true, detail: "real DNS interaction observed"}
+	findings := TestParams(context.Background(), srv.URL+"/?x=1", nil, confirmer, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	if !findings[0].Exploited || findings[0].Severity != SeverityCritical {
+		t.Errorf("expected a Critical/Exploited confirmed finding, got %+v", findings[0])
 	}
 	if !strings.Contains(findings[0].Title, "parameter") {
 		t.Errorf("expected a parameter-based title, got %q", findings[0].Title)
@@ -214,7 +217,8 @@ func TestTestParams_ConfirmsReproducibleDelayViaFormField(t *testing.T) {
 			{Name: "comment", Type: "text", Value: "hello"},
 		},
 	}
-	findings := TestParams(context.Background(), srv.URL+"/submit", &form, nil, nil)
+	confirmer := &fakeConfirmer{confirmed: true, detail: "real DNS interaction observed"}
+	findings := TestParams(context.Background(), srv.URL+"/submit", &form, confirmer, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -260,7 +264,8 @@ func TestTestParams_SynthesizesRealisticValueForOtherRequiredFields(t *testing.T
 			{Name: "contact_email", Type: "email"},
 		},
 	}
-	findings := TestParams(context.Background(), srv.URL+"/submit", &form, nil, nil)
+	confirmer := &fakeConfirmer{confirmed: true, detail: "real DNS interaction observed"}
+	findings := TestParams(context.Background(), srv.URL+"/submit", &form, confirmer, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding once contact_email is synthesized non-empty (the server rejects the whole request otherwise), got %d: %+v", len(findings), findings)
 	}
@@ -272,7 +277,7 @@ func TestTestHeaders_OOBConfirmed_ReportsCriticalConfirmedFinding(t *testing.T) 
 	defer srv.Close()
 
 	confirmer := &fakeConfirmer{confirmed: true, detail: "real DNS interaction from 203.0.113.5 at 2026-09-08T12:00:00Z"}
-	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil)
+	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -297,7 +302,7 @@ func TestTestHeaders_OOBNotConfirmed_SuppressesFinding(t *testing.T) {
 	defer srv.Close()
 
 	confirmer := &fakeConfirmer{confirmed: false}
-	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil)
+	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected the timing hit to be suppressed (no real OOB interaction), got %+v", findings)
 	}
@@ -306,18 +311,24 @@ func TestTestHeaders_OOBNotConfirmed_SuppressesFinding(t *testing.T) {
 	}
 }
 
-func TestTestHeaders_OOBProviderUnreachable_FallsBackToHedgedFinding(t *testing.T) {
+// TestTestHeaders_OOBProviderUnreachable_DropsFinding: an OOB provider
+// that's simply down (Burp closed mid-scan) can't confirm the hit, and a
+// bare timing anomaly has no standalone evidentiary value to fall back
+// to -- so NOTHING is persisted (OOB-confirm-or-drop, like ssrf's
+// testBlindOOB on an unreachable confirmer). The old Medium timing-only
+// hedge is gone.
+func TestTestHeaders_OOBProviderUnreachable_DropsFinding(t *testing.T) {
 	withShortTimingGap(t)
 	srv := newFakeVulnerableServer(t, 80*time.Millisecond)
 	defer srv.Close()
 
 	confirmer := &fakeConfirmer{err: errors.New("burp connection lost")}
-	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil)
-	if len(findings) != 1 {
-		t.Fatalf("expected 1 finding (the honest timing-only hedge), got %d: %+v", len(findings), findings)
+	findings := TestHeaders(context.Background(), srv.URL+"/", confirmer, nil, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected an unconfirmable timing hit to be dropped when the OOB provider is unreachable, got %d: %+v", len(findings), findings)
 	}
-	if findings[0].Exploited || findings[0].Severity != SeverityMedium {
-		t.Errorf("expected the same Medium/Exploited=false hedge as the no-confirmer case, got %+v", findings[0])
+	if confirmer.calls == 0 {
+		t.Error("expected the confirmer to actually be attempted")
 	}
 }
 

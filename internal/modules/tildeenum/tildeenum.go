@@ -76,6 +76,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/modules/xssverify"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -509,7 +510,16 @@ func Scan(ctx context.Context, base *http.Client, targetURL string, verifier *xs
 
 	var transport http.RoundTripper
 	if base != nil {
+		// base came from an already-rate-limited scan client, so its
+		// Transport is already wrapped -- reuse it as-is (wrapping it again
+		// would make every request wait on the limiter twice, halving the
+		// effective rate).
 		transport = base.Transport
+	} else {
+		// No base client to inherit from: build a limiter-wrapped transport
+		// so this path still honors the scan-wide request-rate cap (no-op
+		// when no cap is set). See internal/ratelimit.
+		transport = ratelimit.WrapTransport(ctx, nil)
 	}
 	client := &http.Client{
 		Timeout:       15 * time.Second,

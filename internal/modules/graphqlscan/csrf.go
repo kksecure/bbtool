@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -57,7 +58,7 @@ func anonymousGraphQLSucceeds(ctx context.Context, method, targetURL string, bod
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	anonClient := &http.Client{Timeout: 15 * time.Second}
+	anonClient := &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, nil)}
 	resp, err := anonClient.Do(req)
 	if err != nil {
 		return false

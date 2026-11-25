@@ -84,13 +84,28 @@ func Scan(ctx context.Context, target string, onProgress func(string)) (Result, 
 		"-sT", "-sC", "-sV", "-p-", "-Pn", "-v",
 		"--script", "vuln",
 		"--stats-every", "5s",
+		// Per-SCRIPT timeout -- the guard that was missing. A single NSE
+		// "vuln" script can wedge on a slow/filtered service (an http-*
+		// script against an unresponsive web port, an ssl-* handshake that
+		// never completes) and hang the ENTIRE Script Scan phase at ~99%
+		// with nmap's ETC frozen at "0:00:01 remaining" -- confirmed live
+		// 2026-11-18 on 128.140.50.207, "Active NSE Script Threads: 1
+		// (1 waiting)" for 14+ minutes. --host-timeout alone does NOT help
+		// here: it bounds the whole host, so one stuck script would run for
+		// the full 3h below before nmap gives up. --script-timeout bounds
+		// each script individually, so a hung one is killed and nmap
+		// finalizes the host instead of stalling near 100%. Generous enough
+		// (4m) that a legitimately slow-but-progressing script is never cut
+		// short; a real vuln script finishes in seconds to a minute or two.
+		"--script-timeout", "4m",
 		// nmap's own per-target escape hatch: a full 65535-port + vuln-
 		// script scan against a firewalled/filtering host can otherwise
 		// hang effectively forever (nmap keeps retrying filtered ports),
 		// and portScanConcurrency is only 2 -- two such hosts would
 		// permanently occupy both pool slots and starve every other
 		// target queued behind them. Generous on purpose: this only
-		// guards against a genuine hang, never trims a real scan.
+		// guards against a genuine hang, never trims a real scan. Outer
+		// backstop to the per-script timeout above.
 		"--host-timeout", "3h",
 		"-oX", tmpPath,
 		target,
@@ -275,6 +290,96 @@ func ClassifySeverity(output string) string {
 	default:
 		return "medium"
 	}
+}
+
+// infoOnlyScripts are nmap default (-sC) scripts whose output is pure
+// service/context information, never a vulnerability on its own. nmap's
+// -sC runs alongside --script vuln, so parseXML collects these too; left
+// ungated, applyPortScanResult filed every one of them as a bogus
+// "medium" finding (confirmed live 2026-11-17, a full amazon.fr scan:
+// http-server-header -> "CloudFront", fingerprint-strings -> a raw 400/
+// 404 banner, etc., each a medium finding). The port/service/version
+// data these feed (Result.Ports) is kept regardless -- this set only
+// keeps them OUT of the findings list.
+var infoOnlyScripts = map[string]bool{
+	"fingerprint-strings":   true,
+	"http-server-header":    true,
+	"http-title":            true,
+	"http-favicon":          true,
+	"http-generator":        true,
+	"http-security-headers": true,
+	"ssl-cert":              true,
+	"ssl-date":              true,
+	"tls-alpn":              true,
+	"tls-nextprotoneg":      true,
+	"http-trane-info":       true,
+}
+
+// dosScripts are nmap scripts that assess a denial-of-service condition.
+// bbtool never surfaces a DoS as a finding (see internal/modules/rscdos
+// and the project memory on DoS overclaims): these scripts only ever
+// report nmap's own heuristic "LIKELY VULNERABLE" banner guess, never an
+// independently triggered outage, and a CDN/edge (CloudFront, etc.) in
+// front makes that guess a near-certain false positive anyway. Confirmed
+// live 2026-11-17: http-slowloris-check "LIKELY VULNERABLE ... CVE-2007-
+// 6750" against a CloudFront-fronted amazon.fr host.
+var dosScripts = map[string]bool{
+	"http-slowloris-check": true,
+	"http-slowloris":       true,
+}
+
+// nmapNegativeMarkers are substrings that mean a script affirmatively
+// found NOTHING (or could not run). An output block containing any of
+// them is not a finding. Confirmed live 2026-11-17 on amazon.fr, every
+// one filed as a "medium" finding before this gate: http-csrf ->
+// "Couldn't find any CSRF vulnerabilities.", http-dombased-xss ->
+// "Couldn't find any DOM based XSS.", http-stored-xss -> "Couldn't find
+// any stored XSS vulnerabilities.", http-aspnet-debug / tls-ticketbleed
+// / http-vuln-cve2014-3704 -> "ERROR: Script execution failed (use -d to
+// debug)".
+var nmapNegativeMarkers = []string{
+	"error: script execution failed",
+	"couldn't find any",
+	"couldnt find any",
+	"could not find any",
+	"no exploits found",
+	"not vulnerable",
+	"nothing found",
+}
+
+// IsReportableFinding reports whether an nmap script's output block is
+// worth surfacing as a bbtool finding at all. It drops the three classes
+// of non-finding output that nmap's -sC + --script vuln run routinely
+// emits and that applyPortScanResult used to file as "medium" findings:
+//
+//  1. a script that errored out or affirmatively found nothing
+//     (nmapNegativeMarkers),
+//  2. a purely-informational default (-sC) script (infoOnlyScripts),
+//  3. a denial-of-service assessment (dosScripts), per bbtool's standing
+//     DoS-overclaim policy.
+//
+// Everything else -- any script output that genuinely asserts something,
+// including the real "VULNERABLE"/"risk factor" vuln hits ClassifySeverity
+// and IsConfirmedVulnerable key off -- stays reportable. The open-port/
+// service/version data (Result.Ports) is unaffected either way.
+func IsReportableFinding(scriptID, output string) bool {
+	o := strings.TrimSpace(output)
+	if o == "" {
+		return false
+	}
+	if infoOnlyScripts[scriptID] || dosScripts[scriptID] {
+		return false
+	}
+	lower := strings.ToLower(o)
+	if strings.HasPrefix(lower, "error:") {
+		return false
+	}
+	for _, m := range nmapNegativeMarkers {
+		if strings.Contains(lower, m) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsConfirmedVulnerable reports whether an nmap vuln-script output block

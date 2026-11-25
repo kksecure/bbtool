@@ -59,6 +59,7 @@ import (
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/modules/ssrf"
 	"bbtool/internal/oob"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -186,7 +187,7 @@ var contentTypes = []string{"application/xml", "text/xml"}
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // Test POSTs each fileReadPayloads entry (under each contentTypes

@@ -12,6 +12,7 @@ import (
 	"context"
 	"net/http"
 
+	"bbtool/internal/oob"
 	"bbtool/internal/rawreq"
 )
 
@@ -19,7 +20,15 @@ import (
 // set to a cloud-metadata or file:// target, checking for the exact
 // same real-content signatures the parameter-based checks use. client
 // should carry whatever session (if any) is appropriate for pageURL.
-func TestReferer(ctx context.Context, client *http.Client, pageURL string, onAttempt func(string)) []Finding {
+//
+// confirmer, when non-nil, adds the one proof path that matters most for
+// this vector: a genuinely BLIND Referer SSRF (the server logs or
+// preview-fetches the Referer value server-side and reflects nothing
+// back) is invisible to the content-based checks above, so without a
+// real OOB callback it could never be caught at all. A nil confirmer
+// (no OOB provider configured) is the no-op common case -- identical
+// behavior to before.
+func TestReferer(ctx context.Context, client *http.Client, pageURL string, confirmer oob.Confirmer, onAttempt func(string)) []Finding {
 	if client == nil {
 		client = newClient(ctx)
 	}
@@ -46,6 +55,9 @@ func TestReferer(ctx context.Context, client *http.Client, pageURL string, onAtt
 		return []Finding{*f}
 	}
 	if f := testFileReadParam(ctx, "Referer header", get); f != nil {
+		return []Finding{*f}
+	}
+	if f := testBlindOOB(ctx, confirmer, "Referer header", get, onAttempt); f != nil {
 		return []Finding{*f}
 	}
 	return nil

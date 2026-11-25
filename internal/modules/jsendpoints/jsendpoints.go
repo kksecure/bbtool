@@ -24,6 +24,80 @@ import (
 	"strings"
 )
 
+// nextQuotedPathRe matches every quoted "/..." path literal in a Next.js
+// _buildManifest.js. Those are the app's own page routes: both the
+// sortedPages array entries and the top-level route->chunk-map keys are
+// quoted "/..." strings, while the chunk FILE paths they map to have no
+// leading "/" and so never match. Next.js enumerates every pages/ route in
+// this manifest, which makes it the single most reliable source of an
+// app's page routes -- more dependable than click-discovering JS-only nav,
+// and documented for recon (HackTricks' Next.js page).
+var nextQuotedPathRe = regexp.MustCompile(`["'](/[^"']*)["']`)
+
+// nextNonPageRoute matches the Next.js internal/non-navigable route names
+// that must never be crawled as real pages.
+var nextNonPageRoute = map[string]bool{
+	"/_app": true, "/_error": true, "/_document": true, "/_not-found": true,
+	"/404": true, "/500": true,
+}
+
+// ExtractNextRoutes returns the absolute page-route URLs a Next.js
+// _buildManifest.js body enumerates, resolved against base (the app's
+// origin). Dynamic routes (anything with a "[param]" segment -- they have
+// no single literal URL to visit), API routes, and Next.js internal
+// routes (/_app, /_error, /404, ...) are excluded. Returns nil for any
+// content that isn't a Next.js build manifest, so it is safe to call on
+// every script. This closes the gap where an app's authenticated pages
+// (e.g. a dashboard's /clients, /analytics) are reachable ONLY via
+// client-side nav the crawler may not click-discover -- the manifest
+// lists them directly, no rendering or session required to enumerate.
+func ExtractNextRoutes(content string, base *url.URL) []string {
+	if base == nil || base.Host == "" {
+		return nil
+	}
+	if !strings.Contains(content, "__BUILD_MANIFEST") && !strings.Contains(content, "sortedPages") {
+		return nil
+	}
+	// Extract every quoted "/..." path from the WHOLE manifest, not just a
+	// captured sortedPages substring: a dynamic route like "/clients/[id]"
+	// carries a literal "]" that would prematurely end any `[^\]]*` array
+	// capture and silently drop every route after it. Scanning the whole
+	// body is immune to that -- and safe, because a Next.js chunk path
+	// ("static/chunks/pages/home-abc.js") has no leading "/", so only real
+	// route paths (sortedPages entries AND route->chunk-map keys) match.
+	// Non-page noise (dynamic/api/internal routes, the odd rewrite) is
+	// filtered below, the same "widen the surface, let the existing checks
+	// do the finding" framing jsendpoints/wayback already use.
+	raw := map[string]bool{}
+	for _, p := range nextQuotedPathRe.FindAllStringSubmatch(content, -1) {
+		raw[p[1]] = true
+	}
+
+	origin := base.Scheme + "://" + base.Host
+	var out []string
+	seen := map[string]bool{}
+	for p := range raw {
+		p = strings.TrimSpace(p)
+		if p == "" || nextNonPageRoute[p] {
+			continue
+		}
+		// A dynamic segment ("[id]", "[...slug]") has no single literal URL
+		// to visit; an /api route is not a page.
+		if strings.Contains(p, "[") || strings.HasPrefix(p, "/api/") || p == "/api" {
+			continue
+		}
+		u := origin + p
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+		if len(out) >= maxPerScript {
+			break
+		}
+	}
+	return out
+}
+
 // maxPerScript is a pure safety valve against a pathological/huge
 // minified bundle producing an unbounded candidate list -- not a
 // coverage limit, the same framing every other "generous cap" in this

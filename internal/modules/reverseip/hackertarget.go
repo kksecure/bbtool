@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 // queryHackerTarget calls hackertarget.com's free, keyless reverse-IP
@@ -31,7 +32,7 @@ func queryHackerTarget(ctx context.Context, ip string) ([]string, error) {
 
 	transport := &http.Transport{ResponseHeaderTimeout: 15 * time.Second}
 	httpproxy.Apply(qCtx, transport)
-	client := &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 
 	resp, err := client.Do(req)
 	if err != nil {

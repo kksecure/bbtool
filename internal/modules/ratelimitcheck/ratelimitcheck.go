@@ -10,9 +10,11 @@
 //
 // This is deliberately a lower-certainty, absence-of-a-control
 // observation, not a proven exploit -- it is reported as Exploited:
-// false and graded no higher than Medium, with wording that says what
-// manual risk assessment it still needs, never "critical
-// vulnerability". It exists because this exact gap (abuse of
+// false and graded no higher than Info (absence of a control is
+// inherently un-provable without a destructive demo this tool won't
+// run, so it must never surface as a Medium/"vulnerability"), with
+// wording that says what manual risk assessment it still needs, never
+// "critical vulnerability". It exists because this exact gap (abuse of
 // unthrottled review/feedback/coupon/order endpoints -- e.g. mass fake
 // reviews, coupon-code brute-forcing, automated order flooding) is a
 // real, common finding class in pentest reports that this project's
@@ -230,8 +232,16 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 	}
 
 	return []Finding{{
-		Title:    "No rate-limiting/anti-automation protection detected on sensitive endpoint",
-		Severity: SeverityMedium,
+		Title: "No rate-limiting/anti-automation protection detected on sensitive endpoint",
+		// Info, never Medium: this is pure absence-of-a-control (a small
+		// bounded burst all returned 2xx with no throttle signal) and is
+		// inherently un-provable without a destructive demo this tool will not
+		// perform. A quiet, polite 10-request burst clearing a window proves
+		// nothing about real abuse resistance (IP-based limits, downstream WAF
+		// rules, or per-account quotas this pattern never triggered), so it
+		// must not surface as a Medium vulnerability -- only as an honest,
+		// conservative informational observation.
+		Severity: SeverityInfo,
 		Description: fmt.Sprintf("Sending %d near-identical requests to %s (%s), %v apart, all succeeded (status 2xx: %v) with no HTTP 429/403/503 response "+
 			"and no CAPTCHA/challenge marker in any response body. This endpoint looks like a sensitive, state-changing action (based on its path/field "+
 			"names) with no visible anti-automation control. This may enable spam, abuse, or bulk manipulation at scale (e.g. mass fake reviews, "+

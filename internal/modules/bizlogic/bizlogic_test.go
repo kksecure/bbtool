@@ -72,7 +72,7 @@ func TestTestNumericTampering_VulnerableServerAcceptsAndReflects(t *testing.T) {
 		{Name: "price", Type: "text", Value: "49.99"},
 		{Name: "item", Type: "hidden", Value: "widget"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
 	// Exploited is deliberately always false now (see
 	// TestNumericTampering's doc comment) -- this test confirms the
 	// accept-and-reflect case is still caught and reported, at Medium
@@ -114,11 +114,35 @@ func TestTestNumericTampering_NoFindingOnCoincidentalUnrelatedMatch(t *testing.T
 	form := htmlform.Form{Action: "/checkout", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "price", Type: "text", Value: "49.99"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
 	for _, f := range findings {
 		if strings.Contains(f.Title, "accepts an invalid value") {
 			t.Errorf("expected no accept-and-reflect finding from a coincidental unrelated \"0\" match, got %+v", f)
 		}
+	}
+}
+
+// TestTestNumericTampering_NoFindingWhenAcceptedButNotReflected is the
+// FP-kill for the dropped "may accept an invalid value" Low: a server that
+// returns a plain 2xx with no rejection wording AND never reflects the
+// tampered value back gives no evidence the value was actually accepted.
+// The old code still emitted a Low "may accept an invalid value" from that
+// bare signal; it must now produce zero findings for every tamper value.
+func TestTestNumericTampering_NoFindingWhenAcceptedButNotReflected(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Always a generic success page -- never echoes the submitted
+		// value, never any rejection wording. No way to tell the value was
+		// used, so nothing is confirmable.
+		fmt.Fprint(w, "<html><body>Thanks, your request was received.</body></html>")
+	}))
+	defer srv.Close()
+
+	form := htmlform.Form{Action: "/checkout", Method: "POST", Inputs: []htmlform.Input{
+		{Name: "price", Type: "text", Value: "49.99"},
+	}}
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding when the value is accepted (2xx, no rejection) but never reflected, got %+v", findings)
 	}
 }
 
@@ -145,7 +169,7 @@ func TestTestNumericTampering_ProperlyValidatingServerRejects(t *testing.T) {
 	form := htmlform.Form{Action: "/checkout", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "price", Type: "text", Value: "49.99"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
 	for _, f := range findings {
 		if f.Exploited {
 			t.Fatalf("expected no exploited finding against a properly-validating server, got %+v", f)
@@ -186,7 +210,7 @@ func TestTestNumericTampering_CatchesIntegerOverflow(t *testing.T) {
 	form := htmlform.Form{Action: "/checkout", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "quantity", Type: "text", Value: "2"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
 	exploited := false
 	for _, f := range findings {
 		// 4294967297 (2^32+1) is the one tamper value that wraps to a
@@ -224,7 +248,7 @@ func TestTestFieldOmission_FlagsSilentAcceptance(t *testing.T) {
 	form := htmlform.Form{Action: "/cancel", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "cancellation_fee", Type: "text", Value: "25.00"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/order", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/order", form, false, nil)
 	found := false
 	for _, f := range findings {
 		if strings.Contains(f.Title, "silently ignored when omitted") {
@@ -253,7 +277,7 @@ func TestTestFieldOmission_NotFlaggedWhenFieldRequired(t *testing.T) {
 	form := htmlform.Form{Action: "/cancel", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "cancellation_fee", Type: "text", Value: "25.00"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/order", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/order", form, false, nil)
 	for _, f := range findings {
 		if strings.Contains(f.Title, "silently ignored when omitted") {
 			t.Fatalf("expected no omission finding against a server that requires the field, got %+v", f)

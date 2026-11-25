@@ -19,6 +19,7 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/procutil"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -55,6 +56,15 @@ const (
 	SeverityMedium   = "medium"
 	SeverityHigh     = "high"
 	SeverityCritical = "critical"
+)
+
+// Finding titles that VerifyFindings may downgrade when a re-fetch proves
+// the reported file is no longer actually exposed -- kept as constants so
+// processLine (which produces them) and VerifyFindings (which recognizes
+// them) can never drift out of sync.
+const (
+	titleConfigBackup = "Exposed WordPress configuration backup"
+	titleDBExport     = "Exposed WordPress database export"
 )
 
 // Finding is a single wpscan result: either a known vulnerability
@@ -295,7 +305,7 @@ const maxWPScanVerifyFetches = 60
 func verifyClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // VerifyFindings independently re-fetches every distinct URL among
@@ -322,6 +332,12 @@ func VerifyFindings(ctx context.Context, findings []Finding) []Finding {
 		rawReq    string
 		exploited bool
 		evidence  string
+		// stale is set only when the live content was NOT secret-shaped
+		// AND the re-fetch shows the reported file is no longer actually
+		// there (a 404/soft-404, a redirect away, or a WAF/block page).
+		// It is acted on only for config-backup/db-export findings (see
+		// isDowngradableExposure) -- a confirmed secret is never stale.
+		stale bool
 	}
 	cache := map[string]verified{}
 	fetched := 0
@@ -348,6 +364,10 @@ func VerifyFindings(ctx context.Context, findings []Finding) []Finding {
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			resp.Body.Close()
+			finalURL := f.URL
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalURL = resp.Request.URL.String()
+			}
 			v = verified{rawReq: rawreq.Capture(req)}
 			if match, ok := httpcheck.ClassifySensitiveContent(string(body)); ok {
 				if match.Unconfirmed {
@@ -359,6 +379,13 @@ func VerifyFindings(ctx context.Context, findings []Finding) []Finding {
 					v.exploited = true
 					v.evidence = fmt.Sprintf("Live-verified: confirmed %s in response body: %q", match.Kind, match.Snippet)
 				}
+			} else {
+				// Nothing secret-shaped came back. If this is also a
+				// vanished/soft-404/redirected/blocked response, the
+				// originally-reported exposure is stale -- flag it so a
+				// config-backup/db-export High isn't persisted on a file
+				// that is no longer served.
+				v.stale = looksStaleExposure(resp.StatusCode, f.URL, finalURL, string(body))
 			}
 			cache[f.URL] = v
 		}
@@ -373,8 +400,62 @@ func VerifyFindings(ctx context.Context, findings []Finding) []Finding {
 				out[i].Evidence = v.evidence
 			}
 		}
+		if v.stale && isDowngradableExposure(out[i]) {
+			out[i] = downgradeStaleExposure(out[i])
+		}
 	}
 	return out
+}
+
+// looksStaleExposure reports whether a re-fetch of a URL that wpscan
+// reported as an exposed config-backup/db-export shows the file is no
+// longer actually served there -- a hard 404/410, a 5xx, a redirect to a
+// different path/host (RedirectedAway: the server is bouncing the request
+// elsewhere, so the file itself isn't there), or a WAF/edge block or
+// client-side-redirect interstitial standing in for real content. A 200
+// with genuine content, or a 401/403 (the file exists but is now
+// protected), is NOT treated as stale here. status == 0 (the fetch itself
+// failed) is never treated as stale -- a transient network error must not
+// silently drop a real finding. The same httpcheck guards every other
+// content-discovery prober in this project already relies on.
+func looksStaleExposure(status int, requestedURL, finalURL, body string) bool {
+	if status == 0 {
+		return false // couldn't fetch -- don't guess the file is gone
+	}
+	if status == 404 || status == 410 || status >= 500 {
+		return true
+	}
+	if httpcheck.RedirectedAway(requestedURL, finalURL) && !httpcheck.PathIsLoginShaped(requestedURL) {
+		return true
+	}
+	if httpcheck.LooksLikeBlockPage(body) || httpcheck.LooksLikeClientRedirect(body) {
+		return true
+	}
+	return false
+}
+
+// isDowngradableExposure reports whether a finding is one of the
+// re-verifiable exposure classes (config backup / database export) whose
+// High severity should not survive a re-fetch proving the file is gone.
+// CVE/version-fingerprint findings and recon findings are deliberately
+// excluded -- there's nothing to re-verify for those by fetching a URL.
+func isDowngradableExposure(f Finding) bool {
+	return f.Title == titleConfigBackup || f.Title == titleDBExport
+}
+
+// downgradeStaleExposure rewrites a config-backup/db-export finding whose
+// re-fetch proved it's no longer served: dropped to Info, retitled, and
+// annotated, instead of persisting at High on a stale wpscan report.
+func downgradeStaleExposure(f Finding) Finding {
+	f.Severity = SeverityInfo
+	f.Title = f.Title + " (stale -- no longer accessible)"
+	note := "Re-verification by bbtool found this URL no longer serves the backup/export (404/soft-404, redirect away, or a block page), so it is downgraded from High: the file wpscan reported is not currently exposed."
+	if f.Evidence != "" {
+		f.Evidence += "\n\n" + note
+	} else {
+		f.Evidence = note
+	}
+	return f
 }
 
 // runOnce runs wpscan once with args and streams its jsonl output into
@@ -512,13 +593,13 @@ func buildArgsFor(ctx context.Context, targetURL string, useToken bool) []string
 	if useToken {
 		args = append(args, "--api-token", apiToken)
 	}
-	if httpproxy.Configured(ctx) {
+	if proxyURL := httpproxy.ToolProxyURL(ctx, "wpscan"); proxyURL != "" {
 		// --disable-tls-checks avoids wpscan (curl/typhoeus-backed)
 		// refusing an HTTPS target because it doesn't trust Burp's own
 		// interception CA -- the same InsecureSkipVerify tradeoff every
 		// other bbtool HTTP client already makes for recon/exploitation
 		// traffic, see internal/httpproxy's doc comment.
-		args = append(args, "--proxy", httpproxy.URL(ctx), "--disable-tls-checks")
+		args = append(args, "--proxy", proxyURL, "--disable-tls-checks")
 	}
 	return args
 }
@@ -610,7 +691,7 @@ func processLine(ln wpLine, targetURL string, onEvent func(string)) (findings []
 		emit(fmt.Sprintf("config backup check finished: %d found -- now checking database exports", len(ln.ConfigBackups)))
 		for url := range ln.ConfigBackups {
 			findings = append(findings, Finding{
-				Title:    "Exposed WordPress configuration backup",
+				Title:    titleConfigBackup,
 				Severity: SeverityHigh,
 				Description: "wpscan found a publicly accessible backup of wp-config.php (or similar), which " +
 					"typically contains database credentials and secret keys.",
@@ -623,7 +704,7 @@ func processLine(ln wpLine, targetURL string, onEvent func(string)) (findings []
 		emit(fmt.Sprintf("database export check finished: %d found -- now enumerating users", len(ln.DbExports)))
 		for url := range ln.DbExports {
 			findings = append(findings, Finding{
-				Title:       "Exposed WordPress database export",
+				Title:       titleDBExport,
 				Severity:    SeverityHigh,
 				Description: "wpscan found a publicly accessible database export/dump file.",
 				URL:         url,

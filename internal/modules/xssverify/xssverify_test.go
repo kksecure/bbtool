@@ -569,3 +569,75 @@ func TestConfirmMarkerRenderedAfterReveal_NeverClicksDangerLabeledElement(t *tes
 		t.Error("expected the danger-labeled element to never be clicked, even though a safe word also appears in its label")
 	}
 }
+
+// TestConfirmAnchorClick_RealClickExecutionIsDetected proves the core
+// mechanism storedxss's unrestricted-link-scheme technique now relies on:
+// a real, unescaped <a href="javascript:window.<flag>=true"> never fires
+// on page load (locked in by the next test), but a simulated real victim
+// click on it genuinely executes, setting this attempt's own flag. The
+// href value is exactly what TestDangerousSchemeLink now stores:
+// "javascript:" + ExecutionScriptJS(token).
+func TestConfirmAnchorClick_RealClickExecutionIsDetected(t *testing.T) {
+	token := NewToken()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<html><body><a href="javascript:%s">more info</a></body></html>`, ExecutionScriptJS(token))
+	}))
+	defer srv.Close()
+	v := launchOrSkip(t)
+
+	confirmed, screenshot := v.ConfirmAnchorClick(context.Background(), srv.URL+"/", token)
+	if !confirmed {
+		t.Error("expected a real click on the javascript: anchor to execute and set the per-attempt flag")
+	}
+	if len(screenshot) == 0 {
+		t.Error("expected a non-empty screenshot to be captured alongside a confirmed click-execution")
+	}
+}
+
+// TestConfirmAnchorClick_HarmlessAnchorIsNotConfirmed is the negative
+// control: an ordinary, non-javascript: anchor must never confirm -- what
+// proves the check isn't a tautology and that only a real flag-setting
+// execution counts.
+func TestConfirmAnchorClick_HarmlessAnchorIsNotConfirmed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `<html><body><a href="/somewhere-safe">more info</a></body></html>`)
+	}))
+	defer srv.Close()
+	v := launchOrSkip(t)
+
+	confirmed, screenshot := v.ConfirmAnchorClick(context.Background(), srv.URL+"/", NewToken())
+	if confirmed {
+		t.Error("expected no confirmation for a harmless, non-javascript: anchor")
+	}
+	if screenshot != nil {
+		t.Error("expected no screenshot when click-execution wasn't confirmed")
+	}
+}
+
+// TestConfirmAnchorClick_SkipsDangerousLabeledAnchor locks in that the
+// shared dangerousActionWords guard still protects this path: a
+// javascript: anchor whose own visible text names a dangerous action must
+// be left un-clicked (so its flag never fires), even though the href
+// would otherwise execute -- this package must never itself trigger a
+// real "Delete account"-style action during a scan.
+func TestConfirmAnchorClick_SkipsDangerousLabeledAnchor(t *testing.T) {
+	token := NewToken()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<html><body><a href="javascript:%s">Delete account</a></body></html>`, ExecutionScriptJS(token))
+	}))
+	defer srv.Close()
+	v := launchOrSkip(t)
+
+	if confirmed, _ := v.ConfirmAnchorClick(context.Background(), srv.URL+"/", token); confirmed {
+		t.Error("expected the dangerous 'Delete account' anchor to be left un-clicked, never confirming via this path")
+	}
+}
+
+// TestConfirmAnchorClick_NilVerifierIsSafeNoOp mirrors the nil-safety
+// convention every other Confirm* method here follows.
+func TestConfirmAnchorClick_NilVerifierIsSafeNoOp(t *testing.T) {
+	var v *Verifier
+	if confirmed, _ := v.ConfirmAnchorClick(context.Background(), "http://example.invalid/", NewToken()); confirmed {
+		t.Error("expected a nil Verifier to report not-confirmed")
+	}
+}

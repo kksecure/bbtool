@@ -82,7 +82,7 @@ func TestTestQueryParams_FallsBackToObfuscatedPayloadWhenPlainIsBlocked(t *testi
 	srv, _ := newFakeWAFTarget(t)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -103,7 +103,7 @@ func TestTestQueryParams_PlainSucceedsNeverTriesObfuscated(t *testing.T) {
 	srv := newFakeTarget(t, true) // the plain, unobfuscated-vulnerable fixture from ssti_test.go
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -148,7 +148,7 @@ func TestTestQueryParams_PlainSucceedsRequestCountProvesNoObfuscatedAttempt(t *t
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -184,7 +184,7 @@ func TestTestQueryParams_NeitherPlainNorObfuscatedFindsRealTarget(t *testing.T) 
 	srv := newFakeTarget(t, false) // the properly-escaping fixture from ssti_test.go
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings against a properly-escaping server, got %+v", findings)
 	}
@@ -211,7 +211,7 @@ func TestTestForm_FallsBackToObfuscatedPayloadWhenPlainIsBlocked(t *testing.T) {
 	defer srv.Close()
 
 	body := `<form action="/contact" method="POST"><textarea name="message"></textarea><input type="submit" value="Send"></form>`
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}

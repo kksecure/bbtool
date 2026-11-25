@@ -112,21 +112,38 @@ func TestDangerousSchemeLink(ctx context.Context, client *http.Client, pageURL s
 			break
 		}
 		marker := randomMarker()
-		target := "javascript:" + marker
+		// Store an EXECUTABLE javascript: href whose body sets this
+		// attempt's OWN unique window flag (ExecutionScriptJS: no quotes,
+		// per-attempt-marker-derived name, exactly the shape domxss's own
+		// proven javascript:-href click-simulation uses) rather than an
+		// inert text marker. The same stored anchor then serves BOTH
+		// purposes at once: the structural proof (hrefContainsDangerousScheme
+		// still finds a real, unescaped javascript: anchor carrying this
+		// exact value) AND a real click-execution check -- navigating to the
+		// stored page and simulating a real victim click on this exact
+		// anchor actually runs window.<flag>=true. The flag name is derived
+		// from this same marker, so the verifier needs nothing beyond the
+		// marker to check it.
+		target := "javascript:" + xssverify.ExecutionScriptJS(marker)
 		syntax := variant.build(marker, target)
 
-		// verifier is passed through (not nil) purely so submitAndCheck's
-		// own mandatory-screenshot fallback can still capture a plain
-		// screenshot as visible proof -- it is NEVER used to attempt
-		// execution verification for this technique: this technique's own
-		// proof (a real, unescaped javascript:-scheme anchor existing at
-		// all) is already complete and unambiguous, and deriveExecPayload
-		// always returns verifiable=false for this checkValue shape
-		// regardless of verifier's nilness (a real browser only ever
+		// verifier is used two ways here. (1) Mandatory-screenshot fallback:
+		// deriveExecPayloads always returns verifiable=false for this
+		// javascript:-scheme checkValue shape (a real browser only ever
 		// executes a javascript: href on a CLICK, never automatically on
-		// page load, so "verifying" it by just loading the page would
-		// always, correctly, observe no execution) -- see that function's
-		// own doc comment.
+		// page load, so the ordinary load-and-check exec path would always,
+		// correctly, observe nothing), so the structural result still gets
+		// its required plain screenshot. (2) NEW -- click-execution check:
+		// because target now embeds this attempt's own ExecutionScriptJS
+		// flag, submitAndCheck's anchorClickExecVerify path re-opens the
+		// stored page and simulates a real victim click on that exact
+		// anchor (xssverify.ConfirmAnchorClick, dangerousActionWords guard
+		// preserved); if the flag fires, the finding is upgraded from
+		// structurally-proven High to execution-confirmed Critical with a
+		// real screenshot. On NO click-confirmation the structural
+		// High/Exploited:true is KEPT, never downgraded -- a surviving,
+		// unescaped javascript: anchor is already a real, one-click
+		// exploitable bug on its own.
 		if out := submitAndCheckWithManualPoC(ctx, client, pageURL, form, targetField, syntax, target, marker, otherPages, verifier, onAttempt, hrefContainsDangerousScheme, false, "",
 			"Stored XSS via unrestricted link URI scheme ("+variant.name+") at %s",
 			func(actionURL, checkURL, location, execNote string) string {
@@ -138,7 +155,7 @@ func TestDangerousSchemeLink(ctx context.Context, client *http.Client, pageURL s
 					"clicks the resulting link. See HackerOne reports #526325 (GitLab) and #409850 (Steam) for "+
 					"real-world instances of this exact root cause.%s",
 					variant.name, target, targetField, actionURL, checkURL, target, location, execNote)
-			}, "javascript:alert(document.cookie)"); len(out) > 0 {
+			}, "javascript:alert(document.cookie)", true, false); len(out) > 0 {
 			return out
 		}
 	}

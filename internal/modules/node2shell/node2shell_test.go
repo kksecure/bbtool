@@ -84,8 +84,11 @@ func TestTestAPIEndpoint_ConfirmsBrotliDecodingServer(t *testing.T) {
 	if f.Exploited {
 		t.Error("expected Exploited=false -- this package never confirms actual exploitation")
 	}
-	if f.Severity != SeverityHigh {
-		t.Errorf("severity = %q, want %q", f.Severity, SeverityHigh)
+	if f.Severity != SeverityMedium {
+		t.Errorf("severity = %q, want %q (decoding/attack-surface only -- Node version unproven)", f.Severity, SeverityMedium)
+	}
+	if strings.Contains(strings.ToLower(f.Title), "confirmed") {
+		t.Errorf("title must not claim a confirmed CVE, got %q", f.Title)
 	}
 }
 

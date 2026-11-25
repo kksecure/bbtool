@@ -171,9 +171,16 @@ func classifyS3StyleListing(b BucketRef, status int, body, rawReq string) []Find
 		}}
 	case status == 404 && (strings.Contains(body, "NoSuchBucket") || strings.Contains(body, "NoSuchKey")):
 		return []Finding{{
-			Title:    fmt.Sprintf("Referenced %s bucket does not exist: %s", b.Provider, b.Name),
-			Severity: SeverityHigh,
-			Description: fmt.Sprintf("Something on the target references the bucket %q, but it doesn't currently exist. Bucket names are globally unique and first-come-first-served -- if an attacker registers this exact name, any traffic or asset load still pointed at it could be hijacked (a classic subdomain/asset takeover). Verify whether this reference is still needed.",
+			Title: fmt.Sprintf("Referenced %s bucket does not exist: %s", b.Provider, b.Name),
+			// Medium, not High (FP fix): a NoSuchBucket 404 proves only that
+			// the name is referenced-but-absent -- NOT that it is actually
+			// registerable by an attacker and still live-loaded by the target
+			// in a way that would be hijacked. A High takeover claim needs
+			// that registerability/live-load confirmation, which a name-only
+			// 404 does not provide. Reported Medium as a takeover RISK to
+			// verify, consistent with the Azure 404 case below.
+			Severity: SeverityMedium,
+			Description: fmt.Sprintf("Something on the target references the bucket %q, but it doesn't currently exist (the provider returned a NoSuchBucket/NoSuchKey 404). Bucket names are globally unique and first-come-first-served -- if this name is still registerable AND an attacker registers it, any traffic or asset load still pointed at it could be hijacked (a classic subdomain/asset takeover). This is a name-only observation, not a confirmed takeover: verify whether the reference is still live-loaded and whether the name can actually be claimed.",
 				b.Name),
 			URL: b.RootURL, RawRequest: rawReq,
 		}}
@@ -308,6 +315,15 @@ const presignedURLContextWindow = 400
 // match a "secret access key" by shape (a 40-character base64-ish
 // string) -- unlike the access-key-ID pattern, that shape alone is
 // far too generic and would flag all sorts of unrelated tokens/hashes.
+//
+// Because this package therefore only ever sees the key ID and never a
+// paired secret, it CANNOT authenticate (a 20-char key ID alone proves
+// nothing) and so always reports Exploited:false here -- that is the
+// honest limit. Live-validity verification of a leaked AWS credential
+// only happens where a full PAIR (key ID + 40-char secret) is actually
+// present in one response: dataexposure.VerifyLeakedAWSCredentials runs a
+// single strictly read-only STS GetCallerIdentity call in that case. This
+// module deliberately does not attempt it.
 func CheckAWSKeyLeakage(content, sourceURL, rawReq string) []Finding {
 	locs := awsAccessKeyRe.FindAllStringIndex(content, -1)
 	if len(locs) == 0 {

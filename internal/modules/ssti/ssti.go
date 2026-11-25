@@ -57,6 +57,7 @@ import (
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -117,7 +118,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -162,7 +163,12 @@ func fetch(ctx context.Context, client *http.Client, method, targetURL string, b
 // responds with the same login-redirect regardless of the injected
 // template expression, masking any real SSTI behavior on the actual
 // authenticated page.
-func Test(ctx context.Context, client *http.Client, pageURL, body string, onAttempt func(string)) []Finding {
+// aggressive gates the opt-in Smarty/Velocity RCE escalation (the
+// caller passes scope.EnableAggressiveExploit). With aggressive=false
+// behavior is identical to before: Smarty/Velocity stay at "confirmed
+// SSTI, verify manually" -- see rce_escalation.go's
+// aggressiveRCEEscalationPayloads doc comment.
+func Test(ctx context.Context, client *http.Client, pageURL, body string, aggressive bool, onAttempt func(string)) []Finding {
 	a, b := randSmallPrime(), randSmallPrime()
 	product := a * b
 	marker := strconv.Itoa(product)
@@ -172,9 +178,9 @@ func Test(ctx context.Context, client *http.Client, pageURL, body string, onAtte
 	baselineBody := body
 
 	var out []Finding
-	out = append(out, testQueryParams(ctx, client, pageURL, a, b, marker, baselineBody, onAttempt)...)
+	out = append(out, testQueryParams(ctx, client, pageURL, a, b, marker, baselineBody, aggressive, onAttempt)...)
 	for _, form := range htmlform.Parse(body) {
-		out = append(out, testForm(ctx, client, pageURL, form, a, b, marker, baselineBody, onAttempt)...)
+		out = append(out, testForm(ctx, client, pageURL, form, a, b, marker, baselineBody, aggressive, onAttempt)...)
 	}
 	return out
 }
@@ -242,7 +248,7 @@ func TestWithFetcher(ctx context.Context, baselineBody, label, findingURL string
 	}}
 }
 
-func testQueryParams(ctx context.Context, client *http.Client, pageURL string, a, b int, marker, baselineBody string, onAttempt func(string)) []Finding {
+func testQueryParams(ctx context.Context, client *http.Client, pageURL string, a, b int, marker, baselineBody string, aggressive bool, onAttempt func(string)) []Finding {
 	u, err := url.Parse(pageURL)
 	if err != nil || u.RawQuery == "" {
 		return nil
@@ -293,7 +299,7 @@ func testQueryParams(ctx context.Context, client *http.Client, pageURL string, a
 		}
 		fam, payload, raw := result.family, result.payload, result.rawReq
 
-		if escalated := escalateQueryParamRCE(ctx, client, u, vals, name, fam, onAttempt); escalated != nil {
+		if escalated := escalateQueryParamRCE(ctx, client, u, vals, name, fam, aggressive, onAttempt); escalated != nil {
 			out = append(out, *escalated)
 			continue
 		}
@@ -320,7 +326,7 @@ func testQueryParams(ctx context.Context, client *http.Client, pageURL string, a
 	return out
 }
 
-func testForm(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, a, b int, marker, baselineBody string, onAttempt func(string)) []Finding {
+func testForm(ctx context.Context, client *http.Client, pageURL string, form htmlform.Form, a, b int, marker, baselineBody string, aggressive bool, onAttempt func(string)) []Finding {
 	actionURL, err := form.ResolveAction(pageURL)
 	if err != nil {
 		actionURL = pageURL
@@ -405,7 +411,7 @@ func testForm(ctx context.Context, client *http.Client, pageURL string, form htm
 		}
 		fam, payload, raw := result.family, result.payload, result.rawReq
 
-		if escalated := escalateFormFieldRCE(ctx, client, actionURL, method, baseline, field, fam, onAttempt); escalated != nil {
+		if escalated := escalateFormFieldRCE(ctx, client, actionURL, method, baseline, field, fam, aggressive, onAttempt); escalated != nil {
 			out = append(out, *escalated)
 			continue
 		}
@@ -442,7 +448,7 @@ func testForm(ctx context.Context, client *http.Client, pageURL string, form htm
 // tryPayloadFamilies confirmation logic and marker/baseline discipline
 // exactly as testForm already does -- only the request-body ENCODING
 // (JSON, not form-urlencoded) differs.
-func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, ep apischema.Endpoint, onAttempt func(string)) []Finding {
+func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, ep apischema.Endpoint, aggressive bool, onAttempt func(string)) []Finding {
 	fullURL, err := apischema.ResolveURL(baseURL, ep)
 	if err != nil {
 		return nil
@@ -515,7 +521,7 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 		}
 		fam, payload, raw := result.family, result.payload, result.rawReq
 
-		if escalated := escalateJSONFieldRCE(ctx, client, fullURL, method, baseline, field, fam, onAttempt); escalated != nil {
+		if escalated := escalateJSONFieldRCE(ctx, client, fullURL, method, baseline, field, fam, aggressive, onAttempt); escalated != nil {
 			out = append(out, *escalated)
 			continue
 		}

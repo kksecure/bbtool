@@ -43,18 +43,24 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
   const [enableBusinessLogicTest, setEnableBusinessLogicTest] = useState(initial?.enableBusinessLogicTest ?? false);
   const [enableRaceConditionTest, setEnableRaceConditionTest] = useState(initial?.enableRaceConditionTest ?? false);
   const [apiDocsSource, setApiDocsSource] = useState(initial?.apiDocsSource ?? "");
+  const [limitRate, setLimitRate] = useState((initial?.maxRps ?? 0) > 0);
+  const [maxRps, setMaxRps] = useState(initial?.maxRps && initial.maxRps > 0 ? initial.maxRps : 10);
   const [enableMassAssignmentTest, setEnableMassAssignmentTest] = useState(initial?.enableMassAssignmentTest ?? false);
   const [enableStoredXSSTest, setEnableStoredXSSTest] = useState(initial?.enableStoredXSSTest ?? false);
   const [enableRequestSmugglingTest, setEnableRequestSmugglingTest] = useState(initial?.enableRequestSmugglingTest ?? false);
   const [enableVerticalBOLAWriteTest, setEnableVerticalBOLAWriteTest] = useState(initial?.enableVerticalBOLAWriteTest ?? false);
   const [verticalBOLAWriteAcknowledged, setVerticalBOLAWriteAcknowledged] = useState(!!initial?.enableVerticalBOLAWriteTest);
+  const [enableAggressiveExploit, setEnableAggressiveExploit] = useState(initial?.enableAggressiveExploit ?? false);
+  const [aggressiveExploitAcknowledged, setAggressiveExploitAcknowledged] = useState(!!initial?.enableAggressiveExploit);
   const [enableBlindSQLiExtractionTest, setEnableBlindSQLiExtractionTest] = useState(
     initial?.enableBlindSQLiExtractionTest ?? false,
   );
   const [enableCVELookup, setEnableCVELookup] = useState(initial?.enableCVELookup ?? false);
   const [enableVisibleBrowserDemo, setEnableVisibleBrowserDemo] = useState(initial?.enableVisibleBrowserDemo ?? false);
+  const [enableLiveBrowser, setEnableLiveBrowser] = useState(initial?.enableLiveBrowser ?? false);
   const [singleHostOnly, setSingleHostOnly] = useState(initial?.singleHostOnly ?? false);
   const [singlePageURL, setSinglePageURL] = useState(initial?.singlePageURL ?? "");
+  const [crawlFromSinglePageURL, setCrawlFromSinglePageURL] = useState(initial?.crawlFromSinglePageURL ?? false);
   const [enableSubdomainBruteforce, setEnableSubdomainBruteforce] = useState(
     initial?.enableSubdomainBruteforce ?? false,
   );
@@ -89,10 +95,10 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
   }
 
   function addBolaRow() {
-    setBolaCredentials((rows) => [...rows, { key: nextBolaKey++, host: "", role: "", username: "", password: "" }]);
+    setBolaCredentials((rows) => [...rows, { key: nextBolaKey++, host: "", role: "", username: "", password: "", cookie: "" }]);
   }
 
-  function updateBolaRow(key: number, field: "host" | "role" | "username" | "password", value: string) {
+  function updateBolaRow(key: number, field: "host" | "role" | "username" | "password" | "cookie", value: string) {
     setBolaCredentials((rows) => rows.map((r) => (r.key === key ? { ...r, [field]: value } : r)));
   }
 
@@ -144,9 +150,18 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
       }
     }
     for (const row of bolaCredentials) {
-      const filled = [row.host.trim(), row.role.trim(), row.username.trim(), row.password].filter(Boolean).length;
-      if (filled > 0 && filled < 4) {
-        setError("Each BOLA Check row needs a subdomain, a role name, a username/email, and a password -- or remove the incomplete row.");
+      const host = row.host.trim();
+      const role = row.role.trim();
+      const username = row.username.trim();
+      const cookie = (row.cookie ?? "").trim();
+      const anyFilled = [host, role, username, row.password, cookie].some(Boolean);
+      if (!anyFilled) continue; // blank row -- ignored
+      // A role authenticates either with a pasted session cookie, or with a
+      // scripted username + password. Either way it still needs a subdomain
+      // and a role label.
+      const authOk = cookie ? true : !!(username && row.password);
+      if (!host || !role || !authOk) {
+        setError("Each BOLA Check row needs a subdomain, a role name, and either a session cookie OR a username/email + password -- or remove the incomplete row.");
         return;
       }
     }
@@ -176,6 +191,10 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
       setError("Check the vertical BOLA write-test risk acknowledgment, or turn off that test, before starting.");
       return;
     }
+    if (enableAggressiveExploit && !aggressiveExploitAcknowledged) {
+      setError("Check the aggressive active-exploitation risk acknowledgment, or turn off that option, before starting.");
+      return;
+    }
     if (enableAutoRegisterTest && !autoRegisterAcknowledged) {
       setError("Check the auto-registration risk acknowledgment, or turn off that test, before starting.");
       return;
@@ -201,12 +220,13 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableFileUploadTest,
         checkCDNScripts,
         bolaCredentials: bolaCredentials
-          .filter((r) => r.host.trim() && r.role.trim() && r.username.trim() && r.password)
+          .filter((r) => r.host.trim() && r.role.trim() && ((r.cookie ?? "").trim() || (r.username.trim() && r.password)))
           .map((r) => ({
             host: r.host.trim(),
             role: r.role.trim(),
             username: r.username.trim(),
             password: r.password,
+            cookie: (r.cookie ?? "").trim(),
           })),
         cookieCredentials: cookieCredentials
           .filter((r) => r.host.trim() && r.cookie.trim())
@@ -215,15 +235,21 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
         enableBusinessLogicTest,
         enableRaceConditionTest,
         apiDocsSource: apiDocsSource.trim(),
+        maxRps: limitRate ? maxRps : 0,
         enableMassAssignmentTest,
         enableStoredXSSTest,
         enableRequestSmugglingTest,
         enableVerticalBOLAWriteTest,
+        enableAggressiveExploit,
         enableBlindSQLiExtractionTest,
         enableCVELookup,
         enableVisibleBrowserDemo,
+        enableLiveBrowser,
         singleHostOnly,
         singlePageURL: trimmedSinglePageURL,
+        // Only meaningful when a single-page URL is set; backend also
+        // guards it (Normalized zeroes it when singlePageURL is empty).
+        crawlFromSinglePageURL: trimmedSinglePageURL ? crawlFromSinglePageURL : false,
         enableCredentialCorrelation,
         enableSubdomainBruteforce,
         enableAutoRegisterTest,
@@ -283,6 +309,23 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
           value={singlePageURL}
           onChange={(e) => setSinglePageURL(e.target.value)}
         />
+
+        {!!singlePageURL.trim() && (
+          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
+            <input
+              type="checkbox"
+              style={{ width: "auto", marginBottom: 0 }}
+              checked={crawlFromSinglePageURL}
+              onChange={(e) => setCrawlFromSinglePageURL(e.target.checked)}
+            />
+            Use that URL as a crawl SEED, not the only page — crawl and link-follow normally
+            starting from it (still within this one host). Turn this on to scan a target on a
+            non-standard port or scheme (e.g. https://host:8443/app), which can only be entered
+            as a full URL above: with this off such a target is scanned as a single page only,
+            so the whole-host crawl and every per-page vulnerability check never run beyond that
+            one URL.
+          </label>
+        )}
 
         <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
           <input
@@ -570,7 +613,11 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             account let me see someone else's data" bug, which needs two real accounts to
             test at all. Add a subdomain, a role name (a free-text label like "admin" or
             "regular user" -- it's not used to guess who's more privileged, just to tell
-            findings apart), and that role's login. Add at least two rows with the{" "}
+            findings apart), and that role's login -- <strong>either</strong> a username/email
+            + password for a scripted login, <strong>or</strong> paste a ready session cookie
+            in the last field (Burp/devtools "Cookie:" value or Cookie-Editor JSON) when the
+            login is too hardened to script. A cookie row doesn't need a username/password.
+            Add at least two rows with the{" "}
             <strong>same subdomain</strong> and different roles/credentials for this to run
             -- a single role for a host does nothing here. Read-only against pages: this
             never writes anything to the target through the page-comparison check itself.
@@ -609,6 +656,14 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
                 onChange={(e) => updateBolaRow(row.key, "password", e.target.value)}
                 style={{ flex: 1, marginBottom: 0 }}
               />
+              <input
+                placeholder="or paste session cookie"
+                aria-label="Session cookie"
+                autoComplete="off"
+                value={row.cookie ?? ""}
+                onChange={(e) => updateBolaRow(row.key, "cookie", e.target.value)}
+                style={{ flex: 1.4, marginBottom: 0 }}
+              />
               <button type="button" className="secondary" onClick={() => removeBolaRow(row.key)}>
                 Remove
               </button>
@@ -640,6 +695,52 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
             own current data, so nothing actually changes) are tested --{" "}
             <strong>DELETE is never attempted, under any circumstance.</strong>
           </p>
+
+          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "1rem" }}>
+            <input
+              type="checkbox"
+              checked={limitRate}
+              onChange={(e) => setLimitRate(e.target.checked)}
+            />
+            Limit request rate (stay under a bug-bounty program's cap)
+          </label>
+          {limitRate && (
+            <div style={{ marginTop: "0.5rem" }}>
+              <label htmlFor="maxRps" style={{ display: "block" }}>
+                Max requests per second (total, across every host &amp; module):{" "}
+                <strong>{maxRps} req/s</strong>
+              </label>
+              <input
+                id="maxRps"
+                type="range"
+                min={1}
+                max={100}
+                step={1}
+                value={maxRps}
+                onChange={(e) => setMaxRps(Number(e.target.value))}
+                style={{ width: "100%" }}
+              />
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem" }} className="muted">
+                <span>1</span>
+                <span>100</span>
+              </div>
+              <input
+                type="number"
+                min={1}
+                max={100}
+                value={maxRps}
+                onChange={(e) => setMaxRps(Math.min(100, Math.max(1, Number(e.target.value) || 1)))}
+                style={{ width: "5rem", marginTop: "0.25rem" }}
+              />
+              <p className="muted" style={{ marginTop: "0.25rem" }}>
+                Caps the TOTAL outbound requests/second the whole scan emits across every
+                target host, subdomain, and module combined (one global budget) -- e.g. set
+                10 for a program that allows "max 10 requests per second". Also passed to
+                nuclei (-rate-limit). Unchecked = no limit (fastest). Note: browser-driven
+                authenticated crawl is not throttled by this.
+              </p>
+            </div>
+          )}
 
           <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.5rem" }}>
             <input
@@ -686,6 +787,40 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
               />
               I understand this will actually perform whatever admin-shaped write action it
               finds a non-admin role can reach, not just detect it.
+            </label>
+          )}
+
+          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginTop: "0.5rem", marginBottom: enableAggressiveExploit ? "0.5rem" : 0 }}>
+            <input
+              type="checkbox"
+              style={{ width: "auto", marginBottom: 0 }}
+              checked={enableAggressiveExploit}
+              onChange={(e) => setEnableAggressiveExploit(e.target.checked)}
+            />
+            Enable aggressive active exploitation (off by default): widens what bbtool
+            ATTEMPTS to the most intrusive, real-impact proofs it supports —{" "}
+            <strong>a real mutate-then-revert BOLA write, completing a tampered checkout
+            (only when it would not place a real paid order), confirmed remote code execution
+            via a benign out-of-band callback (log4shell / SSTI / LFI — never a destructive
+            command or shell), actively invoking a reflected gRPC method or WebSocket frame
+            (read-shaped only), and predicting + validating a next security token against a
+            tester-owned account</strong>. Every one still reports a finding only on a real,
+            independently-confirmed result; this never loosens what counts as confirmed, and
+            payment/crypto/email actions stay excluded. Only use it on a target whose program
+            rules permit active exploitation.
+          </label>
+
+          {enableAggressiveExploit && (
+            <label style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+              <input
+                type="checkbox"
+                style={{ width: "auto", marginBottom: 0 }}
+                checked={aggressiveExploitAcknowledged}
+                onChange={(e) => setAggressiveExploitAcknowledged(e.target.checked)}
+              />
+              I understand this will perform real, possibly irreversible exploitation actions
+              (writes, checkout completion, code execution) against the target, and that I am
+              authorized to do so.
             </label>
           )}
         </fieldset>
@@ -875,6 +1010,20 @@ export default function ScanConfigForm({ initial, submitLabel, submittingLabel, 
           actually confirms a finding -- most checks (SQLi, command injection, SSRF, ...)
           send plain HTTP requests and were never browser-driven to begin with; this just
           adds a best-effort navigation alongside them.
+        </label>
+
+        <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.75rem" }}>
+          <input
+            type="checkbox"
+            style={{ width: "auto", marginBottom: 0 }}
+            checked={enableLiveBrowser}
+            onChange={(e) => setEnableLiveBrowser(e.target.checked)}
+          />
+          Live Browser: shows every request this scan sends -- XSS, SQLi, SSRF, SSTI, CSRF,
+          API parameters, nuclei, sqlmap, everything -- live in a pane on the scan page,
+          labelled by the check that sent it, with the target's full response. Observe-only:
+          requests pass through bbtool's own in-process recorder untouched, so no check
+          tests or confirms anything differently.
         </label>
 
         <label style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>

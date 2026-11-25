@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -142,6 +143,84 @@ func TestTest_IgnoresErrorPageEchoingBadHost(t *testing.T) {
 // cross-origin credential-theft primitive), Medium/Exploited:false
 // without it (still a real misconfiguration, but not yet a confirmed
 // credential-theft path on its own).
+// newCachingTarget models a real app behind a shared cache that keys on
+// the URL path but NOT on X-Forwarded-Host. The origin builds a body URL
+// from X-Forwarded-Host when present; a request carrying that header
+// fills the cache entry for the path, and any later clean request (no
+// X-Forwarded-Host) is served that same cached, poisoned body -- the
+// exact unkeyed-header cache-poisoning primitive. The initial baseline
+// request (clean, no X-Forwarded-Host) does not populate the cache, so
+// the poisoned request is the one that wins the entry.
+func newCachingTarget(t *testing.T) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	cache := map[string]string{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
+			body := fmt.Sprintf("<html><body>Reset your password: https://%s/reset?token=abc</body></html>", xfh)
+			cache[r.URL.Path] = body // the X-Forwarded-Host response is what gets cached (unkeyed)
+			fmt.Fprint(w, body)
+			return
+		}
+		if cached, ok := cache[r.URL.Path]; ok {
+			fmt.Fprint(w, cached) // clean request served the cached, poisoned body
+			return
+		}
+		fmt.Fprintf(w, "<html><body>Reset your password: https://%s/reset?token=abc</body></html>", "real-app.example.com")
+	})
+	return httptest.NewServer(mux)
+}
+
+// TestTest_ConfirmsCachePoisonViaXForwardedHost proves the body-URL sink
+// is upgraded to Exploited:true ONLY when an independent clean request
+// still receives the attacker-controlled URL from cache.
+func TestTest_ConfirmsCachePoisonViaXForwardedHost(t *testing.T) {
+	srv := newCachingTarget(t)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/", nil)
+	var confirmed *Finding
+	for i := range findings {
+		if strings.Contains(findings[i].Title, "confirmed cache poisoning") {
+			confirmed = &findings[i]
+		}
+	}
+	if confirmed == nil {
+		t.Fatalf("expected a confirmed cache-poisoning finding via X-Forwarded-Host, got %+v", findings)
+	}
+	if !confirmed.Exploited || confirmed.Severity != SeverityCritical {
+		t.Errorf("expected Exploited=true/Critical for a cache-confirmed poison, got %+v", confirmed)
+	}
+	if !strings.Contains(confirmed.Evidence, "clean request") {
+		t.Errorf("expected evidence to reference the independent clean request, got %q", confirmed.Evidence)
+	}
+}
+
+// TestTest_BodySinkNotCachedStaysUnconfirmed proves that a server which
+// reflects X-Forwarded-Host into a body URL but does NOT cache it (a
+// clean request gets the real host back) is reported Exploited:false --
+// reflection alone is not poisoning.
+func TestTest_BodySinkNotCachedStaysUnconfirmed(t *testing.T) {
+	srv := newFakeTarget(t, true) // reflects X-Forwarded-Host but never caches
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/", nil)
+	if len(findings) == 0 {
+		t.Fatal("expected the unconfirmed body-sink finding(s)")
+	}
+	for _, f := range findings {
+		if f.Exploited {
+			t.Errorf("expected Exploited=false when no cache serves the marker back, got %+v", f)
+		}
+		if strings.Contains(f.Title, "confirmed cache poisoning") {
+			t.Errorf("must not claim confirmed cache poisoning without a second-observer proof, got %+v", f)
+		}
+	}
+}
+
 func TestTest_FindsReflectedCORSOrigin(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

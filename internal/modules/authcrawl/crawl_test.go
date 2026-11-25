@@ -11,6 +11,55 @@ import (
 	"github.com/go-rod/rod"
 )
 
+// TestCrawl_DiscoversJSOnlySidebarNav proves the crawler reaches a
+// primary-nav destination that lives in a SIDEBAR (not a semantic <nav>)
+// and is wired entirely in JS -- a <button> with no href and no onclick
+// attribute, navigating via an addEventListener handler. This is the
+// exact shape of a dashboard SPA's left-hand nav (e.g. arken.legal's
+// Client Manager / Analytics), invisible to href/onclick-attribute
+// reading; only the widened navButtonSelector click path can find it.
+func TestCrawl_DiscoversJSOnlySidebarNav(t *testing.T) {
+	if testBrowser == nil {
+		t.Skip("no browser available")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// The nav lives in <aside> (a sidebar), the item is a <button>
+		// with NO href and NO onclick attribute -- it navigates only via a
+		// script-attached click listener, so href/onclick-attribute reads
+		// and jsOpenerRe all miss it. Only a real click discovers /clients.
+		w.Write([]byte(`<html><body>
+			<aside class="sidebar">
+				<button id="clients">Client Manager</button>
+			</aside>
+			<script>
+				document.getElementById('clients').addEventListener('click', function(){
+					window.location.assign('/clients');
+				});
+			</script>
+		</body></html>`))
+	})
+	reachedClients := false
+	mux.HandleFunc("/clients", func(w http.ResponseWriter, r *http.Request) {
+		reachedClients = true
+		w.Write([]byte(`<html><body>Clients page</body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	result := testBrowser.Crawl(context.Background(), srv.URL+"/", 10, nil, nil, nil, ReloginCredentials{}, CrawlResumeState{})
+
+	foundInPages := false
+	for _, p := range result.Pages {
+		if strings.Contains(p, "/clients") {
+			foundInPages = true
+		}
+	}
+	if !reachedClients || !foundInPages {
+		t.Errorf("expected the JS-only sidebar nav button to be click-discovered and /clients crawled (reached=%v, inPages=%v, pages=%v)", reachedClients, foundInPages, result.Pages)
+	}
+}
+
 // TestCrawl_FollowsLinksStaysOnHostSkipsDangerous locks in the three
 // safety properties that matter most for an authenticated crawl: it
 // follows same-host links, it never follows an off-host link, and it

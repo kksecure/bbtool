@@ -389,14 +389,26 @@ func (v *Verifier) Close() {
 }
 
 func (v *Verifier) openPage(ctx context.Context) (*rod.Page, func(), error) {
+	// Process-wide tab ceiling first: this Verifier's own v.sem bounds
+	// THIS browser's tabs, but a scan can hold several browsers at once
+	// (authcrawl's, demobrowser's) -- browserlaunch.AcquireTab caps the
+	// total across all of them so open-page memory stays flat. Acquired
+	// before v.sem (and released after it) so the two nest cleanly with no
+	// cross-locking.
+	releaseGlobal, err := browserlaunch.AcquireTab(ctx)
+	if err != nil {
+		return nil, func() {}, err
+	}
 	select {
 	case v.sem <- struct{}{}:
 	case <-ctx.Done():
+		releaseGlobal()
 		return nil, func() {}, ctx.Err()
 	}
 	page, err := v.rod.Context(ctx).Page(proto.TargetCreateTarget{})
 	if err != nil {
 		<-v.sem
+		releaseGlobal()
 		return nil, func() {}, err
 	}
 	autoDismissDialogs(page)
@@ -405,6 +417,7 @@ func (v *Verifier) openPage(ctx context.Context) (*rod.Page, func(), error) {
 	return page, func() {
 		_ = page.Close()
 		<-v.sem
+		releaseGlobal()
 	}, nil
 }
 
@@ -936,6 +949,52 @@ func (v *Verifier) ConfirmGET(ctx context.Context, targetURL, token string) (boo
 		if !checkFlag(page, token) {
 			return false, nil
 		}
+	}
+	return true, captureScreenshot(page)
+}
+
+// ConfirmAnchorClick is ConfirmGET's sibling for a sink that can ONLY
+// ever fire on a real click and never auto-executes on load: a
+// javascript:/vbscript: URI sitting in an <a href> (storedxss's own
+// unrestricted-link-scheme technique, TestDangerousSchemeLink). It
+// navigates to targetURL (the stored page already carrying the injected
+// anchor), then simulates a real victim click on that exact anchor via
+// ClickInjectedProbesIfPresent -- which matches only the element whose
+// own attribute value contains THIS attempt's execution flag name (the
+// anchor whose href is "javascript:" + ExecutionScriptJS(token), i.e.
+// window.<flag>=true), never a pre-existing site element, and still
+// applies the dangerousActionWords guard so a pre-existing dangerous
+// control the href might have landed in is left un-clicked. It then
+// checks this exact per-attempt flag (checkFlag, same stale-flag-proof
+// token discipline ConfirmGET documents) and, on a hit, returns a PNG
+// screenshot of the executed page.
+//
+// token must be the SAME marker whose ExecutionScriptJS(token) output
+// was embedded in the href that produced targetURL -- the one, uniform
+// contract every exec-flag Confirm* method shares. Unlike ConfirmGET,
+// this never bothers with a pre-click flag check: a javascript: href
+// provably cannot have fired before a click, so the click is always the
+// first and only thing worth attempting. Nil receiver is a deliberate,
+// silent "not confirmed", matching every other Confirm* method here.
+func (v *Verifier) ConfirmAnchorClick(ctx context.Context, targetURL, token string) (bool, []byte) {
+	if v == nil || targetURL == "" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, perCallBudget)
+	defer cancel()
+	page, release, err := v.openPage(ctx)
+	if err != nil {
+		return false, nil
+	}
+	defer release()
+	v.applyCookies(page, targetURL)
+	if err := page.Timeout(navigateTimeout).Navigate(targetURL); err != nil {
+		return false, nil
+	}
+	_ = page.Timeout(settleTimeout).WaitStable(300 * time.Millisecond)
+	ClickInjectedProbesIfPresent(page, []string{executionFlagName(token)})
+	if !checkFlag(page, token) {
+		return false, nil
 	}
 	return true, captureScreenshot(page)
 }

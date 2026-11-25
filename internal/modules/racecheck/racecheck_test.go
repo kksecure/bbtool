@@ -2,6 +2,7 @@ package racecheck
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,6 +51,14 @@ func newRaceServer(guarded bool) *httptest.Server {
 	var mu sync.Mutex
 	var used atomic.Bool
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A GET is the companion state read the double-effect measurement
+		// issues -- it must be side-effect free. This fixture exposes no
+		// JSON counter, so it serves a benign non-JSON page (no counter
+		// extractable -> the honest look-alike fallback path is exercised).
+		if r.Method == http.MethodGet {
+			w.Write([]byte("coupon form page"))
+			return
+		}
 		if guarded {
 			mu.Lock()
 			defer mu.Unlock()
@@ -64,29 +73,65 @@ func newRaceServer(guarded bool) *httptest.Server {
 	}))
 }
 
+// newCounterServer models a single-use "redeem" action that also exposes
+// its own usage counter via GET -- the companion-counter shape the real
+// double-effect measurement relies on. GET returns {"count": <n>} and is
+// side-effect free. POST performs the redeem: when guarded, a mutex
+// serializes the whole handler so the counter can only ever reach 1
+// (correct dedup); when unguarded, a real check-then-act gap lets
+// concurrent requests each increment it. alwaysSucceed makes even a
+// losing/duplicate POST return a 200 success-looking body, reproducing
+// the exact FP class (an identical generic success page returned to a
+// rejected duplicate) that the look-alike heuristic cannot see through
+// but the counter delta can.
+func newCounterServer(guarded, alwaysSucceed bool) *httptest.Server {
+	var mu sync.Mutex
+	var used atomic.Bool
+	var count atomic.Int64
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			fmt.Fprintf(w, `{"count": %d}`, count.Load())
+			return
+		}
+		if guarded {
+			mu.Lock()
+			defer mu.Unlock()
+		}
+		if used.Load() {
+			if alwaysSucceed {
+				w.Write([]byte(`{"status":"ok"}`))
+				return
+			}
+			http.Error(w, "coupon already redeemed", http.StatusConflict)
+			return
+		}
+		time.Sleep(20 * time.Millisecond) // widen the check-then-act window
+		used.Store(true)
+		count.Add(1)
+		w.Write([]byte(`{"status":"ok"}`))
+	}))
+}
+
 func couponForm() htmlform.Form {
 	return htmlform.Form{Action: "/coupon/redeem", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "code", Type: "text", Value: "SAVE10"},
 	}}
 }
 
-func TestTestConcurrentDuplicate_UnguardedServerRaces(t *testing.T) {
+// TestTestConcurrentDuplicate_NoCounterYieldsNoFinding is the FP-kill:
+// newRaceServer exposes NO JSON counter, so even a genuinely unguarded
+// (racy) backend leaves nothing measurable. The old code emitted a
+// "possible race" High here purely from successCount >= 2 (2xx + no
+// rejection word), which fired on benign dedup endpoints. Without a
+// measured counter double-effect there is no ground truth, so no finding
+// is produced at all now.
+func TestTestConcurrentDuplicate_NoCounterYieldsNoFinding(t *testing.T) {
 	srv := newRaceServer(false)
 	defer srv.Close()
 
 	findings := TestConcurrentDuplicate(context.Background(), srv.URL+"/coupon", couponForm(), 10, nil)
-	// Exploited is deliberately false: no backend-state check (did the
-	// coupon actually get applied twice) exists here, only that multiple
-	// concurrent requests looked successful -- the finding's own title/
-	// description already say "possible"/"verify manually."
-	if len(findings) != 1 || findings[0].Exploited {
-		t.Fatalf("expected a non-exploited race-condition finding against the unguarded server, got %+v", findings)
-	}
-	if !strings.Contains(findings[0].Title, "race condition") {
-		t.Errorf("unexpected title: %q", findings[0].Title)
-	}
-	if findings[0].RawRequest == "" {
-		t.Error("expected a captured raw request")
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding without a measurable counter, got %+v", findings)
 	}
 }
 
@@ -103,6 +148,46 @@ func TestTestConcurrentDuplicate_GuardedServerDoesNotRace(t *testing.T) {
 	}
 }
 
+// TestTestConcurrentDuplicate_MeasuredDoubleEffectIsExploited proves the
+// real upgrade: against a vulnerable server whose usage counter climbs by
+// >= 2 under a concurrent burst, the finding is now Exploited:true -- a
+// measured double-effect, not a look-alike. The counter is read from the
+// page (a plain GET) before and after the burst.
+func TestTestConcurrentDuplicate_MeasuredDoubleEffectIsExploited(t *testing.T) {
+	srv := newCounterServer(false, false)
+	defer srv.Close()
+
+	findings := TestConcurrentDuplicate(context.Background(), srv.URL, couponForm(), 10, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly one finding, got %+v", findings)
+	}
+	if !findings[0].Exploited {
+		t.Errorf("expected Exploited:true for a measured double-effect, got %+v", findings[0])
+	}
+	if !strings.Contains(findings[0].Title, "confirmed") {
+		t.Errorf("expected a 'confirmed' title, got %q", findings[0].Title)
+	}
+	if !strings.Contains(findings[0].Evidence, "count") {
+		t.Errorf("expected evidence to name the counter, got %q", findings[0].Evidence)
+	}
+}
+
+// TestTestConcurrentDuplicate_DedupedCounterSuppressesFalsePositive is the
+// FP-killer: a correctly-deduped backend that STILL returns an identical
+// success page to the rejected duplicate (successCount would be >= 2, so
+// the old look-alike heuristic would raise a High) but only increments
+// its counter once. The measured delta is 1, proving no race, so no
+// finding is produced at all.
+func TestTestConcurrentDuplicate_DedupedCounterSuppressesFalsePositive(t *testing.T) {
+	srv := newCounterServer(true, true)
+	defer srv.Close()
+
+	findings := TestConcurrentDuplicate(context.Background(), srv.URL, couponForm(), 10, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding (measured single-effect proves no race), got %+v", findings)
+	}
+}
+
 // TestTestConcurrentDuplicate_SynthesizesRealisticOtherFieldValues locks
 // in a real coverage gap: a form field with a required-format server-
 // side validator (e.g. type="email") left blank (its own default HTML
@@ -111,14 +196,17 @@ func TestTestConcurrentDuplicate_GuardedServerDoesNotRace(t *testing.T) {
 // reaching the race condition itself. The other field must now get a
 // plausible synthesized value instead of staying empty.
 func TestTestConcurrentDuplicate_SynthesizesRealisticOtherFieldValues(t *testing.T) {
-	srv := newRaceServer(false)
+	// A counter server is used so a real (measured) finding is produced --
+	// the look-alike fallback that previously carried this assertion was
+	// removed as a false-positive source.
+	srv := newCounterServer(false, false)
 	defer srv.Close()
 
 	form := htmlform.Form{Action: "/coupon/redeem", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "code", Type: "text", Value: "SAVE10"},
 		{Name: "email", Type: "email"}, // no Value -- must be synthesized, not left blank
 	}}
-	findings := TestConcurrentDuplicate(context.Background(), srv.URL+"/coupon", form, 2, nil)
+	findings := TestConcurrentDuplicate(context.Background(), srv.URL+"/coupon", form, 10, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}

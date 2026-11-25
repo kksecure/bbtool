@@ -32,8 +32,10 @@ func AmassAvailable() bool {
 const amassTimeBudget = 4 * time.Minute
 
 // runAmass runs `amass enum -passive` against domain and calls add for
-// each hostname it prints, as it prints it.
-func runAmass(ctx context.Context, domain string, add func(host string)) error {
+// each hostname it prints, as it prints it. onLog, if non-nil, narrates
+// benign status (e.g. reaching the time budget) so recon can surface it
+// as progress rather than the caller mistaking it for a hard failure.
+func runAmass(ctx context.Context, domain string, add func(host string), onLog func(string)) error {
 	budgetCtx, cancel := context.WithTimeout(ctx, amassTimeBudget)
 	defer cancel()
 
@@ -109,6 +111,24 @@ func runAmass(ctx context.Context, domain string, add func(host string)) error {
 			_ = cmd.Process.Kill()
 		}
 		go func() { _ = cmd.Wait() }()
-		return budgetCtx.Err()
+		// Distinguish the two reasons budgetCtx fired:
+		//   1. The parent ctx was cancelled -> the WHOLE scan is being
+		//      torn down. Propagate that so recon stops, same as every
+		//      other source.
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		//   2. amass simply hit its own 4-minute time budget. This is
+		//      EXPECTED for a slow / rate-limited passive source (amass
+		//      v4's engine-daemon model routinely runs the full budget)
+		//      and is NOT a failure: every hostname amass printed before
+		//      now was already streamed to add(), so those results are
+		//      kept. Returning the raw "context deadline exceeded" here
+		//      made recon log it as if the source had errored, which it
+		//      had not. Narrate it as benign progress and return nil.
+		if onLog != nil {
+			onLog("amass: reached 4-minute time budget -- keeping results found so far")
+		}
+		return nil
 	}
 }

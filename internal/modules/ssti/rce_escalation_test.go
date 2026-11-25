@@ -63,7 +63,7 @@ func TestTest_EscalatesToRCEForJinja2Twig(t *testing.T) {
 	srv := newFakeRCECapableTarget(t, true)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -145,7 +145,7 @@ func TestTest_EscalatesToRCEForPugOnlyEngine(t *testing.T) {
 	srv := newFakeNodeOnlyRCETarget(t, regexp.MustCompile(`#\{(\d+)\*(\d+)\}`))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	assertNodeRCEFinding(t, findings)
 }
 
@@ -158,7 +158,7 @@ func TestTest_EscalatesToRCEForNunjucksFallsBackPastJinja2AndTwig(t *testing.T) 
 	srv := newFakeNodeOnlyRCETarget(t, regexp.MustCompile(`\{\{(\d+)\*(\d+)\}\}`))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	assertNodeRCEFinding(t, findings)
 }
 
@@ -170,7 +170,7 @@ func TestTest_EscalatesToRCEForEJSFallsBackPastRuby(t *testing.T) {
 	srv := newFakeNodeOnlyRCETarget(t, regexp.MustCompile(`<%=\s*(\d+)\*(\d+)\s*%>`))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	assertNodeRCEFinding(t, findings)
 }
 
@@ -183,7 +183,7 @@ func TestTest_StaysAtSSTIWhenEngineCannotExecute(t *testing.T) {
 	srv := newFakeRCECapableTarget(t, false)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -193,5 +193,151 @@ func TestTest_StaysAtSSTIWhenEngineCannotExecute(t *testing.T) {
 	}
 	if f.Severity != SeverityHigh {
 		t.Errorf("expected High severity (not escalated), got %q", f.Severity)
+	}
+}
+
+// --- aggressive-mode Smarty / Velocity RCE escalation ---
+
+// smartyMathRe matches ONLY the Smarty plain family's exact "{a*b}" shape
+// (anchored, so Jinja2's "{{a*b}}" / Freemarker's "${a*b}" etc. never
+// coincidentally confirm this fake Smarty engine).
+var smartyMathRe = regexp.MustCompile(`^\{(\d+)\*(\d+)\}$`)
+
+// newFakeSmartyTarget simulates a real Smarty engine: it evaluates the
+// plain "{a*b}" math payload (confirming SSTI), and when executeGadget is
+// set it ALSO genuinely runs the shell command inside any of this
+// package's Smarty RCE gadgets (shell_exec/system echoing a shell-
+// arithmetic product). With executeGadget=false the gadget is only
+// reflected back as inert text, never executed.
+func newFakeSmartyTarget(t *testing.T, executeGadget bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query().Get("q")
+		if executeGadget {
+			if m := echoArithmeticRe.FindStringSubmatch(v); m != nil {
+				a, _ := strconv.Atoi(m[1])
+				b, _ := strconv.Atoi(m[2])
+				fmt.Fprintf(w, "<html><body>Command output: %d</body></html>", a*b)
+				return
+			}
+		}
+		if m := smartyMathRe.FindStringSubmatch(v); m != nil {
+			a, _ := strconv.Atoi(m[1])
+			b, _ := strconv.Atoi(m[2])
+			fmt.Fprintf(w, "<html><body>Result: %d</body></html>", a*b)
+			return
+		}
+		fmt.Fprintf(w, "<html><body>Result: %s</body></html>", v)
+	}))
+}
+
+func TestTest_AggressiveEscalatesToRCEForSmarty(t *testing.T) {
+	srv := newFakeSmartyTarget(t, true)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", true, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	f := findings[0]
+	if !strings.Contains(f.Title, "Remote code execution via SSTI confirmed") {
+		t.Errorf("expected an RCE-escalated title, got %q", f.Title)
+	}
+	if f.Severity != SeverityCritical || !f.Exploited {
+		t.Errorf("expected Critical/Exploited=true, got severity=%q exploited=%v", f.Severity, f.Exploited)
+	}
+}
+
+func TestTest_SmartyStaysAtSSTIWhenNotAggressive(t *testing.T) {
+	// Same fully-RCE-capable Smarty engine, but aggressive=false -- the
+	// Smarty gadgets must never be tried, proving aggressive=false is a
+	// no-op (identical to today: confirmed SSTI, verify manually).
+	srv := newFakeSmartyTarget(t, true)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	f := findings[0]
+	if f.Severity != SeverityHigh || !strings.Contains(f.Title, "Server-Side Template Injection (SSTI) confirmed") {
+		t.Errorf("expected plain High SSTI (no RCE) with aggressive=false, got severity=%q title=%q", f.Severity, f.Title)
+	}
+}
+
+func TestTest_SmartyReflectingGadgetStaysAtSSTIEvenWhenAggressive(t *testing.T) {
+	// Confirms SSTI (evaluates math) but only REFLECTS the RCE gadget
+	// verbatim -- a sandboxed/non-Smarty-under-the-hood engine. Even with
+	// aggressive=true this must stay at plain SSTI: the computed product
+	// never appears, only the operands inside the reflected payload.
+	srv := newFakeSmartyTarget(t, false)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", true, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	if findings[0].Severity != SeverityHigh {
+		t.Errorf("expected High (reflection must not be mistaken for RCE), got %q", findings[0].Severity)
+	}
+}
+
+// velocityMathRe matches only the Velocity "#set(...)" plain family shape.
+var velocityMathRe = regexp.MustCompile(`#set\(\$\w+=(\d+)\*(\d+)\)\$\w+`)
+
+// velocityExecMarkerRe recognizes this package's Velocity RCE gadgets,
+// which spawn the real echo binary (no shell -- Runtime.exec) on a plain
+// random marker and read its stdout back. The fixture emits ONLY that
+// marker (the echoed stdout), never the reflected payload, so
+// commandActuallyRan's reflection-stripping confirms genuine execution.
+var velocityExecMarkerRe = regexp.MustCompile(`exec\("echo (BBTOOL-SSTI-RCE-[^"]+)"\)`)
+
+func newFakeVelocityTarget(t *testing.T, executeGadget bool) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		v := r.URL.Query().Get("q")
+		if executeGadget {
+			if m := velocityExecMarkerRe.FindStringSubmatch(v); m != nil {
+				fmt.Fprintf(w, "<html><body>Command output: %s</body></html>", m[1])
+				return
+			}
+		}
+		if m := velocityMathRe.FindStringSubmatch(v); m != nil {
+			a, _ := strconv.Atoi(m[1])
+			b, _ := strconv.Atoi(m[2])
+			fmt.Fprintf(w, "<html><body>Result: %d</body></html>", a*b)
+			return
+		}
+		fmt.Fprintf(w, "<html><body>Result: %s</body></html>", v)
+	}))
+}
+
+func TestTest_AggressiveEscalatesToRCEForVelocity(t *testing.T) {
+	srv := newFakeVelocityTarget(t, true)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", true, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	f := findings[0]
+	if !strings.Contains(f.Title, "Remote code execution via SSTI confirmed") {
+		t.Errorf("expected an RCE-escalated title, got %q", f.Title)
+	}
+	if f.Severity != SeverityCritical || !f.Exploited {
+		t.Errorf("expected Critical/Exploited=true, got severity=%q exploited=%v", f.Severity, f.Exploited)
+	}
+}
+
+func TestTest_VelocityStaysAtSSTIWhenNotAggressive(t *testing.T) {
+	srv := newFakeVelocityTarget(t, true)
+	defer srv.Close()
+
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
+	}
+	if findings[0].Severity != SeverityHigh {
+		t.Errorf("expected plain High SSTI (no RCE) with aggressive=false, got %q", findings[0].Severity)
 	}
 }

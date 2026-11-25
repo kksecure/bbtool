@@ -402,3 +402,14 @@ func TestNormalized_PreservesCookieOnlyBOLARole(t *testing.T) {
 		t.Errorf("cookie-only BOLA role lost its cookie: %+v", out.BOLACredentials)
 	}
 }
+
+// TestNormalized_PreservesEnableLiveBrowser: same direct survival check
+// every bool opt-in gets (see EnableVisibleBrowserDemo's precedent).
+func TestNormalized_PreservesEnableLiveBrowser(t *testing.T) {
+	if !(Scope{RootDomain: "example.com", EnableLiveBrowser: true}.Normalized().EnableLiveBrowser) {
+		t.Error("EnableLiveBrowser = false, want true to survive Normalized()")
+	}
+	if (Scope{RootDomain: "example.com"}.Normalized().EnableLiveBrowser) {
+		t.Error("EnableLiveBrowser = true, want false by default")
+	}
+}

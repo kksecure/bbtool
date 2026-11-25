@@ -78,8 +78,14 @@ func TestTestDangerousSchemeLink_ConfirmsWhenMarkdownRendersRealAnchor(t *testin
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
 	f := findings[0]
-	if !f.Exploited {
-		t.Errorf("expected Exploited=true, got %+v", f)
+	// nil verifier: the surviving javascript: anchor is strong structural
+	// proof (High), but with no browser to simulate a victim click its
+	// execution can never be OBSERVED, so Exploited must stay false.
+	if f.Exploited {
+		t.Errorf("expected Exploited=false without a verifier to simulate a click, got %+v", f)
+	}
+	if f.Severity != SeverityHigh {
+		t.Errorf("severity = %q, want %q", f.Severity, SeverityHigh)
 	}
 	if !strings.Contains(f.Title, "unrestricted link URI scheme") {
 		t.Errorf("unexpected title: %q", f.Title)
@@ -89,17 +95,14 @@ func TestTestDangerousSchemeLink_ConfirmsWhenMarkdownRendersRealAnchor(t *testin
 	}
 }
 
-// TestTestDangerousSchemeLink_CapturesScreenshotEvenThoughUnverifiable
-// locks in this project's own mandatory-screenshot policy for the one
-// class of finding with no execution-verification mechanism at all: a
-// javascript:-scheme anchor only ever fires on a real user CLICK, never
-// automatically on page load (see deriveExecPayload's own doc comment),
-// so severity/exploited stay at their original SeverityHigh/
-// Exploited:true with no ConfirmGET-style flag check ever attempted --
-// but a plain screenshot (no flag to check) must still be captured as
-// visible proof, same as every other Exploited:true finding this
-// project reports.
-func TestTestDangerousSchemeLink_CapturesScreenshotEvenThoughUnverifiable(t *testing.T) {
+// TestTestDangerousSchemeLink_RealClickExecutionIsConfirmed locks in the
+// click-execution path end to end: with a real verifier, the stored
+// javascript: anchor (href = "javascript:" + ExecutionScriptJS(marker))
+// is re-opened and a simulated real victim click fires its flag, so the
+// finding is upgraded to Critical/Exploited:true with a real screenshot
+// of the executed page -- this project's mandatory-screenshot policy for
+// every confirmed finding.
+func TestTestDangerousSchemeLink_RealClickExecutionIsConfirmed(t *testing.T) {
 	srv := newFakeMarkdownGuestbook(t, true)
 	defer srv.Close()
 	verifier := verifierOrSkip(t)
@@ -108,8 +111,12 @@ func TestTestDangerousSchemeLink_CapturesScreenshotEvenThoughUnverifiable(t *tes
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
-	if len(findings[0].Screenshot) == 0 {
-		t.Error("expected a non-empty screenshot even though this technique has no execution-verification mechanism")
+	f := findings[0]
+	if !f.Exploited || f.Severity != SeverityCritical {
+		t.Errorf("expected Critical/Exploited:true once a simulated click confirmed execution, got %q/%v", f.Severity, f.Exploited)
+	}
+	if len(f.Screenshot) == 0 {
+		t.Error("expected a non-empty screenshot for the click-confirmed, Exploited:true finding")
 	}
 }
 
@@ -198,8 +205,10 @@ func TestTestDangerousSchemeLink_ConfirmsBareValuePlacedDirectlyIntoHref(t *test
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
 	f := findings[0]
-	if !f.Exploited {
-		t.Errorf("expected Exploited=true, got %+v", f)
+	// nil verifier: structural proof (High), execution not observed, so
+	// Exploited stays false.
+	if f.Exploited {
+		t.Errorf("expected Exploited=false without a verifier to simulate a click, got %+v", f)
 	}
 	if f.Severity != SeverityHigh {
 		t.Errorf("severity = %q, want %q", f.Severity, SeverityHigh)

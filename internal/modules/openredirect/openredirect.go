@@ -42,6 +42,7 @@ import (
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -107,7 +108,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		// Stop at the very first redirect response -- this package only
 		// needs to inspect it, never actually go anywhere.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

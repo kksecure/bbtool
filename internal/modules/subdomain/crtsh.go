@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 type crtshEntry struct {
@@ -45,7 +46,7 @@ func queryCrtSh(ctx context.Context, domain string, add func(host string)) error
 
 	transport := &http.Transport{ResponseHeaderTimeout: 20 * time.Second}
 	httpproxy.Apply(qCtx, transport)
-	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 
 	resp, err := client.Do(req)
 	if err != nil {

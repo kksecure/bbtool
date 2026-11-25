@@ -458,6 +458,77 @@ func TestVerifyFindings_CapturesRawRequestAndConfirmsRealBackup(t *testing.T) {
 	}
 }
 
+// TestVerifyFindings_StaleConfigBackupDowngraded locks in the FP fix: a
+// config-backup/db-export finding wpscan reported whose re-fetch is now a
+// 404 (or a redirect away, or a block page) must be downgraded from High
+// to Info and retitled, instead of persisting at High on a file that is
+// no longer served. A live secret-shaped backup still at its URL stays
+// High+Exploited, and a non-exposure finding (CVE/recon) that 404s is left
+// untouched -- there's nothing to re-verify for those by fetching a URL.
+func TestVerifyFindings_StaleConfigBackupDowngraded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wp-config.php.bak":
+			// Still genuinely exposed -- real secret content.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("define('DB_PASSWORD', 'Sup3rSecret!');\n"))
+		case "/gone.sql":
+			w.WriteHeader(http.StatusNotFound)
+		case "/redirected-config.bak":
+			http.Redirect(w, r, "/login", http.StatusFound)
+		case "/login":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<html><body>Please log in</body></html>"))
+		case "/old-plugin/":
+			// A CVE/recon-class finding whose location now 404s -- must NOT
+			// be touched by the exposure-downgrade path.
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	findings := []Finding{
+		{Title: titleConfigBackup, Severity: SeverityHigh, URL: srv.URL + "/wp-config.php.bak"},
+		{Title: titleDBExport, Severity: SeverityHigh, URL: srv.URL + "/gone.sql"},
+		{Title: titleConfigBackup, Severity: SeverityHigh, URL: srv.URL + "/redirected-config.bak"},
+		{Title: "Some Plugin <= 1.0.0 - XSS", Severity: SeverityHigh, URL: srv.URL + "/old-plugin/"},
+	}
+
+	out := VerifyFindings(context.Background(), findings)
+	live, goneDB, redirected, cve := out[0], out[1], out[2], out[3]
+
+	if !live.Exploited || live.Severity != SeverityHigh {
+		t.Errorf("live backup should stay High+Exploited, got severity=%q exploited=%v", live.Severity, live.Exploited)
+	}
+	if strings.Contains(live.Title, "stale") {
+		t.Errorf("live backup should not be retitled stale, got %q", live.Title)
+	}
+
+	if goneDB.Severity != SeverityInfo {
+		t.Errorf("404 db-export severity = %q, want downgraded to %q", goneDB.Severity, SeverityInfo)
+	}
+	if !strings.Contains(goneDB.Title, "stale") {
+		t.Errorf("404 db-export title = %q, want it marked stale", goneDB.Title)
+	}
+	if goneDB.Exploited {
+		t.Error("404 db-export must not be marked Exploited")
+	}
+
+	if redirected.Severity != SeverityInfo {
+		t.Errorf("redirected-away config-backup severity = %q, want downgraded to %q", redirected.Severity, SeverityInfo)
+	}
+	if !strings.Contains(redirected.Title, "stale") {
+		t.Errorf("redirected-away config-backup title = %q, want it marked stale", redirected.Title)
+	}
+
+	if cve.Severity != SeverityHigh {
+		t.Errorf("a non-exposure (CVE) finding that 404s must be left untouched, got severity %q", cve.Severity)
+	}
+	if strings.Contains(cve.Title, "stale") {
+		t.Errorf("CVE finding should not be retitled stale, got %q", cve.Title)
+	}
+}
+
 // TestVerifyFindings_DedupesSharedURLs proves a URL shared by many
 // findings (a plugin's own directory, matched by several different
 // CVEs) is only ever fetched once, not once per finding.

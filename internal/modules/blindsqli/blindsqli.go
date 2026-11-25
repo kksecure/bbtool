@@ -54,6 +54,8 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/oracle"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -288,7 +290,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -946,6 +948,9 @@ func testInjectionPoint(ctx context.Context, f fetcher, original, label, finding
 		if oracleSampleIsWAFNoise(baseBody, trueBody, falseBody) {
 			continue // the "distinct" side is a WAF/edge block page, not real content -- see oracleSampleIsWAFNoise's own doc comment
 		}
+		if oracle.AnyThrottled(oracle.Sample{Status: baseStatus, Body: baseBody}, oracle.Sample{Status: trueStatus, Body: trueBody}, oracle.Sample{Status: falseStatus, Body: falseBody}) {
+			continue // rate-limited/overloaded response -- never evidence of a split (see internal/oracle)
+		}
 		trueMatchesBase := trueStatus == baseStatus && closeEnough(len(trueBody), len(baseBody))
 		falseMatchesBase := falseStatus == baseStatus && closeEnough(len(falseBody), len(baseBody))
 		falseMatchesTrue := falseStatus == trueStatus && closeEnough(len(falseBody), len(trueBody))
@@ -996,11 +1001,37 @@ func testInjectionPoint(ctx context.Context, f fetcher, original, label, finding
 		if oracleSampleIsWAFNoise(freshBaseBody, trueBody2, falseBody2) {
 			continue // see oracleSampleIsWAFNoise's own doc comment
 		}
+		if oracle.AnyThrottled(oracle.Sample{Status: freshBaseStatus, Body: freshBaseBody}, oracle.Sample{Status: trueStatus2, Body: trueBody2}, oracle.Sample{Status: falseStatus2, Body: falseBody2}) {
+			continue // rate-limited/overloaded response -- never evidence of a split (see internal/oracle)
+		}
 		trueMatchesBase2 := trueStatus2 == freshBaseStatus && closeEnough(len(trueBody2), len(freshBaseBody))
 		falseMatchesBase2 := falseStatus2 == freshBaseStatus && closeEnough(len(falseBody2), len(freshBaseBody))
 		falseMatchesTrue2 := falseStatus2 == trueStatus2 && closeEnough(len(falseBody2), len(trueBody2))
 		if !oracleSplitConfirmed(sc, trueMatchesBase2, falseMatchesBase2, falseMatchesTrue2) {
 			continue // didn't reproduce -- treat the first round as a fluke, not a confirmed oracle
+		}
+
+		// Third gate -- a jitter-hostile stability/determinism check.
+		// Two rounds can BOTH be fooled by a short-lived transient (an
+		// edge 429/5xx burst, a response-size blip on a fire-and-forget
+		// analytics beacon) that happens to persist across both of them
+		// and look like a reproduced split. Found live
+		// (asm.goallsecure.com/__l5e/trackevents, 2026-11-19): a
+		// telemetry ingest endpoint that only validates its own JSON
+		// envelope and 400s every payload IDENTICALLY was reported as
+		// TWO confirmed boolean-blind injections (one even "extracting"
+		// the garbage banner "9;:ft1,") purely from a transient size
+		// wobble that reproduced twice. A real SQL oracle is
+		// deterministic: the SAME condition returns the SAME answer every
+		// time. Re-sample baseline/TRUE/FALSE several more times and
+		// require the clean split -- against a FRESHLY re-sampled baseline
+		// each round, so a drifting endpoint is caught here too -- to hold
+		// on EVERY sample. A single flip means the "oracle" is response
+		// noise, not the database. Only paid on a candidate that already
+		// passed two rounds, so it costs nothing on the overwhelmingly
+		// common no-injection path.
+		if !oracleStable(ctx, f, sc, original, truePayload, falsePayload, baseStatus, baseBody) {
+			continue
 		}
 
 		// Confirmed: build a reusable oracle for this context. matchesBase
@@ -1105,17 +1136,62 @@ func testInjectionPoint(ctx context.Context, f fetcher, original, label, finding
 	return testObfuscatedFallback(ctx, f, original, label, findingURL, onAttempt)
 }
 
-// looksLikeVersionBanner is a loose sanity check on extracted output --
-// a real database version string always contains at least one digit
-// (MySQL "8.0.35", PostgreSQL "PostgreSQL 15.2 on...", SQLite
-// "3.42.0", etc.) and is never implausibly short. This can't validate
-// that the bytes are CORRECT, only that they're plausible enough not to
-// be silent noise from an inconsistent/flaky oracle.
+// oracleStabilityRounds is how many extra, independent baseline/TRUE/
+// FALSE samples a boolean-blind oracle must survive -- each one re-
+// confirming the exact same clean split -- AFTER the two reproduction
+// rounds, before it's trusted. Set so that a candidate which reached
+// this point has shown a deterministic split across 5 independent
+// rounds (15 interleaved samples) total; a flaky/noisy endpoint has to
+// win that coin-flip every single time or it's rejected.
+const oracleStabilityRounds = oracle.StabilityRounds
+
+// oracleStable re-samples the baseline/TRUE/FALSE triple
+// oracleStabilityRounds more times and reports whether the clean split
+// for sc held on EVERY sample. Each round re-samples its OWN baseline
+// (compared back to the original baseStatus/baseBody) so a drifting
+// endpoint fails here, and runs the same WAF-noise guard the earlier
+// rounds do. Any error, any baseline drift, any WAF block page, or any
+// single round where the split fails to reproduce means the oracle is
+// not deterministic -- i.e. it's response noise, not the database -- and
+// the whole candidate is rejected. See testInjectionPoint's own call
+// site for the live asm.goallsecure.com FP that motivated this gate.
+func oracleStable(ctx context.Context, f fetcher, sc sqlContext, original, truePayload, falsePayload string, baseStatus int, baseBody string) bool {
+	fetch := func(ctx context.Context, payload string) (oracle.Sample, error) {
+		st, body, _, err := f(ctx, payload)
+		return oracle.Sample{Status: st, Body: body}, err
+	}
+	same := func(a, b oracle.Sample) bool { return a.Status == b.Status && closeEnough(len(a.Body), len(b.Body)) }
+	split := func(b, t, fs oracle.Sample) bool {
+		if oracleSampleIsWAFNoise(b.Body, t.Body, fs.Body) {
+			return false
+		}
+		return oracleSplitConfirmed(sc, same(t, b), same(fs, b), same(fs, t))
+	}
+	ok, _ := oracle.Reproduces(ctx, oracleStabilityRounds, fetch, original, truePayload, falsePayload,
+		oracle.Sample{Status: baseStatus, Body: baseBody}, same, split)
+	return ok
+}
+
+// versionBannerRe matches the dotted numeric version every supported
+// database engine's version banner carries -- MySQL "8.0.35", MariaDB
+// "10.6.12-MariaDB", PostgreSQL "15.2", SQLite "3.42.0", MSSQL
+// "...15.0.2000.5". Required (not merely "contains a digit") so a flaky
+// oracle's binary-search garbage can't masquerade as extracted data.
+var versionBannerRe = regexp.MustCompile(`[0-9]+\.[0-9]+`)
+
+// looksLikeVersionBanner is a sanity check on extracted output. A real
+// database version string ALWAYS contains a dotted numeric version
+// (see versionBannerRe) and is never implausibly short. This can't
+// validate that the bytes are CORRECT, only that they're plausible
+// enough not to be silent noise from an inconsistent/flaky oracle --
+// merely "contains a digit" let garbage like "9;:ft1," through
+// (asm.goallsecure.com, 2026-11-19), so a bare dotted-number is now
+// required.
 func looksLikeVersionBanner(s string) bool {
 	if len(s) < 3 {
 		return false
 	}
-	return strings.ContainsAny(s, "0123456789")
+	return versionBannerRe.MatchString(s)
 }
 
 // extractVersionBanner figures out which supported dialect's version

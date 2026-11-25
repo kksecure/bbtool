@@ -42,6 +42,7 @@ import (
 	"crypto/tls"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -50,6 +51,7 @@ import (
 
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -233,9 +235,18 @@ func FindNumericFields(form htmlform.Form) []htmlform.Input {
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
+	// A fresh, empty cookie jar: for a single-request check (the whole
+	// non-aggressive path) this has no observable effect, but it lets the
+	// aggressive checkout-completion path carry any session cookie the
+	// review step set forward to the complete-order step the same way a
+	// real browser would. TestStepSkip deliberately uses its own fresh
+	// newClient per call, so each still gets an empty jar, matching its
+	// "brand-new, unauthenticated session" contract.
+	jar, _ := cookiejar.New(nil)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Jar:       jar,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -283,7 +294,18 @@ func submitForm(ctx context.Context, client *http.Client, actionURL, method stri
 // request itself succeeded); a "possibly accepted" low-severity result
 // when the response looks successful with no rejection wording but the
 // value isn't reflected; and an info-level "rejected" result otherwise.
-func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.Form, onAttempt func(string)) []Finding {
+//
+// aggressive gates the opt-in checkout-completion proof (scan.go wires
+// it to scope.EnableAggressiveExploit). When false this function behaves
+// exactly as it always did -- a reflected-at-review value stays a Medium
+// Exploited:false finding. When true, after a tampered value is
+// reflected at a review step, it additionally attempts to COMPLETE the
+// checkout, but ONLY in cases that provably move no real money (a total
+// <= 0, or an order created in a pending/unpaid state before any real
+// payment step), and upgrades to an Exploited:true finding ONLY on a
+// genuine order-created/success response carrying the tampered total --
+// see checkout.go for the full safe-vs-real-payment reasoning.
+func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.Form, aggressive bool, onAttempt func(string)) []Finding {
 	actionURL, err := form.ResolveAction(pageURL)
 	if err != nil {
 		actionURL = pageURL
@@ -315,6 +337,12 @@ func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.For
 	}
 
 	var out []Finding
+	// completionAttempts/completionSucceeded bound the aggressive-only
+	// checkout-completion path: each completion is a real (free/unpaid)
+	// state-changing write, so we make at most maxCompletionAttempts and
+	// stop entirely once one succeeds.
+	completionAttempts := 0
+	completionSucceeded := false
 	for _, field := range fields {
 		for _, tv := range tamperValues {
 			if onAttempt != nil {
@@ -333,6 +361,20 @@ func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.For
 			evidence := field.Name + "=" + tv
 			switch {
 			case status >= 200 && status < 400 && valueAppearsBoundToField(body, field.Name, tv) && !rejectionWordRe.MatchString(body):
+				// Aggressive-only: the tampered value was reflected at a
+				// review step -- try to turn that into genuine proof by
+				// completing the checkout, but only in cases that provably
+				// move no real money (see checkout.go). On success this
+				// replaces the reflected-at-review Medium finding below with
+				// an Exploited:true one for this attempt.
+				if aggressive && !completionSucceeded && completionAttempts < maxCompletionAttempts {
+					completionAttempts++
+					if f, ok := attemptCheckoutCompletion(ctx, client, actionURL, body, form.Method, field.Name, tv, onAttempt); ok {
+						out = append(out, *f)
+						completionSucceeded = true
+						continue
+					}
+				}
 				out = append(out, Finding{
 					Title: "Numeric field accepts an invalid value: " + field.Name,
 					// Exploited deliberately false -- the description
@@ -350,23 +392,19 @@ func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.For
 						"invalid " + field.Name + ". Verify manually whether this actually affects a real transaction/order.",
 					Evidence: evidence, URL: actionURL, RawRequest: raw,
 				})
-			case status >= 200 && status < 400 && !rejectionWordRe.MatchString(body):
-				out = append(out, Finding{
-					Title:    "Numeric field may accept an invalid value: " + field.Name,
-					Severity: SeverityLow,
-					Description: "Submitting " + evidence + " to " + actionURL + " (status " + strconv.Itoa(status) + ") did not show an " +
-						"explicit rejection, but the tampered value also wasn't reflected back, so this couldn't be confirmed either way -- " +
-						"verify manually.",
-					Evidence: evidence, URL: actionURL, RawRequest: raw,
-				})
 			default:
-				// No Finding here, deliberately: a form with 5 numeric
-				// fields x 10 tamper values would otherwise persist up to
-				// 50 "rejected" Info rows per form -- the same "attempted,
-				// not confirmed" noise class the 403/401-bypass listing
-				// rule exists to avoid elsewhere. onAttempt above already
-				// carries this to the live log; nothing further is
-				// actionable from a plain rejection.
+				// No Finding here, deliberately. This covers BOTH a plain
+				// rejection AND a 2xx-with-no-rejection-wording where the
+				// tampered value was NOT reflected back: neither is proof
+				// the invalid value was accepted. The old "may accept an
+				// invalid value" Low fired on that bare 2xx + no-rejection
+				// signal, which is a known false positive (most backends
+				// return a generic 200 without echoing or validating the
+				// value until a later step). A form with 5 numeric fields x
+				// 10 tamper values would otherwise persist dozens of
+				// unconfirmed rows per form. Only the reflected-at-review
+				// case above (value provably bound to the field) is kept.
+				// onAttempt already carries the attempt to the live log.
 			}
 		}
 	}
@@ -380,18 +418,42 @@ func TestNumericTampering(ctx context.Context, pageURL string, form htmlform.For
 // tampered value, simply absent -- since some validation only runs
 // when the parameter is found in the request at all (HackerOne
 // #614523, Eternal: manipulating the order amount by removing the
-// cancellation-amount parameter rather than changing its value). There
-// is no tampered value to look for reflected back here, so this can
-// only ever reach the same "may accept, unconfirmed" tier
-// TestNumericTampering's ambiguous case does -- never Exploited=true --
-// since a normal-looking response with the field absent isn't, on its
-// own, proof the server silently defaulted it to something exploitable
-// rather than legitimately treating it as optional.
+// cancellation-amount parameter rather than changing its value).
+//
+// A finding is emitted ONLY on an OBSERVED favorable effect, not on the
+// bare "2xx + no rejection word" signal the old code used (which fired on
+// any backend that legitimately treats the field as optional -- a known
+// false positive). The gate compares a baseline response (all fields
+// present) against the omitted one: the field's value must be reflected
+// bound to the field WHEN PRESENT (proving it genuinely influences the
+// response) and must be GONE from the omitted response (proving the
+// server silently used a different, defaulted value rather than requiring
+// it), with both responses accepted (2xx, no rejection wording). Without
+// that measured difference there is nothing to report. Still never
+// Exploited=true: the favorable default's real monetary impact isn't
+// confirmed here.
 func testFieldOmission(ctx context.Context, client *http.Client, actionURL, method string, baseline map[string]string, fields []htmlform.Input, onAttempt func(string)) []Finding {
 	var out []Finding
+
+	// Control response with every field present -- what each omission is
+	// measured against. If the full submission is itself rejected/errored
+	// there is no usable baseline, so nothing can be concluded.
+	baseStatus, baseBody, _, baseErr := submitForm(ctx, client, actionURL, method, baseline)
+	baselineUsable := baseErr == nil && baseStatus >= 200 && baseStatus < 400 && !rejectionWordRe.MatchString(baseBody)
+
 	for _, field := range fields {
 		if onAttempt != nil {
 			onAttempt("trying to omit " + field.Name + " entirely against " + actionURL)
+		}
+		if !baselineUsable {
+			continue
+		}
+		baseVal := baseline[field.Name]
+		// The field must provably influence the response when present (its
+		// value echoed back bound to the field). A field the response never
+		// reflects offers no measurable omission effect to observe.
+		if !valueAppearsBoundToField(baseBody, field.Name, baseVal) {
+			continue
 		}
 		attempt := map[string]string{}
 		for k, v := range baseline {
@@ -404,24 +466,28 @@ func testFieldOmission(ctx context.Context, client *http.Client, actionURL, meth
 		if err != nil {
 			continue
 		}
-		evidence := field.Name + " omitted entirely"
-		if status >= 200 && status < 400 && !rejectionWordRe.MatchString(body) {
+		// Observed favorable effect: the omission was accepted (2xx, no
+		// rejection) AND the field's own value -- present in the baseline
+		// response -- is gone from this one, i.e. the server silently used
+		// a different (defaulted) value instead of requiring and validating
+		// it. A plain rejection, or a 2xx where the field's value is
+		// unchanged/reflected either way, produces no finding (deliberately
+		// -- that is the old false-positive signal and the per-field noise
+		// class TestNumericTampering's own loop was already fixed for).
+		if status >= 200 && status < 400 && !rejectionWordRe.MatchString(body) &&
+			!valueAppearsBoundToField(body, field.Name, baseVal) {
+			evidence := field.Name + " omitted entirely; value " + baseVal + " reflected when present, gone when omitted"
 			out = append(out, Finding{
 				Title:    "Numeric field silently ignored when omitted: " + field.Name,
 				Severity: SeverityLow,
 				Description: "Submitting the form to " + actionURL + " with the " + field.Name + " parameter removed entirely (status " +
-					strconv.Itoa(status) + ") produced a response with no rejection wording, rather than a \"missing required field\" " +
-					"error -- verify manually whether the server silently defaults this to 0/free when it's absent, rather than requiring " +
-					"and validating it the way it does when a value is actually present.",
+					strconv.Itoa(status) + ") was accepted with no rejection wording, and the value this field carried when present (" + baseVal +
+					") no longer appears in the response -- so the server silently used a different default instead of requiring and validating " +
+					"it the way it does when a value is actually present (HackerOne #614523). Verify manually whether that default (e.g. 0/free) " +
+					"is favorable to an attacker.",
 				Evidence: evidence, URL: actionURL, RawRequest: raw,
 			})
 		}
-		// No Finding here, deliberately: a form with 5 numeric fields would
-		// otherwise persist up to 5 "rejected" Info rows per form -- the
-		// same "attempted, not confirmed" noise class TestNumericTampering's
-		// own tamper-value loop above was already fixed for. onAttempt
-		// above already carries this to the live log; nothing further is
-		// actionable from a plain rejection.
 	}
 	return out
 }
@@ -478,16 +544,26 @@ func DetectWorkflowSteps(pageURLs []string) []string {
 // back to an earlier point in the flow.
 var loginPageMarkerRe = regexp.MustCompile(`(?i)type="password"|log ?in|sign ?in|session (?:expired|timed out)|start (?:over|from)|please complete`)
 
+// workflowStateMarkerRe matches wording that only a later workflow step
+// which actually EXPOSES state built up by earlier steps would carry: an
+// order/cart summary, a running total, a confirmation/review of entered
+// shipping/payment/booking details. Reaching such a page directly from a
+// fresh unauthenticated session is real evidence the step-completion
+// order isn't enforced. A generic step-shaped page with none of this
+// (a static informational page that merely happens to sit at /step-3)
+// reaching 200 directly is NOT, on its own, an enforcement gap -- it is
+// the old false-positive signal and is no longer reported.
+var workflowStateMarkerRe = regexp.MustCompile(`(?i)your (order|cart|purchase|booking|reservation)|order (summary|total|confirmation|details)|cart (total|summary|contents)|sub-?total|shipping address|billing address|payment (method|details)|review your|confirm your|items? in your (cart|order)`)
+
 // TestStepSkip fetches stepURL with a fresh, entirely unauthenticated
 // client (its own empty cookie jar) -- deliberately not reusing
 // whatever session the crawl already built up, since that session may
 // have already legitimately visited the earlier steps, which would
 // make the test meaningless. A fresh session hitting a later step
-// directly and getting back a normal, workflow-shaped 200 (not a
-// redirect, not a login/restart page) is reported as possible evidence
-// of missing step-completion enforcement -- heuristic, since a
-// content-based check can't know what a given step's page is supposed
-// to look like in isolation.
+// directly and getting back a 200 that both looks like a workflow step
+// (not a login/restart page) AND exposes earlier-step state
+// (workflowStateMarkerRe) is reported as possible evidence of missing
+// step-completion enforcement.
 func TestStepSkip(ctx context.Context, stepURL string) []Finding {
 	client := newClient(ctx)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, stepURL, nil)
@@ -508,14 +584,15 @@ func TestStepSkip(ctx context.Context, stepURL string) []Finding {
 	bodyStr := string(body)
 	raw := rawreq.Capture(req)
 
-	if resp.StatusCode == 200 && !loginPageMarkerRe.MatchString(bodyStr) {
+	if resp.StatusCode == 200 && !loginPageMarkerRe.MatchString(bodyStr) && workflowStateMarkerRe.MatchString(bodyStr) {
 		return []Finding{{
 			Title:    "Possible workflow step-skip: " + stepURL,
 			Severity: SeverityLow,
 			Description: "Fetching " + stepURL + " directly with a brand-new, unauthenticated session (never having visited any earlier " +
-				"step of this workflow) returned a normal 200 response with no sign of a login page or a redirect back to an earlier step. " +
-				"This may mean the step-completion order isn't enforced server-side -- verify manually, since this check can't tell a " +
-				"legitimately step-agnostic page from a real enforcement gap.",
+				"step of this workflow) returned a 200 that is not a login/restart page AND exposes state that should only exist after " +
+				"earlier steps were completed (an order/cart summary, a running total, or a review of entered shipping/payment details). " +
+				"This suggests the step-completion order isn't enforced server-side -- verify manually that the exposed state is genuinely " +
+				"tied to an earlier step rather than static page content.",
 			URL: stepURL, RawRequest: raw,
 		}}
 	}

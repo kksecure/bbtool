@@ -33,11 +33,14 @@ func TestOwnerOnlyPages_QueryStringMattersNotJustPath(t *testing.T) {
 	}
 }
 
-// TestTestCrossAccess_VulnerableServerFlagged simulates a real BOLA
-// bug: /invoice?id=1 belongs to the "owner" role, but the server never
-// checks who's asking -- any authenticated session (including
-// "tester"'s) gets the real invoice back.
-func TestTestCrossAccess_VulnerableServerFlagged(t *testing.T) {
+// TestTestCrossAccess_CoverageOnlySignalNotFlagged is the FP-kill: the
+// owner-only page is fetchable by the tester with a non-not-found 2xx, but
+// it carries NO foreign-identifying data (no email absent from the
+// tester's own page) -- the signal is purely "present in the owner's crawl,
+// not the tester's," which crawl nondeterminism alone can produce. The old
+// coverage-only Medium finding was removed; this must now produce zero
+// findings. Only the confirmed foreign-PII leak (next test) is reported.
+func TestTestCrossAccess_CoverageOnlySignalNotFlagged(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/invoice", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("id") == "1" {
@@ -56,27 +59,74 @@ func TestTestCrossAccess_VulnerableServerFlagged(t *testing.T) {
 	findings := TestCrossAccess(context.Background(), testerClient, srv.URL, srv.URL+"/dashboard", "owner", "tester",
 		[]string{srv.URL + "/invoice?id=1"}, nil)
 
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding for a coverage-only signal with no leaked foreign PII, got %d: %+v", len(findings), findings)
+	}
+}
+
+// TestTestCrossAccess_ForeignEmailConfirmsExploited: the owner-only page
+// returned to the tester's session contains another user's email that is
+// absent from the tester's own baseline page -- real foreign-identifying
+// data, so the content-ownership proof upgrades the finding to
+// High/Exploited:true.
+func TestTestCrossAccess_ForeignEmailConfirmsExploited(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/invoice", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") == "1" {
+			w.Write([]byte("Invoice #1 -- Owner: Alice <alice@victim-corp.com> -- Amount: $4,200.00"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("Tester's own dashboard -- signed in as bob@tester.example"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	findings := TestCrossAccess(context.Background(), srv.Client(), srv.URL, srv.URL+"/dashboard", "owner", "tester",
+		[]string{srv.URL + "/invoice?id=1"}, nil)
+
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
-	// Exploited is deliberately false: content ownership isn't verified
-	// here, only that the page wasn't rejected like a nonexistent one --
-	// the finding's own title/description already say "possible"/"verify
-	// manually."
-	if findings[0].Exploited {
-		t.Errorf("expected the cross-access finding to be Exploited=false, got: %+v", findings[0])
+	if !findings[0].Exploited {
+		t.Errorf("expected Exploited=true when a foreign email is leaked, got: %+v", findings[0])
 	}
-	// Medium, not High: the whole signal is "not in tester's own crawl",
-	// which crawl-coverage incompleteness alone can produce -- see this
-	// finding's own Severity doc comment.
-	if findings[0].Severity != SeverityMedium {
-		t.Errorf("severity = %q, want medium", findings[0].Severity)
+	if findings[0].Severity != SeverityHigh {
+		t.Errorf("severity = %q, want high", findings[0].Severity)
 	}
-	if !strings.Contains(findings[0].Description, "crawl coverage") {
-		t.Errorf("expected description to carry the crawl-coverage caveat, got: %q", findings[0].Description)
+	if !strings.Contains(findings[0].Description, "alice@victim-corp.com") {
+		t.Errorf("expected the leaked foreign email in the description, got: %q", findings[0].Description)
 	}
-	if findings[0].RawRequest == "" {
-		t.Error("expected a captured raw request")
+}
+
+// TestTestCrossAccess_SitewideEmailNotFlagged: the only email on the
+// owner-only page is a sitewide support address that ALSO appears on the
+// tester's own baseline page -- the baseline exclusion rules it out, so
+// there is no leaked foreign PII. With the coverage-only Medium fallback
+// removed, this must now produce zero findings (no same-account/footer FP,
+// and no coverage-only noise).
+func TestTestCrossAccess_SitewideEmailNotFlagged(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/invoice", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") == "1" {
+			w.Write([]byte("Invoice #1 -- questions? contact support@site.com -- line items follow in detail"))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("Tester's own dashboard -- need help? support@site.com -- nothing special here"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	findings := TestCrossAccess(context.Background(), srv.Client(), srv.URL, srv.URL+"/dashboard", "owner", "tester",
+		[]string{srv.URL + "/invoice?id=1"}, nil)
+
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding when the only email is a sitewide constant (no leaked foreign PII), got %d: %+v", len(findings), findings)
 	}
 }
 

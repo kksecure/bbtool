@@ -127,7 +127,7 @@ func TestWatchForExpiredSession_DetectsPausesAndResumesOnFreshCookie(t *testing.
 		// still blocked, as expected
 	}
 
-	if err := o.SubmitSessionCookie(scanID, host, "session=fresh123"); err != nil {
+	if err := o.SubmitSessionCookie(scanID, host, "", "session=fresh123"); err != nil {
 		t.Fatalf("SubmitSessionCookie: %v", err)
 	}
 
@@ -329,10 +329,10 @@ func TestSubmitSessionCookie_ClearsGaveUp(t *testing.T) {
 	w.gaveUp = true
 	w.resolve = make(chan struct{})
 	o.sessionWatchesMu.Lock()
-	o.sessionWatches[scanID+"|"+host] = w
+	o.sessionWatches[watchKey(scanID, host, "")] = w
 	o.sessionWatchesMu.Unlock()
 
-	if err := o.SubmitSessionCookie(scanID, host, "session=fresh123"); err != nil {
+	if err := o.SubmitSessionCookie(scanID, host, "", "session=fresh123"); err != nil {
 		t.Fatalf("SubmitSessionCookie returned error: %v", err)
 	}
 	w.mu.Lock()
@@ -349,8 +349,63 @@ func TestSubmitSessionCookie_ClearsGaveUp(t *testing.T) {
 // cleanly rather than panicking or silently no-op-ing.
 func TestSubmitSessionCookie_UnknownHostReturnsError(t *testing.T) {
 	o, scanID := newSessionCookieTestOrchestrator(t)
-	if err := o.SubmitSessionCookie(scanID, "never-watched.example.com", "session=abc"); err == nil {
+	if err := o.SubmitSessionCookie(scanID, "never-watched.example.com", "", "session=abc"); err == nil {
 		t.Error("expected an error for a host with no registered session watch")
+	}
+}
+
+// TestSubmitSessionCookie_RoleKeyedWatches proves two BOLA roles on the
+// SAME host keep independent watches, and a fresh cookie submitted for
+// one role resolves exactly that role's watch -- not the other's, and
+// not a host-only lookup.
+func TestSubmitSessionCookie_RoleKeyedWatches(t *testing.T) {
+	o, scanID := newSessionCookieTestOrchestrator(t)
+	host := "app.example.com"
+	mk := func() *sessionWatch {
+		c := authcrawl.HTTPClient(context.Background(), nil, "http://example.invalid", "")
+		return &sessionWatch{client: c, baseURL: "http://example.invalid", resolve: make(chan struct{})}
+	}
+	pr, citizen := mk(), mk()
+	pr.role, citizen.role = "PR", "citizen"
+	o.sessionWatchesMu.Lock()
+	o.sessionWatches[watchKey(scanID, host, "PR")] = pr
+	o.sessionWatches[watchKey(scanID, host, "citizen")] = citizen
+	o.sessionWatchesMu.Unlock()
+
+	// A host-only submit (role "") must NOT match either role's watch.
+	if err := o.SubmitSessionCookie(scanID, host, "", "session=x"); err == nil {
+		t.Error("expected role-less submit to miss both role-keyed watches")
+	}
+	// Submitting for "PR" resolves PR's watch and leaves citizen's alone.
+	pr.waiting, citizen.waiting = true, true
+	if err := o.SubmitSessionCookie(scanID, host, "PR", "session=prfresh"); err != nil {
+		t.Fatalf("submit for PR role: %v", err)
+	}
+	pr.mu.Lock()
+	prWaiting := pr.waiting
+	pr.mu.Unlock()
+	citizen.mu.Lock()
+	citizenWaiting := citizen.waiting
+	citizen.mu.Unlock()
+	if prWaiting {
+		t.Error("PR watch should have been resolved (waiting=false) after its cookie was submitted")
+	}
+	if !citizenWaiting {
+		t.Error("citizen watch must be untouched when a PR cookie is submitted")
+	}
+}
+
+// TestSubmitSessionCookie_FinishedScanClearerError proves that once a
+// scan is no longer running (its watches already cleared), answering a
+// stale popup returns the specific "scan already finished" error rather
+// than the ambiguous "no session tracked" one.
+func TestSubmitSessionCookie_FinishedScanClearerError(t *testing.T) {
+	o, scanID := newSessionCookieTestOrchestrator(t)
+	// No watch registered and the scan is not in o.cancels -> treated as
+	// finished.
+	err := o.SubmitSessionCookie(scanID, "app.example.com", "", "session=x")
+	if err != errScanNotRunning {
+		t.Fatalf("expected errScanNotRunning for a finished scan, got: %v", err)
 	}
 }
 
@@ -362,7 +417,7 @@ func TestSubmitSessionCookie_NoParseableCookiesReturnsError(t *testing.T) {
 	client := authcrawl.HTTPClient(context.Background(), nil, "http://example.invalid", "")
 	o.watchForExpiredSession(context.Background(), scanID, nil, "example.com", "http://example.invalid", client)
 
-	if err := o.SubmitSessionCookie(scanID, "example.com", "this is not a cookie"); err == nil {
+	if err := o.SubmitSessionCookie(scanID, "example.com", "", "this is not a cookie"); err == nil {
 		t.Error("expected an error for unparseable cookie text")
 	}
 }

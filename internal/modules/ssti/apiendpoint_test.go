@@ -40,7 +40,7 @@ func TestTestAPIEndpoint_FindsSSTIInJSONBodyField(t *testing.T) {
 	defer srv.Close()
 
 	ep := apischema.Endpoint{Path: "/reports", Method: "POST", BodyFields: []string{"reportName"}}
-	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), srv.URL, ep, nil)
+	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), srv.URL, ep, false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -60,7 +60,7 @@ func TestTestAPIEndpoint_NoFindingAgainstProperlyEscapingJSONEndpoint(t *testing
 	defer srv.Close()
 
 	ep := apischema.Endpoint{Path: "/reports", Method: "POST", BodyFields: []string{"reportName"}}
-	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), srv.URL, ep, nil)
+	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), srv.URL, ep, false, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected no findings against a properly-escaping endpoint, got %+v", findings)
 	}
@@ -68,7 +68,7 @@ func TestTestAPIEndpoint_NoFindingAgainstProperlyEscapingJSONEndpoint(t *testing
 
 func TestTestAPIEndpoint_GETMethodEndpointSkipped(t *testing.T) {
 	ep := apischema.Endpoint{Path: "/", Method: "GET", Params: []apischema.Param{{Name: "q", In: "query"}}}
-	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), "http://example.invalid", ep, nil)
+	findings := TestAPIEndpoint(context.Background(), newClient(context.Background()), "http://example.invalid", ep, false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected GET-method endpoints to be skipped (already covered by Test), got %+v", findings)
 	}

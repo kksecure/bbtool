@@ -38,12 +38,16 @@ package httpproxy
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
+
+	"bbtool/internal/livetap"
 )
 
 var defaultProxyURL *url.URL
@@ -111,6 +115,10 @@ func URL(ctx context.Context) string {
 // builds its own *http.Transport calls this right after constructing
 // it.
 func Apply(ctx context.Context, t *http.Transport) {
+	if tap := tapFrom(ctx); tap != nil {
+		applyTap(tap, resolve(ctx), t)
+		return
+	}
 	if u := resolve(ctx); u != nil {
 		t.Proxy = http.ProxyURL(u)
 	}
@@ -118,11 +126,163 @@ func Apply(ctx context.Context, t *http.Transport) {
 
 // NucleiArgs returns the extra nuclei CLI flags needed to route its own
 // requests through the effective proxy for ctx, or nil if none is set.
+// With the scan's Live Tap active, nuclei goes through the tap (which
+// itself chains to the configured proxy, if any).
 func NucleiArgs(ctx context.Context) []string {
+	if u := toolTapURL(ctx, "nuclei"); u != "" {
+		return []string{"-proxy", u}
+	}
 	if u := resolve(ctx); u != nil {
 		return []string{"-proxy", u.String()}
 	}
 	return nil
+}
+
+// ToolProxyURL returns the proxy an external tool (sqlmap, wpscan)
+// should use for ctx: the scan's Live Tap (a listener dedicated to
+// label, so no credentials are needed) when active, else the
+// configured proxy, else "".
+func ToolProxyURL(ctx context.Context, label string) string {
+	if u := toolTapURL(ctx, label); u != "" {
+		return u
+	}
+	return URL(ctx)
+}
+
+func toolTapURL(ctx context.Context, label string) string {
+	tap := tapFrom(ctx)
+	if !tap.Active() {
+		return ""
+	}
+	u, err := tap.ToolProxyURL(label)
+	if err != nil {
+		return ""
+	}
+	return u.String()
+}
+
+type tapKey struct{}
+
+// WithTap returns ctx carrying the scan's Live Tap: every transport
+// Apply()'d with it (and nuclei/sqlmap/wpscan) records its traffic
+// there for the live UI. Configured/URL deliberately keep describing
+// only the real (BBTOOL_PROXY) proxy -- probe/takeover change their DNS
+// behaviour based on that, and the tap resolves DNS exactly like a
+// direct connection would.
+func WithTap(ctx context.Context, tap *livetap.Tap) context.Context {
+	if tap == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tapKey{}, tap)
+}
+
+func tapFrom(ctx context.Context) *livetap.Tap {
+	if ctx == nil {
+		return nil
+	}
+	t, _ := ctx.Value(tapKey{}).(*livetap.Tap)
+	return t
+}
+
+// tunnelOnlyModules never get their HTTPS decrypted by the tap: they
+// read the real server certificate from the response (resp.TLS) and
+// would otherwise see the tap's own leaf certificate instead.
+var tunnelOnlyModules = map[string]bool{
+	"probe": true,
+}
+
+// applyTap routes t through the Live Tap, decided per request (not at
+// construction) so the tap honours whatever TLS config the transport
+// ends up with, and falls back to the normal proxy (or direct) once
+// the tap has stopped.
+//
+// TLS fidelity: a transport that skips verification is decrypted with
+// the upstream leg skipping too (same as Burp). One that verifies gets
+// the tap CA added to its roots, and the tap then verifies the REAL
+// upstream certificate itself -- an invalid target cert still fails.
+// A transport whose roots the tap can't vouch for (custom RootCAs set
+// by the module) is blind-tunnelled, never decrypted.
+func applyTap(tap *livetap.Tap, fallback *url.URL, t *http.Transport) {
+	pool := tap.RootCAs()
+	if cfg := t.TLSClientConfig; cfg == nil {
+		t.TLSClientConfig = &tls.Config{RootCAs: pool}
+	} else if !cfg.InsecureSkipVerify && cfg.RootCAs == nil {
+		c := cfg.Clone()
+		c.RootCAs = pool
+		t.TLSClientConfig = c
+	}
+	t.Proxy = func(req *http.Request) (*url.URL, error) {
+		if !tap.Active() {
+			return fallback, nil
+		}
+		label := callerModule()
+		mode := livetap.ModeMITM
+		if req.URL.Scheme == "https" {
+			cfg := t.TLSClientConfig
+			switch {
+			case tunnelOnlyModules[label]:
+				mode = livetap.ModeTunnel
+			case cfg != nil && cfg.InsecureSkipVerify:
+				mode = livetap.ModeMITM
+			case cfg != nil && cfg.RootCAs == pool:
+				mode = livetap.ModeVerify
+			default:
+				mode = livetap.ModeTunnel
+			}
+		}
+		return tap.ProxyURL(label, mode), nil
+	}
+}
+
+const (
+	modulePkgPrefix = "bbtool/internal/modules/"
+	scanPkgPrefix   = "bbtool/internal/scan."
+)
+
+// callerModule names the bbtool module that is sending the current
+// request, read from the call stack (Transport.Proxy runs on the
+// goroutine that called Client.Do). The OUTERMOST module frame wins --
+// scan -> storedxss -> (shared helper module) -> Do is storedxss's
+// request. Requests made by the scan orchestrator itself are "scan".
+// No call site has to pass anything, so every module -- including ones
+// added later -- is labelled automatically.
+func callerModule() string {
+	var pcs [64]uintptr
+	n := runtime.Callers(3, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	label := ""
+	sawScan := false
+	for {
+		f, more := frames.Next()
+		if m := moduleOfFunc(f.Function); m != "" {
+			label = m
+		} else if strings.HasPrefix(f.Function, scanPkgPrefix) {
+			sawScan = true
+		}
+		if !more {
+			break
+		}
+	}
+	switch {
+	case label != "":
+		return label
+	case sawScan:
+		return "scan"
+	default:
+		return "other"
+	}
+}
+
+// moduleOfFunc maps "bbtool/internal/modules/ssti.Test.func1" -> "ssti".
+func moduleOfFunc(fn string) string {
+	rest, ok := strings.CutPrefix(fn, modulePkgPrefix)
+	if !ok {
+		return ""
+	}
+	if i := strings.IndexAny(rest, "./"); i > 0 {
+		return rest[:i]
+	}
+	return rest
 }
 
 // CheckReachable reports whether the process-wide default proxy (if

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 const (
@@ -125,7 +126,7 @@ func scalesProportionally(gap1, gap2 time.Duration, ratioMin float64) bool {
 func newTimingClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: timingVerifyRequestTimeout, Transport: transport}
+	return &http.Client{Timeout: timingVerifyRequestTimeout, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // VerifyTimingMatch independently re-verifies a nuclei match whose

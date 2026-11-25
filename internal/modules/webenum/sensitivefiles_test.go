@@ -383,3 +383,29 @@ func TestLaravelFrameworkVersion(t *testing.T) {
 		t.Errorf("malformed: got %q want empty", v)
 	}
 }
+
+// TestIsDotEnvBody locks in the tightened .env validator: a real plain-
+// text .env is accepted, but an HTML/SPA/landing page (the shape a
+// catch-all redirect lands on) is rejected even when it contains a stray
+// "word=" line -- the exact FP that filed two bogus "Exposed .env file"
+// HIGH findings on a live amazon.fr scan.
+func TestIsDotEnvBody(t *testing.T) {
+	realEnv := "APP_ENV=production\nDB_PASSWORD=s3cr3t\nAWS_SECRET_ACCESS_KEY=abcd1234\n"
+	if !isDotEnvBody(realEnv) {
+		t.Error("expected a genuine multi-line KEY=VALUE .env body to be accepted")
+	}
+	// HTML landing page with a stray minified-JS assignment line -> rejected.
+	htmlPage := "<!doctype html><html><head><title>Amazon</title></head><body>\nwindow=foo\n<script>var a=1</script></body></html>"
+	if isDotEnvBody(htmlPage) {
+		t.Error("expected an HTML page with a stray assignment line to be rejected")
+	}
+	// A lone single assignment in prose is not a config file.
+	if isDotEnvBody("thanks for visiting, ref=123 and nothing else here") {
+		t.Error("expected a lone inline assignment (no real .env shape) to be rejected")
+	}
+	// Plain text with only one real assignment line -> still below the
+	// two-line floor (deliberate: a real .env always has several).
+	if isDotEnvBody("ONLY_ONE=value\n") {
+		t.Error("expected a single-assignment body to be rejected by the two-line floor")
+	}
+}

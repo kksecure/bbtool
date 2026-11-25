@@ -162,7 +162,7 @@ func TestHttpToWS_ConvertsScheme(t *testing.T) {
 func TestTestWebSocketCSWSH_NoWSEndpointReportsNothing(t *testing.T) {
 	// No server listening at all -- the handshake fails outright, and
 	// this should return no findings rather than an error/panic.
-	findings := TestWebSocketCSWSH(context.Background(), "http://127.0.0.1:1/graphql", "http://127.0.0.1:1", "")
+	findings := TestWebSocketCSWSH(context.Background(), "http://127.0.0.1:1/graphql", "http://127.0.0.1:1", "", false)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings when the WS handshake can't even complete, got %+v", findings)
 	}

@@ -50,6 +50,7 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -145,7 +146,7 @@ func fetch(ctx context.Context, client *http.Client, method, targetURL string, b
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // fakeEmail is a syntactically valid, never-real address used as the
@@ -172,6 +173,42 @@ func fakeEmail() string {
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("user%s@gmail.com", hex.EncodeToString(b))
 }
+
+// fakeUsername is the username-shaped counterpart to fakeEmail -- a
+// fresh, random, never-real bare identifier (no "@") used as the
+// "definitely doesn't exist" half of the differential-response
+// comparison when the KNOWN-valid credential is itself a username
+// rather than an email address. Same freshness/uniqueness guarantee as
+// fakeEmail (random hex suffix), same "reads as an ordinary value, not
+// a bot-flagged one" shape -- see Upgrade-2's guard in TestAPIEndpoint
+// for why this exists: comparing a username against an email-shaped fake
+// would let a pure FORMAT difference drive a false "account exists"
+// verdict.
+func fakeUsername() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "user" + hex.EncodeToString(b)
+}
+
+// identifierShapeRe recognizes an email-shaped identifier (a local part,
+// an "@", and a dotted domain) -- deliberately conservative, only used
+// to decide whether the real and fake halves of the enumeration
+// comparison share a shape, never to validate an address for any other
+// purpose.
+var identifierShapeRe = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
+
+// usernameShapeRe recognizes a bare-username-shaped identifier (ordinary
+// account-name characters, no "@", no whitespace) -- the other shape the
+// enumeration comparison knows how to synthesize a matching fake for.
+var usernameShapeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+
+// isEmailShaped / isUsernameShaped classify a known-valid credential so
+// the enumeration comparison can pair it with a SAME-shape fake (Upgrade
+// 2). A value that is neither (contains whitespace, is empty, or is some
+// other opaque token shape) can't be given a same-shape fake safely, so
+// the caller skips the comparison rather than risk a format-driven FP.
+func isEmailShaped(s string) bool    { return identifierShapeRe.MatchString(s) }
+func isUsernameShaped(s string) bool { return !isEmailShaped(s) && usernameShapeRe.MatchString(s) }
 
 // bodiesLookSimilar reports whether a and b are close enough to be the
 // SAME underlying response shape -- content-aware (prefix+suffix
@@ -226,6 +263,30 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 		return nil
 	}
 
+	// Upgrade-2 guard: the real-vs-fake existence comparison is only
+	// meaningful when BOTH identifiers share the same SHAPE. emailParamNameRe
+	// deliberately also matches login/username/user fields, so the known-
+	// valid credential may be a bare username rather than an email address.
+	// The default fake is an email (fakeEmail) -- comparing a username
+	// against an email-shaped fake would let a pure FORMAT difference (how
+	// the app parses/validates an email vs a bare username: a 400 "invalid
+	// email" for one and a real lookup for the other) drive a "different
+	// response" verdict that has nothing to do with whether the account
+	// exists -- a false positive by design. So pair like with like: an
+	// email-shaped known value gets an email-shaped fake, a username-shaped
+	// one gets a username-shaped fake, and anything that fits neither shape
+	// (an opaque token, a value with whitespace) is skipped rather than
+	// compared across a format mismatch.
+	var fakeIdentifier string
+	switch {
+	case isEmailShaped(knownValidEmail):
+		fakeIdentifier = fakeEmail()
+	case isUsernameShaped(knownValidEmail):
+		fakeIdentifier = fakeUsername()
+	default:
+		return nil
+	}
+
 	build := func(email string) string {
 		u, uerr := url.Parse(fullURL)
 		if uerr != nil {
@@ -246,7 +307,7 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 	if err != nil {
 		return nil
 	}
-	fakeURL := build(fakeEmail())
+	fakeURL := build(fakeIdentifier)
 	fakeStatus, fakeBody, _, err := fetch(ctx, client, http.MethodGet, fakeURL, nil, "")
 	if err != nil {
 		return nil
@@ -501,19 +562,54 @@ func SubmitAnswer(ctx context.Context, client *http.Client, baseURL string, ep a
 			continue
 		}
 
-		out = append(out, Finding{
-			Title:    "Security question answer brute-forced -- account recovery bypassed with a common guess",
-			Severity: SeverityCritical, Exploited: true,
-			Description: fmt.Sprintf("Submitting the common answer %q to %s for account %s produced a response "+
-				"(status %d, %d bytes) that differs from every WRONG answer's response (status %d, %d bytes), "+
-				"reproduced twice. This account's security-question-based recovery can be bypassed by anyone who "+
-				"simply tries a short list of common answers -- no access to the real account holder's personal "+
-				"information, social-media research, or any credential at all is needed.",
-				answer, fullURL, knownValidEmail, status, len(respBody), wrongStatus, len(wrongRespBody)),
-			Evidence:   fmt.Sprintf("guessed answer: %q | wrong-answer baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes", answer, wrongStatus, len(wrongRespBody), status, len(respBody)),
-			URL:        fullURL,
-			RawRequest: rawReq2,
-		})
+		// Upgrade 1: turn the strong three-layer differential into a
+		// POSITIVE auth-outcome confirmation. The differential above proves
+		// the accepted answer's response DIFFERS from every wrong answer's,
+		// reproduces, and survives a fresh-wrong re-baseline (lockout guard)
+		// -- but a "different but not actually a bypass" response could
+		// still theoretically clear all three. So Exploited:true is kept
+		// ONLY when the accepted response ALSO carries a positive reset-/
+		// auth-success marker (a password-reset/success status or a real
+		// session token) that the wrong-answer baseline did NOT. If the
+		// differential holds but no such marker is present, the finding is
+		// still reported -- but downgraded to Exploited:false, as a strong
+		// differential rather than a proven bypass, to avoid overclaiming.
+		// Read-only parsing of already-fetched bodies -- no extra requests.
+		markerConfirmed := hasResetSuccessMarker(respBody2) && !hasResetSuccessMarker(wrongRespBody)
+		if markerConfirmed {
+			out = append(out, Finding{
+				Title:    "Security question answer brute-forced -- account recovery bypassed with a common guess",
+				Severity: SeverityCritical, Exploited: true,
+				Description: fmt.Sprintf("Submitting the common answer %q to %s for account %s produced a response "+
+					"(status %d, %d bytes) that differs from every WRONG answer's response (status %d, %d bytes), "+
+					"reproduced twice, AND carries a positive reset-/auth-success marker (a password-reset/success "+
+					"status or a real session token) that every wrong answer's response lacked -- a positively "+
+					"confirmed auth outcome, not merely a different response shape. This account's security-question-"+
+					"based recovery can be bypassed by anyone who simply tries a short list of common answers -- no "+
+					"access to the real account holder's personal information, social-media research, or any credential "+
+					"at all is needed.",
+					answer, fullURL, knownValidEmail, status, len(respBody), wrongStatus, len(wrongRespBody)),
+				Evidence:   fmt.Sprintf("guessed answer: %q | wrong-answer baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes | positive auth-success marker present in accepted response, absent from wrong-answer baseline", answer, wrongStatus, len(wrongRespBody), status, len(respBody)),
+				URL:        fullURL,
+				RawRequest: rawReq2,
+			})
+		} else {
+			out = append(out, Finding{
+				Title:    "Security question recovery: strong accepted-vs-rejected differential (auth success not positively confirmed)",
+				Severity: SeverityHigh, Exploited: false,
+				Description: fmt.Sprintf("Submitting the common answer %q to %s for account %s produced a response "+
+					"(status %d, %d bytes) that differs from every WRONG answer's response (status %d, %d bytes), "+
+					"reproduced twice and surviving a fresh-wrong re-baseline. However, the accepted response did not "+
+					"expose a positive reset-/auth-success marker (a password-reset/success status, or a real session "+
+					"token present here and absent from every wrong answer), so a completed account-recovery outcome "+
+					"could not be positively confirmed from the response alone. Reported as a strong differential worth "+
+					"manual verification rather than a proven bypass, to avoid overclaiming.",
+					answer, fullURL, knownValidEmail, status, len(respBody), wrongStatus, len(wrongRespBody)),
+				Evidence:   fmt.Sprintf("guessed answer: %q | wrong-answer baseline: HTTP %d, %d bytes | this guess: HTTP %d, %d bytes | strong differential, auth-success not positively confirmed", answer, wrongStatus, len(wrongRespBody), status, len(respBody)),
+				URL:        fullURL,
+				RawRequest: rawReq2,
+			})
+		}
 		_ = rawReq
 		break // one confirmed bypass is enough -- stop guessing against an account this check has already proven compromised
 	}
@@ -525,6 +621,56 @@ func SubmitAnswer(ctx context.Context, client *http.Client, baseURL string, ep a
 // see SubmitAnswer's own doc comment for why these always get
 // knownPassword, never a synthesized value.
 var newPasswordFieldNameRe = regexp.MustCompile(`(?i)new|repeat|confirm`)
+
+// resetSuccessContentRe matches body text that POSITIVELY names a
+// completed recovery/auth outcome -- a password actually being reset/
+// changed, an explicit success status, an account being recovered. Kept
+// specific (not a bare "ok"): it exists to turn the brute-force
+// differential into a POSITIVE confirmation, and is only ever trusted
+// when it is ALSO absent from the wrong-answer baseline (see
+// hasResetSuccessMarker's use in SubmitAnswer), so a loose match that
+// happened to appear in both the success and the wrong response proves
+// nothing and is correctly ignored.
+var resetSuccessContentRe = regexp.MustCompile(`(?i)password.{0,30}(reset|chang|updat)|reset.{0,30}success|successfully.{0,30}(reset|chang|updat|recover)|"?status"?\s*:\s*"?success|account.{0,20}(recovered|restored)`)
+
+// authTokenFieldNameRe matches a JSON key that plausibly carries a real,
+// COMPLETED-authentication artifact -- a session/auth token or JWT handed
+// back when a recovery flow logs the user straight in. Distinct from any
+// pending/challenge token: this is the positive "you are now
+// authenticated" signal.
+var authTokenFieldNameRe = regexp.MustCompile(`(?i)^(authentication|token|jwt|bearer)$|access[-_]?token|auth[-_]?token|id[-_]?token|refresh[-_]?token|session[-_]?(token|id)|bearer[-_]?token`)
+
+// hasResetSuccessMarker reports whether body carries a POSITIVE auth-/
+// reset-success marker -- either explicit success content (resetSuccessContentRe)
+// or a real auth/session token field anywhere in the JSON. Read-only
+// parsing of an already-fetched body; no network traffic.
+func hasResetSuccessMarker(body string) bool {
+	if resetSuccessContentRe.MatchString(body) {
+		return true
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(body), &raw); err != nil {
+		return false
+	}
+	return scanForAuthToken(raw, 0)
+}
+
+func scanForAuthToken(m map[string]any, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	for k, v := range m {
+		if s, ok := v.(string); ok && authTokenFieldNameRe.MatchString(k) && s != "" {
+			return true
+		}
+		if nested, ok := v.(map[string]any); ok {
+			if scanForAuthToken(nested, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // extractQuestionText does a shallow, generic walk of a JSON object
 // looking for a string value under a "question"-shaped key -- works

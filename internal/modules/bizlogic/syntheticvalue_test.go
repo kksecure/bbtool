@@ -35,7 +35,7 @@ func TestTestNumericTampering_FillsRequiredOtherFieldsWithSyntheticValues(t *tes
 		{Name: "email", Type: "email", Value: ""},
 		{Name: "price", Type: "text", Value: "49.99"},
 	}}
-	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, nil)
+	findings := TestNumericTampering(context.Background(), srv.URL+"/product", form, false, nil)
 	found := false
 	for _, f := range findings {
 		if f.Severity == SeverityMedium {

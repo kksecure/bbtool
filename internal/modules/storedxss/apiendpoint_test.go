@@ -136,11 +136,57 @@ func TestTestAPIEndpoint_ConfirmsStoredXSSViaReveal_ClickGatedDetailsView(t *tes
 	if f.URL != srv.URL+"/search" {
 		t.Errorf("expected the finding's URL to be the page that actually rendered it (%s), got %q", srv.URL+"/search", f.URL)
 	}
-	if !f.Exploited {
-		t.Error("expected Exploited=true -- the bare-tag marker's own unescaped presence is already structural proof")
+	// Execution IS genuinely observed here: the re-sent <img onerror>
+	// execution probe is inserted into the DOM and the browser attempts to
+	// load its src and fires onerror even while the detail view is still
+	// gated, so this is a real, confirmed exploit -- Critical/Exploited:true.
+	if !f.Exploited || f.Severity != SeverityCritical {
+		t.Errorf("expected Critical/Exploited:true (the re-sent onerror probe genuinely fires), got %q/%v", f.Severity, f.Exploited)
 	}
 	if !strings.Contains(f.Description, "reveal") {
 		t.Errorf("expected the description to honestly note the content was gated behind a reveal click, got: %s", f.Description)
+	}
+}
+
+// TestTestAPIEndpoint_DOMConfirmedButNotExecuted_DowngradesToMedium locks
+// in item 1's fix: when the marker is confirmed rendered as a live DOM
+// element but a real execution probe is NEVER observed to run (here: no
+// verifier is available to attempt re-verification at all), the finding
+// must be Medium/Exploited:false, not the old structural High/true floor.
+func TestTestAPIEndpoint_DOMConfirmedButNotExecuted_DowngradesToMedium(t *testing.T) {
+	var mu sync.Mutex
+	var stored string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/Products/1", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		if d, ok := body["description"].(string); ok {
+			stored = d
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/product-page", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		fmt.Fprintf(w, `<html><body><div>%s</div></body></html>`, stored)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// nil verifier: the marker survives unescaped (structural proof), but
+	// no browser is available to observe execution -> Medium/false.
+	findings := TestAPIEndpoint(context.Background(), srv.Client(), srv.URL, testProductEndpoint(), []string{srv.URL + "/product-page"}, nil, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 finding, got %d: %+v", len(findings), findings)
+	}
+	f := findings[0]
+	if f.Exploited {
+		t.Error("expected Exploited=false without a verifier to observe execution")
+	}
+	if f.Severity != SeverityMedium {
+		t.Errorf("severity = %q, want %q", f.Severity, SeverityMedium)
 	}
 }
 

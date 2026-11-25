@@ -60,6 +60,9 @@ func (s *Server) Routes(webFS fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/scans/{id}/pages/skipped", s.listSkippedPages)
 	mux.HandleFunc("DELETE /api/scans/{id}", s.deleteScan)
 	mux.HandleFunc("GET /api/scans/{id}/events", s.scanEvents)
+	mux.HandleFunc("GET /api/scans/{id}/live/stream", s.liveStream)
+	mux.HandleFunc("GET /api/scans/{id}/live/entries", s.liveQuery)
+	mux.HandleFunc("GET /api/scans/{id}/live/entries/{entryId}", s.liveEntry)
 	mux.HandleFunc("GET /api/scans/{id}/assets", s.listAssets)
 	mux.HandleFunc("GET /api/scans/{id}/findings", s.listFindings)
 	mux.HandleFunc("GET /api/scans/{id}/logs", s.listLogs)
@@ -150,13 +153,16 @@ type createScanRequest struct {
 	EnableBusinessLogicTest       bool                     `json:"enableBusinessLogicTest"`
 	EnableRaceConditionTest       bool                     `json:"enableRaceConditionTest"`
 	APIDocsSource                 string                   `json:"apiDocsSource"`
+	MaxRPS                        int                      `json:"maxRps"`
 	EnableMassAssignmentTest      bool                     `json:"enableMassAssignmentTest"`
 	EnableStoredXSSTest           bool                     `json:"enableStoredXSSTest"`
 	EnableRequestSmugglingTest    bool                     `json:"enableRequestSmugglingTest"`
 	EnableVerticalBOLAWriteTest   bool                     `json:"enableVerticalBOLAWriteTest"`
+	EnableAggressiveExploit       bool                     `json:"enableAggressiveExploit"`
 	EnableBlindSQLiExtractionTest bool                     `json:"enableBlindSQLiExtractionTest"`
 	EnableCVELookup               bool                     `json:"enableCVELookup"`
 	EnableVisibleBrowserDemo      bool                     `json:"enableVisibleBrowserDemo"`
+	EnableLiveBrowser             bool                     `json:"enableLiveBrowser"`
 	SingleHostOnly                bool                     `json:"singleHostOnly"`
 	SinglePageURL                 string                   `json:"singlePageURL"`
 	CrawlFromSinglePageURL        bool                     `json:"crawlFromSinglePageURL"`
@@ -187,13 +193,16 @@ func (req createScanRequest) toScope() scope.Scope {
 		EnableBusinessLogicTest:       req.EnableBusinessLogicTest,
 		EnableRaceConditionTest:       req.EnableRaceConditionTest,
 		APIDocsSource:                 req.APIDocsSource,
+		MaxRPS:                        req.MaxRPS,
 		EnableMassAssignmentTest:      req.EnableMassAssignmentTest,
 		EnableStoredXSSTest:           req.EnableStoredXSSTest,
 		EnableRequestSmugglingTest:    req.EnableRequestSmugglingTest,
 		EnableVerticalBOLAWriteTest:   req.EnableVerticalBOLAWriteTest,
+		EnableAggressiveExploit:       req.EnableAggressiveExploit,
 		EnableBlindSQLiExtractionTest: req.EnableBlindSQLiExtractionTest,
 		EnableCVELookup:               req.EnableCVELookup,
 		EnableVisibleBrowserDemo:      req.EnableVisibleBrowserDemo,
+		EnableLiveBrowser:             req.EnableLiveBrowser,
 		SingleHostOnly:                req.SingleHostOnly,
 		SinglePageURL:                 req.SinglePageURL,
 		CrawlFromSinglePageURL:        req.CrawlFromSinglePageURL,
@@ -484,6 +493,7 @@ func (s *Server) submitSessionCookie(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
 		Host   string `json:"host"`
+		Role   string `json:"role"`
 		Cookie string `json:"cookie"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -494,7 +504,7 @@ func (s *Server) submitSessionCookie(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "host and cookie are both required")
 		return
 	}
-	if err := s.orch.SubmitSessionCookie(id, req.Host, req.Cookie); err != nil {
+	if err := s.orch.SubmitSessionCookie(id, req.Host, req.Role, req.Cookie); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

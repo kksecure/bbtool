@@ -39,13 +39,18 @@ package dataexposure
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/rawreq"
@@ -304,7 +309,15 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 	if err != nil {
 		return nil
 	}
-	return ClassifyJSONBody(body, fullURL, method, rawReqText)
+	findings := ClassifyJSONBody(body, fullURL, method, rawReqText)
+	// If the ordinary response leaked a full AWS credential PAIR (an
+	// AKIA/ASIA key ID + its 40-char secret), verify -- strictly read-only
+	// -- whether that credential is actually LIVE. See
+	// VerifyLeakedAWSCredentials' own doc comment for the hard
+	// read-only/FP-safe constraints. No network call is made unless a
+	// pair is actually present, so ordinary responses are unaffected.
+	findings = append(findings, VerifyLeakedAWSCredentials(ctx, client, body, fullURL, method, rawReqText)...)
+	return findings
 }
 
 // ClassifyJSONBody applies this package's own excessive-data-exposure
@@ -393,4 +406,322 @@ func buildFinding(hits []hit, bucket, fullURL, method, rawReqText string) Findin
 		Exploited:  false,
 		RawRequest: rawReqText,
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Leaked AWS credential live-validity verification
+//
+// cloudstorage.CheckAWSKeyLeakage reports a bare AWS access key ID at
+// Exploited:false -- a 20-char key ID alone cannot authenticate, so it
+// can never be validity-checked. dataexposure, by contrast, is the one
+// module that can see a full credential PAIR in a single response: a
+// key ID (AKIA/ASIA...) AND a 40-char secret access key sitting in the
+// same JSON body. When both are present, the project's house rules
+// PERMIT verifying a found credential's validity (never using it to read
+// or extract data). The ONLY way to prove an AWS credential is live
+// without touching any data is a single AWS STS GetCallerIdentity call:
+// it returns who the credential belongs to (ARN/Account/UserId) and
+// nothing else -- it reads no S3 object, lists no bucket, touches no
+// account data of any kind, and cannot mutate anything.
+//
+// HARD CONSTRAINTS enforced here:
+//   - GetCallerIdentity is the ONLY API ever invoked. No other STS/S3/
+//     any-service call is made under any circumstance.
+//   - The call goes ONLY to AWS's own public global STS endpoint (the
+//     credential owner's own AWS -- the sole party a found credential can
+//     legitimately be validity-checked against), never a target-owned or
+//     third-party host.
+//   - Exploited:true is set ONLY on a real HTTP 200 carrying a
+//     well-formed GetCallerIdentityResponse with a populated ARN+Account.
+//     A dead credential (403 InvalidClientTokenId / SignatureDoesNotMatch)
+//     or any error yields NO confirmed finding -- the generic 40-char
+//     secret shape is FP-prone on its own, so a coincidental "pair" that
+//     does not verify live is simply never reported from here.
+//   - The secret key is never logged, echoed, or placed in any finding.
+//     Only the credential's own identity (ARN/Account/UserId) and a
+//     masked key-ID prefix appear as evidence.
+// ---------------------------------------------------------------------------
+
+// stsEndpoint is the AWS Security Token Service endpoint the validity
+// check posts GetCallerIdentity to. It is a package var ONLY so a unit
+// test can point it at an httptest server; in production it is always
+// AWS's own public global STS endpoint.
+var stsEndpoint = "https://sts.amazonaws.com/"
+
+// stsVerifyTimeout bounds the single GetCallerIdentity round-trip.
+const stsVerifyTimeout = 8 * time.Second
+
+// maxSTSVerifyAttempts caps how many key-ID x secret-candidate STS calls
+// a single response will trigger -- bounded so a response dense with
+// 40-char base64-ish strings can't fan out into unbounded network calls.
+const maxSTSVerifyAttempts = 12
+
+// leakedAWSKeyIDRe matches AWS access key IDs (AKIA long-term, ASIA
+// temporary/STS) -- the same highly-distinctive 20-char shape
+// cloudstorage keys on.
+var leakedAWSKeyIDRe = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
+
+// awsSecretRunRe matches a maximal run of AWS-secret-alphabet characters;
+// extractAWSSecretCandidates keeps only the runs that are EXACTLY 40 long
+// (the AWS secret access key length), so a 20-char key ID or a longer
+// base64 blob is never mistaken for a secret.
+var awsSecretRunRe = regexp.MustCompile(`[A-Za-z0-9/+]+`)
+
+// awsExamplePlaceholders are AWS's own canonical documentation placeholder
+// credentials -- they match the real shapes exactly but authenticate to
+// nothing, so they are skipped rather than wasting an STS call that would
+// only ever 403.
+var awsExamplePlaceholders = map[string]bool{
+	"AKIAIOSFODNN7EXAMPLE":                     true,
+	"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": true,
+	"wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY": true,
+}
+
+// awsIdentity is the read-only identity GetCallerIdentity returns --
+// never any data, only who the credential belongs to.
+type awsIdentity struct {
+	Arn     string
+	Account string
+	UserID  string
+}
+
+// getCallerIdentityResponse mirrors the STS GetCallerIdentity XML
+// response shape (identity fields only).
+type getCallerIdentityResponse struct {
+	Result struct {
+		Arn     string `xml:"Arn"`
+		UserID  string `xml:"UserId"`
+		Account string `xml:"Account"`
+	} `xml:"GetCallerIdentityResult"`
+}
+
+// VerifyLeakedAWSCredentials scans body for a leaked AWS credential PAIR
+// (an AKIA/ASIA access key ID + a 40-char secret access key) and, only
+// when BOTH are present, performs a strictly read-only STS
+// GetCallerIdentity call to confirm the credential is actually live. It
+// returns a single Exploited:true finding iff a pair authenticates;
+// otherwise nil (see the section comment above for the FP-safe/read-only
+// guarantees). It makes NO network call at all when no key ID is present,
+// so ordinary responses are unaffected.
+func VerifyLeakedAWSCredentials(ctx context.Context, client *http.Client, body []byte, fullURL, method, rawReqText string) []Finding {
+	content := string(body)
+	keyIDs := dedupeStrings(leakedAWSKeyIDRe.FindAllString(content, -1), 5)
+	if len(keyIDs) == 0 {
+		return nil
+	}
+	secrets := extractAWSSecretCandidates(content, 10)
+	if len(secrets) == 0 {
+		return nil
+	}
+
+	attempts := 0
+	for _, id := range keyIDs {
+		if awsExamplePlaceholders[id] {
+			continue
+		}
+		for _, secret := range secrets {
+			if secret == id || awsExamplePlaceholders[secret] {
+				continue
+			}
+			attempts++
+			if attempts > maxSTSVerifyAttempts {
+				return nil
+			}
+			identity, live := verifyAWSSTSIdentity(ctx, client, id, secret)
+			if live {
+				return []Finding{buildAWSCredentialFinding(id, identity, fullURL, method, rawReqText)}
+			}
+		}
+	}
+	return nil
+}
+
+func buildAWSCredentialFinding(accessKeyID string, id awsIdentity, fullURL, method, rawReqText string) Finding {
+	evidence := fmt.Sprintf("access key ID %s (secret withheld) verified live via STS GetCallerIdentity -> ARN %s, Account %s, UserId %s",
+		maskKeyID(accessKeyID), id.Arn, id.Account, id.UserID)
+	return Finding{
+		Title:    "Leaked AWS credential CONFIRMED LIVE (validity verified, no data accessed)",
+		Severity: SeverityHigh,
+		Description: fmt.Sprintf(
+			"Requesting %s (%s) returned a response containing BOTH an AWS access key ID and a matching 40-character secret access key. A "+
+				"single strictly read-only, non-mutating AWS STS GetCallerIdentity call -- the ONLY API invoked, reading no S3 object, listing "+
+				"no bucket, and touching no account data of any kind -- confirmed the credential is LIVE and valid: it authenticates as ARN %s "+
+				"in AWS account %s (UserId %s). This is a confirmed, usable leaked credential and must be revoked/rotated immediately. Only the "+
+				"credential's own identity was read to prove validity; the secret key itself is not reproduced in this report.",
+			fullURL, method, id.Arn, id.Account, id.UserID),
+		Evidence:   evidence,
+		URL:        fullURL,
+		Exploited:  true,
+		RawRequest: rawReqText,
+	}
+}
+
+// maskKeyID shows only enough of an access key ID to correlate it with
+// the raw finding without reproducing the full identifier.
+func maskKeyID(k string) string {
+	if len(k) <= 8 {
+		return k
+	}
+	return k[:8] + "..." + k[len(k)-4:]
+}
+
+// extractAWSSecretCandidates returns distinct, exactly-40-char runs of
+// AWS-secret-alphabet characters from content (up to limit).
+func extractAWSSecretCandidates(content string, limit int) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, run := range awsSecretRunRe.FindAllString(content, -1) {
+		if len(run) != 40 || seen[run] {
+			continue
+		}
+		seen[run] = true
+		out = append(out, run)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func dedupeStrings(in []string, limit int) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// verifyAWSSTSIdentity performs ONE strictly read-only, non-mutating AWS
+// STS GetCallerIdentity call, SigV4-signed with the supplied credential
+// pair, and reports the caller identity iff the credential is live/valid
+// (HTTP 200 with a well-formed GetCallerIdentityResponse carrying a
+// populated ARN+Account). A dead credential (403 InvalidClientTokenId /
+// SignatureDoesNotMatch) or any error yields live=false. The secret key
+// is never logged or returned.
+func verifyAWSSTSIdentity(ctx context.Context, client *http.Client, accessKeyID, secretKey string) (awsIdentity, bool) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	ctx, cancel := context.WithTimeout(ctx, stsVerifyTimeout)
+	defer cancel()
+
+	body := []byte("Action=GetCallerIdentity&Version=2011-06-15")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, stsEndpoint, bytes.NewReader(body))
+	if err != nil {
+		return awsIdentity{}, false
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	req.Header.Set("Accept", "application/xml")
+	// us-east-1 is the global STS endpoint's signing region.
+	signAWSV4(req, body, accessKeyID, secretKey, "us-east-1", "sts", time.Now().UTC())
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return awsIdentity{}, false
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		// Dead credential (403 InvalidClientTokenId/SignatureDoesNotMatch)
+		// or any other non-200 -- not confirmed live.
+		return awsIdentity{}, false
+	}
+	var parsed getCallerIdentityResponse
+	if err := xml.Unmarshal(respBody, &parsed); err != nil {
+		return awsIdentity{}, false
+	}
+	id := awsIdentity{Arn: parsed.Result.Arn, Account: parsed.Result.Account, UserID: parsed.Result.UserID}
+	if id.Arn == "" || id.Account == "" {
+		// 200 but not a real identity response -- do NOT confirm.
+		return awsIdentity{}, false
+	}
+	return id, true
+}
+
+// signAWSV4 applies AWS Signature Version 4 to req for the given
+// credential pair, region, and service, using stdlib crypto only. It is
+// a minimal signer sufficient for the single sts.amazonaws.com
+// GetCallerIdentity POST (empty query string, a small form body).
+func signAWSV4(req *http.Request, body []byte, accessKeyID, secretKey, region, service string, now time.Time) {
+	amzDate := now.UTC().Format("20060102T150405Z")
+	dateStamp := now.UTC().Format("20060102")
+	req.Header.Set("X-Amz-Date", amzDate)
+
+	host := req.URL.Host
+	contentType := strings.TrimSpace(req.Header.Get("Content-Type"))
+	payloadHash := hashSHA256Hex(body)
+
+	// Canonical headers, lexically sorted. content-type is signed only when
+	// actually present on the request (a real SigV4 signer signs the
+	// headers it sends); host and x-amz-date are always signed.
+	var canonicalHeaders, signedHeaders string
+	if contentType != "" {
+		canonicalHeaders = "content-type:" + contentType + "\n" +
+			"host:" + host + "\n" +
+			"x-amz-date:" + amzDate + "\n"
+		signedHeaders = "content-type;host;x-amz-date"
+	} else {
+		canonicalHeaders = "host:" + host + "\n" +
+			"x-amz-date:" + amzDate + "\n"
+		signedHeaders = "host;x-amz-date"
+	}
+
+	canonicalURI := req.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	canonicalQuery := req.URL.RawQuery
+
+	canonicalRequest := strings.Join([]string{
+		req.Method,
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders,
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	const algorithm = "AWS4-HMAC-SHA256"
+	credentialScope := dateStamp + "/" + region + "/" + service + "/aws4_request"
+	stringToSign := strings.Join([]string{
+		algorithm,
+		amzDate,
+		credentialScope,
+		hashSHA256Hex([]byte(canonicalRequest)),
+	}, "\n")
+
+	signingKey := deriveAWSSigningKey(secretKey, dateStamp, region, service)
+	signature := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
+
+	req.Header.Set("Authorization", algorithm+" Credential="+accessKeyID+"/"+credentialScope+
+		", SignedHeaders="+signedHeaders+", Signature="+signature)
+}
+
+func hmacSHA256(key, data []byte) []byte {
+	h := hmac.New(sha256.New, key)
+	h.Write(data)
+	return h.Sum(nil)
+}
+
+func hashSHA256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// deriveAWSSigningKey derives the SigV4 signing key via the documented
+// nested-HMAC chain (AWS4<secret> -> date -> region -> service ->
+// aws4_request).
+func deriveAWSSigningKey(secretKey, dateStamp, region, service string) []byte {
+	kDate := hmacSHA256([]byte("AWS4"+secretKey), []byte(dateStamp))
+	kRegion := hmacSHA256(kDate, []byte(region))
+	kService := hmacSHA256(kRegion, []byte(service))
+	return hmacSHA256(kService, []byte("aws4_request"))
 }

@@ -418,3 +418,29 @@ func TestFuzzAPI_FindsGenuineHitFiltersSoft404(t *testing.T) {
 		t.Errorf("expected only the genuine hit(s), got %d -- soft-404 filtering may not be working: %+v", len(results), results)
 	}
 }
+
+// TestIsUbiquitousNoisePath + findings() skiplist: standard, present-on-
+// every-server files are not reachable-path findings on their own, but a
+// hit whose body is genuinely secret-shaped is still kept.
+func TestUbiquitousNoisePathSkiplist(t *testing.T) {
+	if !isUbiquitousNoisePath("/favicon.ico") || !isUbiquitousNoisePath("/.well-known/assetlinks.json") || !isUbiquitousNoisePath("/robots.txt") {
+		t.Fatal("expected favicon/assetlinks/robots to be ubiquitous noise paths")
+	}
+	if isUbiquitousNoisePath("/admin") || isUbiquitousNoisePath("/.env") {
+		t.Fatal("expected /admin and /.env to NOT be noise paths")
+	}
+
+	hits := []fuzzHit{
+		{path: "/favicon.ico", status: 200, length: 1406, body: "\x00\x00\x01\x00"}, // ubiquitous, no secret -> dropped
+		{path: "/robots.txt", status: 200, length: 53, body: "User-agent: *\nDisallow:"}, // ubiquitous, no secret -> dropped
+		{path: "/backup", status: 200, length: 100, body: "nothing interesting"}, // normal hit -> kept
+	}
+	// sharedCounts nil so nothing is dropped as a shared page.
+	out := findings(hits, "https://ex.com", nil, "Content-discovery fuzzing", NewSecretDedup())
+	if len(out) != 1 {
+		t.Fatalf("expected 1 finding (only /backup), got %d: %+v", len(out), out)
+	}
+	if want := "Content-discovery fuzzing found a reachable path: /backup"; out[0].Title != want {
+		t.Errorf("expected the /backup finding, got %q", out[0].Title)
+	}
+}

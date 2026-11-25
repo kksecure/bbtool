@@ -31,6 +31,7 @@ import (
 
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -118,7 +119,7 @@ func resolveURL(baseURL, path string) string {
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: fetchTimeout, Transport: transport}
+	return &http.Client{Timeout: fetchTimeout, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 func fetchJSON(ctx context.Context, client *http.Client, method, u string, body []byte) (parsed map[string]any, raw []byte, status int, rawReq string, err error) {

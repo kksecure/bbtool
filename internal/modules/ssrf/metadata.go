@@ -352,4 +352,3 @@ func extractAWSRoleNames(body string) []string {
 	}
 	return out
 }
-

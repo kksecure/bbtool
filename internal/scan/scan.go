@@ -28,6 +28,8 @@ import (
 	"bbtool/internal/htmlform"
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/livetap"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/mcpclient"
 	"bbtool/internal/modules/actuator"
 	"bbtool/internal/modules/apibola"
@@ -75,6 +77,7 @@ import (
 	"bbtool/internal/modules/middlewarebypass"
 	"bbtool/internal/modules/nextcachepoison"
 	"bbtool/internal/modules/nextjsog"
+	"bbtool/internal/modules/nextmetaimage"
 	"bbtool/internal/modules/node2shell"
 	"bbtool/internal/modules/nosqli"
 	"bbtool/internal/modules/nuclei"
@@ -122,6 +125,7 @@ import (
 	"bbtool/internal/modules/xxe"
 	"bbtool/internal/modules/zonetransfer"
 	"bbtool/internal/oob"
+	oobnative "bbtool/internal/oob/native"
 	"bbtool/internal/rawreq"
 	"bbtool/internal/scope"
 	"bbtool/internal/sse"
@@ -531,16 +535,67 @@ type Orchestrator struct {
 	// trip just to ask "was Skip clicked?".
 	skippedPagesMu sync.Mutex
 	skippedPages   map[string]map[string]bool
+
+	// oobNative is a process-wide native OOB (out-of-band) interaction
+	// listener -- bbtool's own authoritative DNS + HTTP canary server
+	// (internal/oob/native) -- used to confirm genuinely blind findings
+	// (blind SSRF, blind cmd injection, XXE, log4shell JNDI, email
+	// header injection) with a REAL observed callback instead of a
+	// timing guess, WITHOUT the operator needing Burp running. It is nil
+	// unless BBTOOL_OOB_DOMAIN is set (the operator must delegate that
+	// domain's NS/wildcard to this host); see initNativeOOB. Shared
+	// across every scan and every module -- the DNS/HTTP ports can only
+	// be bound once per process, so this is a singleton, not per-scan.
+	// oobNativeNote is a one-line status (why native OOB is or isn't
+	// active) logged into each scan's activity log at startup.
+	oobNative     oob.Confirmer
+	oobNativeNote string
 }
 
 func New(st *store.Store, hub *sse.Hub) *Orchestrator {
-	return &Orchestrator{
+	o := &Orchestrator{
 		st:             st,
 		hub:            hub,
 		cancels:        make(map[string]context.CancelFunc),
 		sessionWatches: make(map[string]*sessionWatch),
 		skippedPages:   make(map[string]map[string]bool),
 	}
+	o.initNativeOOB()
+	return o
+}
+
+// initNativeOOB starts the process-wide native OOB listener when the
+// operator has configured a delegated callback domain via environment,
+// so blind/OOB confirmation works without Burp. It is best-effort: any
+// failure (e.g. :53/:80 needs privilege and couldn't bind) leaves
+// oobNative nil and records a note -- it NEVER prevents the server from
+// starting or a scan from running, and with no BBTOOL_OOB_DOMAIN set it
+// is a complete no-op (zero behavior change from before this existed).
+func (o *Orchestrator) initNativeOOB() {
+	domain := strings.TrimSpace(os.Getenv("BBTOOL_OOB_DOMAIN"))
+	if domain == "" {
+		return // native OOB not configured -- Burp-only, exactly as before
+	}
+	dnsAddr := strings.TrimSpace(os.Getenv("BBTOOL_OOB_DNS_ADDR"))
+	if dnsAddr == "" {
+		dnsAddr = ":53"
+	}
+	httpAddr := strings.TrimSpace(os.Getenv("BBTOOL_OOB_HTTP_ADDR"))
+	if httpAddr == "" {
+		httpAddr = ":80"
+	}
+	srv, err := oobnative.New(oobnative.Config{
+		Domain:     domain,
+		PublicIPv4: strings.TrimSpace(os.Getenv("BBTOOL_OOB_PUBLIC_IP")),
+		DNSAddr:    dnsAddr,
+		HTTPAddr:   httpAddr,
+	})
+	if err != nil {
+		o.oobNativeNote = "native OOB listener configured (BBTOOL_OOB_DOMAIN=" + domain + ") but FAILED to start: " + err.Error() + " -- blind/OOB confirmation will use Burp Collaborator only"
+		return
+	}
+	o.oobNative = srv
+	o.oobNativeNote = "native OOB listener active on *." + domain + " (DNS " + srv.DNSAddr() + ", HTTP " + srv.HTTPAddr() + ") -- blind SSRF/cmd-injection/XXE/log4shell/email-injection can be confirmed via real callbacks without Burp"
 }
 
 // Start launches a scan in the background. The caller must have already
@@ -986,6 +1041,12 @@ func (o *Orchestrator) Shutdown(timeout time.Duration) bool {
 	}
 	o.mu.Unlock()
 
+	// Release the process-wide native OOB listener's DNS/HTTP ports, if
+	// one was started. Close() is idempotent, so a double shutdown is safe.
+	if c, ok := o.oobNative.(interface{ Close() error }); ok {
+		_ = c.Close()
+	}
+
 	done := make(chan struct{})
 	go func() {
 		o.wg.Wait()
@@ -1016,7 +1077,47 @@ func (o *Orchestrator) run(ctx context.Context, scanID string, sc scope.Scope, r
 	bg := context.Background() // used for final status writes even if ctx was cancelled
 	defer o.clearSessionWatches(scanID)
 
+	// Install the scan-wide request-rate cap (scope MaxRPS) on ctx BEFORE
+	// any HTTP client is built, so every phase from recon onward draws from
+	// one global token budget (see internal/ratelimit). 0 = no limit (the
+	// historical default). This is a TOTAL cap across all hosts/subdomains/
+	// modules, not per-host -- the point is to stay under a bug-bounty
+	// program's stated rate (e.g. 10 req/s), which scanning 80+ subdomains
+	// in parallel at even a modest per-host rate would otherwise blow past.
+	if rps := matcher.Scope().MaxRPS; rps > 0 {
+		ctx = ratelimit.WithLimiter(ctx, ratelimit.NewLimiter(rps))
+		o.log(scanID, fmt.Sprintf("rate-limit: capping this scan to a total of %d request(s)/second across every host, subdomain, and module", rps))
+	}
+
 	o.setStatus(bg, scanID, store.StatusRunning, "")
+
+	// Live Tap (scope.EnableLiveBrowser): every outbound request this
+	// scan sends from here on goes through the scan's own in-process
+	// recording proxy (chained to BBTOOL_PROXY when that is set), so the
+	// UI's live pane can show what each module sends and gets back.
+	// Installed on ctx BEFORE any client is built (httpproxy.Apply reads
+	// it at transport construction). Failing to start it never blocks
+	// the scan -- it then simply runs without the live view.
+	if matcher.Scope().EnableLiveBrowser {
+		// Every request is also saved to the database (live_requests), so
+		// the pane can page through the scan's ENTIRE traffic and it
+		// survives a restart; a resumed scan continues numbering and
+		// per-module totals from what's already stored.
+		cfg := livetap.Config{ScanID: scanID, Upstream: httpproxy.URL(ctx), Sink: o.st}
+		if maxSeq, err := o.st.MaxLiveSeq(ctx, scanID); err == nil {
+			cfg.FirstID = maxSeq + 1
+		}
+		if counts, _, err := o.st.LiveModuleCounts(ctx, scanID); err == nil {
+			cfg.BaseCounts = counts
+		}
+		if tap, err := livetap.StartWith(cfg); err != nil {
+			o.log(scanID, "live browser: could not start the live tap ("+err.Error()+") -- continuing without the live view; testing itself is unaffected")
+		} else {
+			ctx = httpproxy.WithTap(ctx, tap)
+			defer tap.Stop()
+			o.log(scanID, "live browser: every request this scan sends is now visible live in the Live pane (tap on "+tap.Addr()+")")
+		}
+	}
 
 	// A dead configured proxy (Burp/ZAP/mitmproxy not actually running)
 	// makes every outbound request this scan sends fail silently -- the
@@ -1198,11 +1299,57 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 	// existing timing-only hedge completely unchanged whenever that
 	// lazy connection attempt fails -- this must never turn a working
 	// scan into a failed one just because Burp isn't running.
+	//
+	// Two providers can back OOB confirmation, tried in order via
+	// oob.Composite: the lazy Burp Collaborator client (when a Burp MCP
+	// address is set) and, as a Burp-independent fallback, the process-
+	// wide native DNS/HTTP canary listener (o.oobNative, active only when
+	// BBTOOL_OOB_DOMAIN was configured at startup). Composite uses
+	// whichever actually works, so a scan gets real blind/OOB proof even
+	// when Burp isn't running -- the gap that previously left the entire
+	// blind class (blind SSRF/cmd-injection/XXE/log4shell/email-injection)
+	// unable to reach Exploited:true on a typical scan.
 	var oobConfirmer oob.Confirmer
+	var oobProviders []oob.Confirmer
+	burpConfigured := false
 	if addr := matcher.Scope().BurpMCPAddr; addr != "" {
 		lazyBurp := &mcpclient.LazyBurpConfirmer{Addr: addr}
 		defer lazyBurp.Close()
-		oobConfirmer = lazyBurp
+		oobProviders = append(oobProviders, lazyBurp)
+		burpConfigured = true
+	}
+	if o.oobNative != nil {
+		oobProviders = append(oobProviders, o.oobNative)
+	}
+	oobConfirmer = oob.Composite(oobProviders...)
+	if o.oobNativeNote != "" {
+		o.log(scanID, "oob: "+o.oobNativeNote)
+	}
+	switch {
+	case oobConfirmer == nil:
+		o.log(scanID, "oob: no OOB provider configured (no Burp MCP address, and BBTOOL_OOB_DOMAIN not set) -- blind/OOB confirmation is DISABLED for this scan: blind SSRF, blind command injection, XXE, log4shell JNDI and email header-injection cannot reach a confirmed/Exploited result and fall back to their timing-only hedges. Set BBTOOL_OOB_DOMAIN (native listener) or a Burp MCP address to enable real callback confirmation.")
+	case burpConfigured && o.oobNative == nil:
+		o.log(scanID, "oob: blind/OOB confirmation will use Burp Collaborator -- it only succeeds while Burp is actually running; if Burp is down these checks silently fall back to timing-only. Set BBTOOL_OOB_DOMAIN for a native, Burp-independent OOB listener.")
+	}
+
+	// log4shellAgg enables Log4Shell's opt-in BENIGN remote-code-execution
+	// escalation (a malicious LDAP referral + served class whose only act is
+	// a unique out-of-band callback -- never a shell/command). It needs all
+	// of: EnableAggressiveExploit opted in, a native OOB listener running,
+	// and a reachable public IP the target can call back to / fetch the
+	// class from. nil (any condition unmet) = complete no-op, so default
+	// behavior is unchanged. Env BBTOOL_OOB_LDAP_ADDR / BBTOOL_OOB_CLASS_HTTP_ADDR
+	// pin the listener ports (empty = ephemeral); a public, reachable port is
+	// usually required for the target to reach them.
+	var log4shellAgg *log4shell.AggressiveConfig
+	if matcher.Scope().EnableAggressiveExploit && o.oobNative != nil {
+		if pub := strings.TrimSpace(os.Getenv("BBTOOL_OOB_PUBLIC_IP")); pub != "" {
+			log4shellAgg = &log4shell.AggressiveConfig{
+				PublicHost: pub,
+				LDAPAddr:   os.Getenv("BBTOOL_OOB_LDAP_ADDR"),
+				HTTPAddr:   os.Getenv("BBTOOL_OOB_CLASS_HTTP_ADDR"),
+			}
+		}
 	}
 
 	// A real, visible browser tab for watching this scan happen live --
@@ -2229,7 +2376,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 				continue
 			}
 			o.log(scanID, "wsscan: found WebSocket endpoint "+wsURL+" (referenced on "+pageURL+"), checking Origin validation")
-			for _, f := range wsscan.CheckOriginValidation(ctx, wsURL, originOf(pageURL), cookieHeaderForWS(hc, wsURL)) {
+			for _, f := range wsscan.CheckOriginValidation(ctx, wsURL, originOf(pageURL), cookieHeaderForWS(hc, wsURL), matcher.Scope().EnableAggressiveExploit) {
 				o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "wsscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 			}
 		}
@@ -3172,22 +3319,16 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						fps = append(fps, wf)
 					}
 				}
-				var phpCorrob *php2shell.Corroboration // computed at most once per host
 				for _, fp := range fps {
 					if fp.Product == "PHP" {
-						if f := php2shell.Check(fp.Version, res.FinalURL, res.RawRequest); f != nil {
-							// SAFE, non-destructive corroboration (one benign probe
-							// per host): confirm this version banner is backed by a
-							// genuine live PHP interpreter (not a spoofed/CDN header)
-							// and surface display_errors / the session.upload_progress
-							// attack surface -- WITHOUT triggering the OOM the bug
-							// needs (which would crash a PHP-FPM worker). Never
-							// changes Exploited. See php2shell/corroborate.go.
-							if phpCorrob == nil {
-								c := php2shell.CorroborateGenuinePHP(ctx, client, res.FinalURL)
-								phpCorrob = &c
-							}
-							phpCorrob.EnrichFinding(f)
+						// Check now performs the SAFE, non-destructive corroboration
+						// itself and uses it as a SEVERITY GATE: a vulnerable version
+						// banner is only Critical when a genuine live PHP interpreter
+						// is corroborated here (not a spoofed/CDN/reverse-proxy banner);
+						// otherwise it is capped at Low, and EOL-branch hits are always
+						// Low (distro backports patch without bumping the version string).
+						// Never changes Exploited. See php2shell/corroborate.go.
+						if f := php2shell.Check(ctx, client, fp.Version, res.FinalURL, res.RawRequest); f != nil {
 							o.persistFindingWithRequest(ctx, scanID, &assetID, "php2shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 						}
 					}
@@ -3372,7 +3513,10 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							assetIDPtr = &assetID
 						}
 						ncpCtx, ncpCancel := context.WithTimeout(ctx, 60*time.Second)
-						for _, f := range nextcachepoison.Check(ncpCtx, res.FinalURL, func(msg string) { o.log(scanID, msg) }) {
+						hostPages.mu.Lock()
+						ncpRoutes := append([]string(nil), hostPages.m[host]...)
+						hostPages.mu.Unlock()
+						for _, f := range nextcachepoison.Check(ncpCtx, res.FinalURL, matcher.Scope().EnableAggressiveExploit, ncpRoutes, func(msg string) { o.log(scanID, msg) }) {
 							o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "nextcachepoison", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 						}
 						ncpCancel()
@@ -3923,7 +4067,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					}
 					persistGQL(graphqlscan.TestPersistedQueryBypass(ctx, f.URL))
 					persistGQL(graphqlscan.TestWebSocketSchemaLeak(ctx, f.URL))
-					for _, wsF := range graphqlscan.TestWebSocketCSWSH(ctx, f.URL, baseURL, "") {
+					for _, wsF := range graphqlscan.TestWebSocketCSWSH(ctx, f.URL, baseURL, "", matcher.Scope().EnableAggressiveExploit) {
 						persistGQL(wsF)
 					}
 				case strings.Contains(f.Title, "Swagger") || strings.Contains(f.Title, "OpenAPI"):
@@ -4038,7 +4182,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 			// gRPC service + Server Reflection (unauth API-surface dump).
 			// See grpcscan's own doc comment -- FP-safe via application/grpc
 			// + grpc-status, never a plain-200 guess.
-			for _, f := range grpcscan.Test(ctx, baseURL, func(msg string) { o.log(scanID, "grpcscan: "+p.host+": "+msg) }) {
+			for _, f := range grpcscan.Test(ctx, baseURL, matcher.Scope().EnableAggressiveExploit, func(msg string) { o.log(scanID, "grpcscan: "+p.host+": "+msg) }) {
 				o.persistFinding(ctx, scanID, assetIDPtr, "grpcscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited)
 			}
 			// Same check, now also against this host's own documented API
@@ -4857,12 +5001,6 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							if len(cookies) == 0 {
 								o.log(scanID, "authcrawl: "+p.host+": the provided session cookie had no parseable name=value pairs, crawling public pages")
 							} else {
-								o.log(scanID, "authcrawl: "+p.host+": using the provided session cookie -- crawling authenticated, no login attempted")
-								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "authcrawl", "Session cookie supplied for this host",
-									webenum.SeverityInfo,
-									fmt.Sprintf("A session cookie was provided for %s -- the automated login form was skipped entirely "+
-										"and this host is being crawled as an authenticated user with the supplied session.", p.host),
-									"", baseURL, false, "")
 								crawlLabel = "authenticated pages"
 								crawlBudget = maxAuthCrawlPages
 								loginCookies = cookies
@@ -4871,6 +5009,39 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								hostAuthClient.m[p.host] = client
 								hostAuthClient.mu.Unlock()
 								o.watchForExpiredSession(ctx, scanID, assetIDPtr, p.host, baseURL, client)
+								// Verify the cookie actually keeps the app logged in before
+								// claiming it. A client-side SPA can accept the cookie (and
+								// even /api/auth/session) yet still bounce to /login when its
+								// own token-refresh handshake fails on a replayed session --
+								// in which case we'd otherwise silently crawl only public
+								// pages while reporting "authenticated." See
+								// VerifyCookieSession's own doc comment (confirmed live on
+								// arkenone.arken.legal). Fails open, so a browser hiccup never
+								// wrongly blocks a working crawl.
+								if authed, landed := browser.VerifyCookieSession(hostCtx, baseURL, cookies); !authed {
+									o.log(scanID, fmt.Sprintf("authcrawl: %s: the supplied session cookie did NOT keep the app logged in -- it bounced to %s (a client-side login redirect, common when a replayed/rotated SSO session can't refresh its token). Paste a FRESH cookie to crawl authenticated pages.", p.host, landed))
+									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "authcrawl", "Supplied session cookie is not keeping the app logged in",
+										webenum.SeverityInfo,
+										fmt.Sprintf("A session cookie was provided for %s and accepted at the HTTP layer, but loading the app in a real browser "+
+											"with it still redirected to a login page (%s). This is common when the cookie's SSO/refresh token has already been "+
+											"rotated by the live session it was copied from -- the app's client-side token handshake then fails and logs the "+
+											"browser out. Only this host's PUBLIC pages will be crawled until a fresh cookie is supplied. Fix: re-export the "+
+											"cookie immediately before the scan and don't keep using that browser session afterwards.", p.host, landed),
+										"", baseURL, false, "")
+									o.triggerCookiePopup(ctx, scanID, assetIDPtr, p.host, "")
+									// The crawl below still runs (public pages), so label it
+									// honestly rather than "authenticated pages" -- the cookie
+									// didn't hold. If a fresh cookie is pasted into the popup,
+									// the watch's client picks it up for the later vuln phase.
+									crawlLabel = "public pages"
+								} else {
+									o.log(scanID, "authcrawl: "+p.host+": using the provided session cookie -- verified logged in, crawling authenticated, no login attempted")
+									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "authcrawl", "Session cookie supplied for this host",
+										webenum.SeverityInfo,
+										fmt.Sprintf("A session cookie was provided for %s -- the automated login form was skipped entirely, the session was verified "+
+											"as logged in (the app did not bounce to a login page), and this host is being crawled as an authenticated user.", p.host),
+										"", baseURL, false, "")
+								}
 							}
 						case hasCred:
 							o.log(scanID, "authcrawl: checking "+baseURL+" for a login page")
@@ -5638,6 +5809,41 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							dirFuzzClient = authcrawl.HTTPClient(ctx, loginCookies, baseURL, loginAuthHeader)
 						}
 
+						// Next.js page-route mining. A Next.js app's own
+						// _buildManifest.js enumerates EVERY page route
+						// (sortedPages + the route->chunk map keys), including
+						// authenticated dashboard pages (e.g. /clients,
+						// /analytics) that are reachable only through client-side
+						// nav the crawler might never click-discover. It is the
+						// single most reliable SPA-route source there is -- no
+						// rendering, no session needed to ENUMERATE -- so fetch the
+						// manifest (already among this host's discovered scripts)
+						// and feed each real route into the SAME recursive-crawl
+						// worklist as a discovered directory, so it gets a full
+						// authenticated crawl (its own links/forms harvested too).
+						if bu, err := url.Parse(baseURL); err == nil {
+							hostScripts.mu.Lock()
+							hostScriptURLs := append([]string(nil), hostScripts.m[p.host]...)
+							hostScripts.mu.Unlock()
+							for _, su := range hostScriptURLs {
+								if !strings.Contains(su, "_buildManifest") || hostCtx.Err() != nil {
+									continue
+								}
+								body, _, ferr := fetchScriptBody(hostCtx, dirFuzzClient, su)
+								if ferr != nil {
+									continue
+								}
+								routes := jsendpoints.ExtractNextRoutes(body, bu)
+								if len(routes) == 0 {
+									continue
+								}
+								o.log(scanID, fmt.Sprintf("authcrawl: %s: Next.js build manifest (%s) lists %d page route(s) -- enqueuing for authenticated crawl", p.host, su, len(routes)))
+								for _, r := range routes {
+									enqueueDir(r)
+								}
+							}
+						}
+
 						if len(dirQueue) > 0 {
 							o.log(scanID, fmt.Sprintf("webenum: %s: recursively crawling + fuzzing discovered directories (%d to start)", p.host, len(dirQueue)))
 						}
@@ -5964,6 +6170,31 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									continue
 								}
 								o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q using %s -- no login attempted", host, c.Role, cookieSource))
+								// Verify the role's cookie actually keeps the app logged
+								// in before crawling/cross-testing with it. The passive
+								// HTTP expiry watch registered later cannot see a modern
+								// SPA's logged-out shape -- a client-side JS bounce to
+								// /login (the Go HTTP client only ever gets the 200 SPA
+								// shell, never executes the JS that redirects) or a 401
+								// JSON API reply -- so without this a dead role cookie would
+								// silently crawl only public pages and never tell the user
+								// WHICH role to refresh. A dead-on-arrival role is excluded
+								// from cross-account testing with a clear, role-named
+								// finding (not a resumable popup: the BOLA cross-test runs
+								// here in this loop, so a cookie pasted later can't re-run
+								// it -- a fresh-cookie rescan is the real fix). Fails open.
+								if authed, landed := browser.VerifyCookieSession(hostCtx, baseURL, roleCookies); !authed {
+									o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q session cookie did NOT keep the app logged in -- it bounced to %s; excluding this role from cross-account testing (supply a fresh cookie for it and re-run)", host, c.Role, landed))
+									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "bolacheck", fmt.Sprintf("BOLA role %q session cookie is not keeping the app logged in", c.Role),
+										webenum.SeverityInfo,
+										fmt.Sprintf("The session cookie supplied for the %q role on %s was accepted at the HTTP layer but loading the app in a real "+
+											"browser with it redirected to a login page (%s) -- most likely its SSO/refresh token has already been rotated by the "+
+											"live session it was copied from. This role is EXCLUDED from cross-account BOLA/IDOR testing (that test needs two genuinely "+
+											"logged-in roles). Fix: re-export THIS role's cookie immediately before the scan, from a browser you then stop using.", c.Role, host, landed),
+										"", baseURL, false, "")
+									hostCancel()
+									continue
+								}
 							} else {
 								result := browser.Login(hostCtx, baseURL, c.Username, c.Password, "")
 								if !result.Success {
@@ -6007,7 +6238,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								}
 							}
 							crawl.Pages = inScopeRolePages
-							sessions = append(sessions, roleSession{role: c.Role, client: authcrawl.HTTPClient(ctx, roleCookies, baseURL, crawl.CapturedAuthHeader), pages: crawl.Pages, fp: sessionCookieFingerprint(roleCookies)})
+							roleClient := authcrawl.HTTPClient(ctx, roleCookies, baseURL, crawl.CapturedAuthHeader)
+							// Watch THIS role's session for mid-scan expiry too, tagged
+							// with the role name so the "session expired" popup tells the
+							// user which role's fresh session to paste (several roles
+							// share one host, so host alone is ambiguous). A role that
+							// used a scripted login passes its username/password so an
+							// expiry can auto-relogin; a cookie-supplied role passes ""
+							// for both (login bbtool cannot automate -- OTP/2FA/SSO/
+							// Turnstile), going straight to the human cookie popup, same
+							// as the main cookie path.
+							var roleReloginUser, roleReloginPass string
+							if roleCookieText == "" {
+								roleReloginUser, roleReloginPass = c.Username, c.Password
+							}
+							o.watchForExpiredRoleSession(ctx, scanID, assetIDPtr, host, baseURL, c.Role, roleClient, roleReloginUser, roleReloginPass, roleLoginURL)
+							sessions = append(sessions, roleSession{role: c.Role, client: roleClient, pages: crawl.Pages, fp: sessionCookieFingerprint(roleCookies)})
 							o.log(scanID, fmt.Sprintf("bolacheck: %s: role %q crawled %d page(s)", host, c.Role, len(crawl.Pages)))
 
 							// Feed these pages into the vulnerability scan's
@@ -6109,7 +6355,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								apibolaSessions = append(apibolaSessions, apibola.RoleSession{Role: s.role, Client: s.client})
 							}
 							o.log(scanID, fmt.Sprintf("apibola: %s: cross-testing object-level authorization across %d role(s) against %d documented API endpoint(s)", host, len(apibolaSessions), len(eps)))
-							findings := apibola.TestCrossRole(ctx, apiBaseURL, eps, apibolaSessions, func(msg string) {
+							findings := apibola.TestCrossRole(ctx, apiBaseURL, eps, apibolaSessions, authScope.EnableAggressiveExploit, func(msg string) {
 								o.log(scanID, "apibola: "+host+": "+msg)
 							})
 							for _, f := range findings {
@@ -7109,7 +7355,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 
 						if (strings.Contains(pageURL, "?") || strings.Contains(body, "<form")) && o.runCheck(scanID, p.host, pageURL, "ssti", completedChecks) {
 							sstiTestsDone++
-							findings := ssti.Test(ctx, formClient, pageURL, body, func(msg string) {
+							findings := ssti.Test(ctx, formClient, pageURL, body, matcher.Scope().EnableAggressiveExploit, func(msg string) {
 								o.log(scanID, "ssti: "+p.host+": "+msg)
 							})
 							for _, f := range findings {
@@ -7151,7 +7397,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 
 						if o.runCheck(scanID, p.host, pageURL, "lfirce", completedChecks) {
 							lfirceTestsDone++
-							for _, f := range lfirce.Test(ctx, formClient, pageURL, func(msg string) {
+							for _, f := range lfirce.Test(ctx, formClient, pageURL, matcher.Scope().EnableAggressiveExploit, func(msg string) {
 								o.log(scanID, "lfirce: "+p.host+": "+msg)
 							}) {
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "lfirce", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7194,7 +7440,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								// runs once per page regardless of how many forms
 								// it has (looping it per form below would just
 								// re-run the identical page-level probe N times).
-								for _, f := range ssrf.TestReferer(ctx, formClient, pageURL, func(msg string) {
+								for _, f := range ssrf.TestReferer(ctx, formClient, pageURL, oobConfirmer, func(msg string) {
 									o.log(scanID, "ssrf: "+p.host+": "+msg)
 								}) {
 									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "ssrf", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7297,7 +7543,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									// guessed" strategy, mirroring cmdinjection/ssrf's
 									// own per-form loop right here.
 									if formArg != nil {
-										for _, f := range lfirce.TestForm(ctx, formClient, pageURL, *formArg, func(msg string) {
+										for _, f := range lfirce.TestForm(ctx, formClient, pageURL, *formArg, matcher.Scope().EnableAggressiveExploit, func(msg string) {
 											o.log(scanID, "lfirce: "+p.host+": "+msg)
 										}) {
 											o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "lfirce", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7307,7 +7553,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 											}
 										}
 									}
-									for _, f := range log4shell.TestParams(ctx, pageURL, formArg, oobConfirmer, func(msg string) {
+									for _, f := range log4shell.TestParams(ctx, pageURL, formArg, oobConfirmer, log4shellAgg, func(msg string) {
 										o.log(scanID, "log4shell: "+p.host+": "+msg)
 									}) {
 										o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "log4shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7357,7 +7603,13 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						// persisted-500 proof nextcachepoison already
 						// validated.
 						if o.runCheck(scanID, p.host, pageURL, "pagesroutercachepoison", completedChecks) {
-							for _, f := range pagesroutercachepoison.Check(ctx, pageURL, func(msg string) {
+							// The aggressive cross-route substitution sweep is a
+							// per-HOST probe (it collides route pairs), so only run
+							// it once per host -- on the host's first page -- rather
+							// than re-sweeping for every page. The default per-page
+							// persisted-poison probe still runs on every page.
+							aggrSub := matcher.Scope().EnableAggressiveExploit && len(pages) > 0 && pageURL == pages[0]
+							for _, f := range pagesroutercachepoison.Check(ctx, pageURL, aggrSub, pages, func(msg string) {
 								o.log(scanID, "pagesroutercachepoison: "+p.host+": "+msg)
 							}) {
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "pagesroutercachepoison", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7367,7 +7619,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 
 						if o.runCheck(scanID, p.host, pageURL, "log4shell-headers", completedChecks) {
 							log4shellHeaderTestsDone++
-							for _, f := range log4shell.TestHeaders(ctx, pageURL, oobConfirmer, func(msg string) {
+							for _, f := range log4shell.TestHeaders(ctx, pageURL, oobConfirmer, log4shellAgg, func(msg string) {
 								o.log(scanID, "log4shell: "+p.host+": "+msg)
 							}) {
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "log4shell", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -7418,17 +7670,31 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							}
 						}
 
-						// nextmetaimage (CVE-2026-94485, Next.js
-						// metadata image dynamicParams bypass) is
-						// deliberately NOT wired in here -- live-tested
-						// (2026-10-07) against a real Next.js 15.5.26
-						// build across four configurations and never
-						// reproduced; one independent source scopes
-						// this specific CVE to Next.js >=16.0.0 only.
-						// See internal/modules/nextmetaimage's own doc
-						// comment for the full investigation. The
-						// package is kept, tested, and ready to wire in
-						// if a future target/version shows otherwise.
+						// nextmetaimage (CVE-2026-94485, Next.js metadata
+						// image dynamicParams bypass). Now wired in: its
+						// confirmation is provably zero-false-positive (it
+						// reports only after proving a per-parameter-rendered
+						// image, a genuinely 404 excluded slug, AND that
+						// slug's image route STILL serving unique content --
+						// see the package doc comment), so running it on a
+						// non-vulnerable build (incl. the Next.js 15.5.x it
+						// never reproduced against) simply finds nothing and
+						// costs only a few requests, while a vulnerable
+						// >=16.x target is now actually covered. Needs the
+						// per-page sibling set (otherPages, computed just
+						// above) to find a second page sharing the same route
+						// template, so it lives here rather than in the
+						// per-host Next.js block. No tech gate: the
+						// differential proof is the FP guard, exactly like
+						// nextjsog above.
+						if o.runCheck(scanID, p.host, pageURL, "nextmetaimage", completedChecks) {
+							for _, f := range nextmetaimage.Test(ctx, formClient, pageURL, otherPages, func(msg string) {
+								o.log(scanID, "nextmetaimage: "+p.host+": "+msg)
+							}) {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "nextmetaimage", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "nextmetaimage", completedChecks)
+						}
 
 						if shouldTestBlindSQLi(pageURL, body) && o.runCheck(scanID, p.host, pageURL, "blindsqli", completedChecks) {
 							blindSQLiTestsDone++
@@ -7460,7 +7726,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						// separate opt-in.
 						if shouldTestBlindSQLi(pageURL, body) && o.runCheck(scanID, p.host, pageURL, "nosqli-wherejs", completedChecks) {
 							nosqliWhereJSTestsDone++
-							findings := nosqli.TestWhereInjection(ctx, formClient, pageURL, body, func(msg string) {
+							findings := nosqli.TestWhereInjection(ctx, formClient, pageURL, body, authScope.EnableBlindSQLiExtractionTest, func(msg string) {
 								o.log(scanID, "nosqli: "+p.host+": "+msg)
 							})
 							for _, f := range findings {
@@ -7589,7 +7855,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									log.Printf("scan %s: persisting bizlogic once-per-host progress for %s: %v", scanID, p.host, err)
 								}
 								o.log(scanID, "bizlogic: "+p.host+": found a numeric field on "+pageURL+", testing tampering")
-								findings := bizlogic.TestNumericTampering(ctx, pageURL, form, func(msg string) {
+								findings := bizlogic.TestNumericTampering(ctx, pageURL, form, authScope.EnableAggressiveExploit, func(msg string) {
 									o.log(scanID, "bizlogic: "+p.host+": "+msg)
 								})
 								for _, f := range findings {
@@ -7837,7 +8103,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							if ctx.Err() != nil {
 								break
 							}
-							findings := ssti.TestAPIEndpoint(ctx, formClient, apiBaseURL, ep, func(msg string) {
+							findings := ssti.TestAPIEndpoint(ctx, formClient, apiBaseURL, ep, matcher.Scope().EnableAggressiveExploit, func(msg string) {
 								o.log(scanID, "ssti: "+p.host+": "+msg)
 							})
 							for _, f := range findings {
@@ -7876,7 +8142,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							if ctx.Err() != nil {
 								break
 							}
-							findings := nosqli.TestWhereInjectionAPIEndpoint(ctx, formClient, apiBaseURL, ep, func(msg string) {
+							findings := nosqli.TestWhereInjectionAPIEndpoint(ctx, formClient, apiBaseURL, ep, authScope.EnableBlindSQLiExtractionTest, func(msg string) {
 								o.log(scanID, "nosqli: "+p.host+": "+msg)
 							})
 							for _, f := range findings {
@@ -8220,6 +8486,9 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								if len(rawReqs) > 0 {
 									f.RawRequest = rawReqs[0]
 								}
+								tokenpredict.PredictAndValidate(ctx, formClient, f, samples, kind, apiBaseURL, eps, authScope.EnableAggressiveExploit, func(msg string) {
+									o.log(scanID, "tokenpredict: "+p.host+": "+msg)
+								})
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "tokenpredict", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 							}
 						}
@@ -8387,7 +8656,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 						}
 						if hasAuth {
 							cookieHeader := cookieHeaderForWS(formClient, gqlURL)
-							for _, f := range graphqlscan.TestWebSocketCSWSH(ctx, gqlURL, "https://"+hostAuthority(p.host), cookieHeader) {
+							for _, f := range graphqlscan.TestWebSocketCSWSH(ctx, gqlURL, "https://"+hostAuthority(p.host), cookieHeader, matcher.Scope().EnableAggressiveExploit) {
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "graphqlscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 							}
 						}
@@ -9600,6 +9869,16 @@ func (o *Orchestrator) applyPortScanResult(ctx context.Context, scanID string, g
 			assetIDPtr = &assetID
 		}
 		for _, v := range result.Vulns {
+			// Gate out nmap's non-findings: errored/negative script output
+			// ("ERROR: Script execution failed", "Couldn't find any ..."),
+			// purely-informational -sC default scripts (http-server-header,
+			// fingerprint-strings, ...), and DoS assessments -- all of which
+			// were previously filed as bogus "medium" findings (confirmed
+			// live 2026-11-17 on a full amazon.fr scan). The open-port/
+			// service data (result.Ports, persisted above) is unaffected.
+			if !portscan.IsReportableFinding(v.ScriptID, v.Output) {
+				continue
+			}
 			portLabel := "host-level"
 			if v.Port != 0 {
 				portLabel = fmt.Sprintf("port %d", v.Port)

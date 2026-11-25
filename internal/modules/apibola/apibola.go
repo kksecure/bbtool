@@ -59,6 +59,7 @@ import (
 	"strings"
 	"time"
 
+	"bbtool/internal/htmlform"
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/rawreq"
 )
@@ -375,7 +376,17 @@ func harvestAll(ctx context.Context, baseURL string, listEPs []apischema.Endpoin
 // doc for the exact method and safety rules (GET/POST/PUT/PATCH only,
 // DELETE never attempted, writes only ever replay a role's own
 // current values).
-func TestCrossRole(ctx context.Context, baseURL string, endpoints []apischema.Endpoint, roles []RoleSession, onAttempt func(string)) []Finding {
+//
+// aggressive gates the one extra, intrusive capability (the caller passes
+// scope.EnableAggressiveExploit): when true, a confirmed cross-role write
+// target is additionally proven by actually CHANGING a safe, non-sensitive
+// descriptive field to a unique benign value, confirming the owner's real
+// data reflects it, then reverting it (see proveWriteByMutateRevert). When
+// false (the default) behavior is identical to before -- the write
+// follow-up only ever replays the owner's own current values, changing
+// nothing. Sensitive/credential/financial/authorization fields are never
+// touched regardless.
+func TestCrossRole(ctx context.Context, baseURL string, endpoints []apischema.Endpoint, roles []RoleSession, aggressive bool, onAttempt func(string)) []Finding {
 	if len(roles) < 2 {
 		return nil
 	}
@@ -505,7 +516,7 @@ func TestCrossRole(ctx context.Context, baseURL string, endpoints []apischema.En
 							Evidence: getURL, URL: getURL, RawRequest: testerRaw,
 						})
 
-						out = append(out, testWriteEndpoints(ctx, baseURL, getURL, paramName, id, owner, tester, writes, onAttempt)...)
+						out = append(out, testWriteEndpoints(ctx, baseURL, getURL, paramName, id, owner, tester, writes, aggressive, onAttempt)...)
 					}
 				}
 			}
@@ -514,7 +525,196 @@ func TestCrossRole(ctx context.Context, baseURL string, endpoints []apischema.En
 	return out
 }
 
-func testWriteEndpoints(ctx context.Context, baseURL, getURL, paramName, id string, owner, tester RoleSession, writes []apischema.Endpoint, onAttempt func(string)) []Finding {
+// fieldCamelRe splits a camelCase boundary ("caseName" -> "case Name")
+// so the whole-word \b anchors in safeMutableFieldRe / sensitiveFieldNameRe
+// can see each sub-word, the same normalization htmlform does for its own
+// credential-field matching.
+var fieldCamelRe = regexp.MustCompile(`([a-z0-9])([A-Z])`)
+
+// normalizeFieldNameForMatch rewrites a request-body field name so every
+// camelCase/snake_case/kebab-case boundary becomes a space and the whole
+// thing is lower-cased -- lets a plain \bword\b regex recognize "caseName",
+// "case_name" and "case-name" alike.
+func normalizeFieldNameForMatch(s string) string {
+	s = fieldCamelRe.ReplaceAllString(s, "$1 $2")
+	s = strings.NewReplacer("_", " ", "-", " ").Replace(s)
+	return strings.ToLower(s)
+}
+
+// safeMutableFieldRe matches a request-body field whose value is free-form,
+// descriptive text carrying no security/account/financial meaning -- the
+// ONLY kind of field the aggressive mutate-then-revert BOLA-write proof is
+// ever allowed to change. Matched against normalizeFieldNameForMatch's
+// output.
+var safeMutableFieldRe = regexp.MustCompile(`\b(description|desc|label|title|caption|headline|tagline|subtitle|summary|note|notes|comment|comments|remark|remarks|bio|about|nickname|display name|subject|message|text|name)\b`)
+
+// sensitiveFieldNameRe excludes any field whose NAME suggests a value with
+// security, account, financial, authorization, status/state, or personal-
+// identity meaning -- extends sensitiveActionRe (which is matched against
+// PATHS) to the body-field-NAME dimension for the mutate-revert proof.
+// Deliberately broad: over-matching here only makes the proof skip a field
+// and fall back to the existing (no-real-change) behavior, which is always
+// safe; the only dangerous direction would be treating a sensitive field as
+// safe, so every borderline token is excluded. Matched against
+// normalizeFieldNameForMatch's output.
+var sensitiveFieldNameRe = regexp.MustCompile(`\b(pass|passwd|password|pwd|secret|token|apikey|api key|auth|credential|card|cvv|cvc|iban|swift|routing|ssn|pin|otp|balance|amount|price|cost|fee|total|credit|debit|fund|funds|money|currency|coin|btc|eth|usd|role|roles|privilege|privileges|priv|permission|permissions|perm|perms|scope|scopes|grant|grants|access|acl|admin|superuser|owner|status|state|enabled|enable|disabled|disable|active|inactive|verified|verify|approved|approve|locked|lock|suspended|suspend|ban|banned|flag|flags|level|tier|plan|rank|email|mail|first name|last name|full name|given name|family name|sur name|middle name|maiden|user name|screen name|login|uid|host name|file name|domain)\b`)
+
+// selectSafeMutableField picks the first documented body field of a write
+// endpoint that is safe to mutate-then-revert: it must look like a free-form
+// descriptive field (safeMutableFieldRe), must NOT be an id/owner field, a
+// sensitive/action field (sensitiveActionRe reused on the name, plus
+// sensitiveFieldNameRe), nor an account-credential field (the value-aware
+// htmlform.Input.IsCredentialField guard, e.g. a "name" that actually holds
+// the logged-in username) -- and its CURRENT value in source must be a
+// non-empty STRING so the exact original can be captured and restored
+// byte-for-byte. Returns ok=false when no such field exists, in which case
+// the caller falls back to the existing (no-real-change) behavior.
+func selectSafeMutableField(bodyFields []string, source map[string]any) (field, origValue string, ok bool) {
+	for _, f := range bodyFields {
+		norm := normalizeFieldNameForMatch(f)
+		if !safeMutableFieldRe.MatchString(norm) {
+			continue
+		}
+		if idFieldRe.MatchString(f) || bodyOwnerFieldRe.MatchString(f) {
+			continue
+		}
+		if sensitiveActionRe.MatchString(norm) || sensitiveFieldNameRe.MatchString(norm) {
+			continue
+		}
+		v, found := findFieldValue(source, f)
+		if !found {
+			continue
+		}
+		s, isStr := v.(string)
+		if !isStr || s == "" {
+			continue
+		}
+		if (htmlform.Input{Name: f, Value: s}).IsCredentialField() {
+			continue
+		}
+		return f, s, true
+	}
+	return "", "", false
+}
+
+// proveWriteByMutateRevert is the aggressive (EnableAggressiveExploit-gated)
+// positive proof that a cross-role write genuinely TOOK EFFECT -- not merely
+// that an idempotent same-value replay was accepted. For a safe,
+// non-sensitive descriptive field (selectSafeMutableField) it: (1) writes a
+// unique benign value ("bbtool-<rand>") to that field on the OWNER's object
+// via the TESTER's cross-role session; (2) re-reads the object via the
+// OWNER's own session (ground truth -- the owner's real data) and confirms
+// the field now equals exactly that new value (bound JSON value, never a
+// substring); (3) ALWAYS writes the ORIGINAL value back and re-reads to
+// confirm restoration, so the target is left as it was.
+//
+// Returns fellThrough=true when the forward write was NOT accepted (errored,
+// non-2xx, or an application-level rejection body) -- nothing was changed,
+// and the caller should run the existing same-value-replay path so an
+// accept-only signal isn't lost. Returns fellThrough=false once an accepted
+// forward write was made (the endpoint is fully handled here): a confirmed
+// change yields an Exploited:true finding (with a loud "COULD NOT REVERT"
+// note if restoration failed); an accepted-but-not-observably-reflected
+// write yields fellThrough=true as well (after reverting), so the existing
+// path still reports the acceptance.
+func proveWriteByMutateRevert(ctx context.Context, readURL, writeURL, method, field, origValue string, basePayload map[string]any, owner, tester RoleSession, onAttempt func(string)) (findings []Finding, fellThrough bool) {
+	newValue := "bbtool-" + randomMarker()
+
+	fwd := map[string]any{}
+	for k, v := range basePayload {
+		fwd[k] = v
+	}
+	fwd[field] = newValue
+	fwdBody, err := json.Marshal(fwd)
+	if err != nil {
+		return nil, true
+	}
+	if onAttempt != nil {
+		onAttempt(fmt.Sprintf("AGGRESSIVE: %s's session writing a unique benign value to safe field %q of %s's object at %s %s (will be reverted)", tester.Role, field, owner.Role, method, writeURL))
+	}
+	wreq, err := newRequest(ctx, method, writeURL, fwdBody)
+	if err != nil {
+		return nil, true
+	}
+	status, wbody, wraw, err := do(tester.Client, wreq)
+	if err != nil || status < 200 || status >= 300 || rejectionWordRe.MatchString(string(wbody)) {
+		return nil, true // forward write not accepted -- nothing changed; let the caller run the replay path
+	}
+
+	// Forward write ACCEPTED: the owner's data MAY now be changed, so a
+	// revert is mandatory from here on regardless of what we can observe.
+	changeObserved := readBackFieldEquals(ctx, owner.Client, readURL, field, newValue)
+
+	// Revert via the tester's own (cross-role) session first -- proving the
+	// channel is fully reversible -- then fall back to the owner's own
+	// session as a safety net so the target is left clean even if the
+	// cross-role revert is refused.
+	revertBody, _ := json.Marshal(basePayload) // basePayload already carries field=origValue
+	reverted := false
+	if rreq, rerr := newRequest(ctx, method, writeURL, revertBody); rerr == nil {
+		if _, _, _, e := do(tester.Client, rreq); e == nil {
+			reverted = readBackFieldEquals(ctx, owner.Client, readURL, field, origValue)
+		}
+	}
+	if !reverted {
+		if rreq, rerr := newRequest(ctx, method, writeURL, revertBody); rerr == nil {
+			if _, _, _, e := do(owner.Client, rreq); e == nil {
+				reverted = readBackFieldEquals(ctx, owner.Client, readURL, field, origValue)
+			}
+		}
+	}
+
+	if !changeObserved {
+		// Accepted, but the change wasn't observable in the companion read
+		// (e.g. the field isn't echoed back) -- not positive proof of
+		// effect. We've reverted; let the existing same-value-replay path
+		// report the (real) acceptance rather than regress that signal.
+		return nil, true
+	}
+
+	f := Finding{
+		Title:    fmt.Sprintf("BOLA: %s can MODIFY %s's data via %s %s (real write proven by mutate-and-revert)", tester.Role, owner.Role, method, writeURL),
+		Severity: SeverityHigh, Exploited: true,
+		URL: writeURL, RawRequest: wraw,
+	}
+	if reverted {
+		f.Description = fmt.Sprintf("Using role %q's own authenticated (cross-role) session, the safe non-sensitive field %q of an object confirmed to belong to role %q was changed from its original value %q to a unique benign value %q, and an independent re-read via %q's OWN session then showed the field equal to exactly that new value -- positive proof the unauthorized write actually took effect across the authorization boundary (not merely that an idempotent replay was accepted). The original value %q was then written back and confirmed restored, so no permanent change was left on the target.",
+			tester.Role, field, owner.Role, origValue, newValue, owner.Role, origValue)
+		f.Evidence = fmt.Sprintf("%s: field %q changed %q -> %q (confirmed via owner read-back) then reverted to %q (confirmed restored)", writeURL, field, origValue, newValue, origValue)
+	} else {
+		f.Description = fmt.Sprintf("COULD NOT REVERT -- left value %q, original was %q. Manual restoration required. "+
+			"Using role %q's own authenticated (cross-role) session, the safe non-sensitive field %q of an object confirmed to belong to role %q was changed from %q to the unique benign value %q, and an independent re-read via %q's OWN session confirmed the field equal to that new value -- positive proof the unauthorized write took effect across the authorization boundary. The automatic revert (attempted via both the tester's and the owner's sessions) could NOT be confirmed, so the field is currently left holding %q and MUST be restored to %q manually.",
+			newValue, origValue, tester.Role, field, owner.Role, origValue, newValue, owner.Role, newValue, origValue)
+		f.Evidence = fmt.Sprintf("%s: field %q changed %q -> %q (confirmed) -- COULD NOT REVERT, left value %q, original was %q", writeURL, field, origValue, newValue, newValue, origValue)
+	}
+	return []Finding{f}, false
+}
+
+// readBackFieldEquals re-fetches u via client and reports whether field is
+// present and bound to exactly want (a real JSON value match at any depth,
+// never a substring) -- the massassign.reflectsValue read-back discipline.
+func readBackFieldEquals(ctx context.Context, client *http.Client, u, field, want string) bool {
+	req, err := newRequest(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return false
+	}
+	status, body, _, err := do(client, req)
+	if err != nil || status < 200 || status >= 300 {
+		return false
+	}
+	var parsed any
+	if json.Unmarshal(body, &parsed) != nil {
+		return false
+	}
+	v, ok := findFieldValue(parsed, field)
+	if !ok {
+		return false
+	}
+	s, isStr := v.(string)
+	return isStr && s == want
+}
+
+func testWriteEndpoints(ctx context.Context, baseURL, getURL, paramName, id string, owner, tester RoleSession, writes []apischema.Endpoint, aggressive bool, onAttempt func(string)) []Finding {
 	if len(writes) == 0 {
 		return nil
 	}
@@ -557,6 +757,23 @@ func testWriteEndpoints(ctx context.Context, baseURL, getURL, paramName, id stri
 		writeURL := BuildURL(baseURL, writeEP.Path, paramName, id)
 		if writeURL == "" {
 			continue
+		}
+		// Aggressive (EnableAggressiveExploit) positive proof: if a safe,
+		// non-sensitive descriptive field exists, change it to a unique
+		// benign value, confirm the owner's real data reflects it, then
+		// revert -- proving the cross-role write TOOK EFFECT rather than
+		// merely that an idempotent same-value replay was accepted. When no
+		// safe field exists, or the forward write isn't accepted / the
+		// change isn't observable, this falls through to the existing
+		// (no-real-change) same-value replay path below, so nothing is lost.
+		if aggressive {
+			if field, origValue, okField := selectSafeMutableField(writeEP.BodyFields, ownerJSON); okField {
+				aggFindings, fellThrough := proveWriteByMutateRevert(ctx, getURL, writeURL, writeEP.Method, field, origValue, payload, owner, tester, onAttempt)
+				out = append(out, aggFindings...)
+				if !fellThrough {
+					continue // endpoint fully handled by the mutate-and-revert proof
+				}
+			}
 		}
 		body, err := json.Marshal(payload)
 		if err != nil {
@@ -939,14 +1156,17 @@ const maxBodyFieldWriteEndpoints = 15
 // TESTER's own authenticated session. An accepted (non-rejected)
 // response is the finding.
 //
-// Exploited is deliberately false here, unlike TestCrossRole's own
-// write finding: that check can verify the target object via a
-// companion GET under the same path/ID scheme it's already cross-
-// testing, but there's no equivalent safe companion read for an
-// arbitrary body field alone here -- only that the substituted value
-// was ACCEPTED, not visible proof it took effect. This is the same
-// honesty standard TestFunctionLevelAccess already holds itself to for
-// its own harder-to-verify case.
+// Exploited is earned ONLY when the write can be proven to have taken
+// effect, not merely been ACCEPTED: if a companion GET for the resource
+// is documented (companionGetEndpoint), the substituted victim id is
+// read back after the write and reported Exploited:true only when it is
+// reflected AND was absent in a read taken before the write (the
+// massassign.reflectsValue read-back pattern -- an independent GET, never
+// the write's own echoed response, with a before/after guard so a
+// pre-existing value can't be misattributed). When no companion GET
+// exists, or the value isn't confirmed reflected, the finding stays
+// Exploited:false -- the same honesty standard TestFunctionLevelAccess
+// holds for its own harder-to-verify case.
 //
 // This performs a REAL write (there's no safe-replay version of "does
 // this field get trusted" the way TestCrossRole's own write follow-up
@@ -956,6 +1176,42 @@ const maxBodyFieldWriteEndpoints = 15
 // sensitiveActionRe-matching endpoints (email/notification/payment/
 // financial) are always skipped regardless of that opt-in, same as
 // TestFunctionLevelWriteAccess.
+// companionGetEndpoint finds a documented GET endpoint that reads the
+// same resource a write endpoint touches, so TestBodyFieldCrossRole can
+// read the written value back. Matching, strongest first: (1) a GET on
+// the exact same path (POST /x + GET /x, or PUT /x/{id} + GET /x/{id});
+// (2) a GET sharing the write's last path-parameter name (the same
+// resource family apibola groups by elsewhere); (3) a list-shaped GET on
+// the write path's parent collection (PUT /x/{id} -> GET /x). Returns
+// ok=false when none exists, in which case no read-back is attempted and
+// the finding stays Exploited:false.
+func companionGetEndpoint(endpoints []apischema.Endpoint, writeEP apischema.Endpoint) (apischema.Endpoint, bool) {
+	for _, ep := range endpoints {
+		if ep.Method == "GET" && ep.Path == writeEP.Path {
+			return ep, true
+		}
+	}
+	if name, ok := apischema.LastPathParam(writeEP.Path); ok {
+		for _, ep := range endpoints {
+			if ep.Method != "GET" {
+				continue
+			}
+			if n, ok2 := apischema.LastPathParam(ep.Path); ok2 && n == name {
+				return ep, true
+			}
+		}
+	}
+	parent := strings.TrimRight(path.Dir(writeEP.Path), "/")
+	if parent != "" && parent != "." && parent != "/" {
+		for _, ep := range endpoints {
+			if ep.Method == "GET" && strings.TrimRight(ep.Path, "/") == parent {
+				return ep, true
+			}
+		}
+	}
+	return apischema.Endpoint{}, false
+}
+
 func TestBodyFieldCrossRole(ctx context.Context, baseURL string, endpoints []apischema.Endpoint, roles []RoleSession, onAttempt func(string)) []Finding {
 	if len(roles) < 2 {
 		return nil
@@ -1028,6 +1284,30 @@ func TestBodyFieldCrossRole(ctx context.Context, baseURL string, endpoints []api
 					continue
 				}
 
+				// Read-back confirmation setup (massassign.reflectsValue
+				// pattern). A companion GET for this resource, if one is
+				// documented, lets us prove the write TOOK EFFECT rather
+				// than was merely ACCEPTED. We read it BEFORE the write so a
+				// value already present (e.g. the victim id already visible
+				// to the tester for unrelated reasons) can't be
+				// misattributed to our request -- only a value that is
+				// absent before and present after is real proof. The
+				// read-back is an independent GET, never the write's own
+				// echoed response, so it isn't "trusting a reflected
+				// substring of the payload".
+				var readBackURL string
+				var presentBefore bool
+				if getEP, ok := companionGetEndpoint(endpoints, ep); ok {
+					if u := BuildURL(baseURL, getEP.Path, "", ""); u != "" {
+						if greq, gerr := newRequest(ctx, http.MethodGet, u, nil); gerr == nil {
+							if s, b, _, e2 := do(tester.Client, greq); e2 == nil && s >= 200 && s < 300 {
+								readBackURL = u
+								presentBefore = idAppearsAsJSONValue(string(b), victimID)
+							}
+						}
+					}
+				}
+
 				if onAttempt != nil {
 					onAttempt(fmt.Sprintf("trying role %q's session against %s %s with body field %q set to role %q's own real ID (%s)",
 						tester.Role, ep.Method, fullURL, ownerField, victim.Role, victimID))
@@ -1050,6 +1330,37 @@ func TestBodyFieldCrossRole(ctx context.Context, baseURL string, endpoints []api
 				if rejectionWordRe.MatchString(string(respBody)) {
 					continue
 				}
+
+				// Read-back confirmation: re-fetch the companion GET and
+				// check the substituted victim id is now reflected and was
+				// NOT present before the write -- the massassign read-back
+				// pattern. Only then has the write provably taken effect.
+				confirmed := false
+				if readBackURL != "" && !presentBefore {
+					if greq, gerr := newRequest(ctx, http.MethodGet, readBackURL, nil); gerr == nil {
+						if s, b, _, e2 := do(tester.Client, greq); e2 == nil && s >= 200 && s < 300 {
+							confirmed = idAppearsAsJSONValue(string(b), victimID)
+						}
+					}
+				}
+
+				if confirmed {
+					out = append(out, Finding{
+						Title:    fmt.Sprintf("BOLA: %s's session wrote data attributed to %s via body field %q at %s %s (read-back confirmed)", tester.Role, victim.Role, ownerField, ep.Method, ep.Path),
+						Severity: SeverityHigh, Exploited: true,
+						Description: fmt.Sprintf("Using role %q's own authenticated session to call %s %s with the request body's %q "+
+							"field set to role %q's own real, harvested identifier (%s) -- rather than %q's own -- returned status %d, "+
+							"accepted rather than rejected. A companion read of the object at %s afterward (an independent GET, not the "+
+							"write's own response) showed the substituted identifier (%s) now reflected, and it was NOT present before the "+
+							"write -- proving the server actually applied %q's identity to the write instead of validating it against the "+
+							"authenticated session (HackerOne #983070, Streamlabs, is a real-world instance of exactly this bug shape).",
+							tester.Role, ep.Method, fullURL, ownerField, victim.Role, victimID, tester.Role, status, readBackURL, victimID, victim.Role),
+						Evidence: fmt.Sprintf("%s (victim id %s reflected in companion read %s, absent before write)", fullURL, victimID, readBackURL),
+						URL:      fullURL, RawRequest: raw,
+					})
+					continue
+				}
+
 				out = append(out, Finding{
 					Title:    fmt.Sprintf("BOLA: %s's session can submit a write attributed to %s via body field %q at %s %s", tester.Role, victim.Role, ownerField, ep.Method, ep.Path),
 					Severity: SeverityHigh, Exploited: false,

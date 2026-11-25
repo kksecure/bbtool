@@ -192,6 +192,104 @@ func TestExtractPersonalizedToken_AcceptsRealLookingUserAddress(t *testing.T) {
 	}
 }
 
+// TestTest_ConfirmsViaCSRFTokenWhenNoEmail proves the broadened token
+// extractor confirms cache deception using a per-session CSRF token (no
+// email anywhere on the page) when that same token leaks to an anonymous
+// client at the deceptive path.
+func TestTest_ConfirmsViaCSRFTokenWhenNoEmail(t *testing.T) {
+	// No email on the page -- the ONLY stable per-session identifier is
+	// the CSRF token, exactly the broadening this upgrade adds.
+	const profileHTML = `<html><head><meta name="csrf-token" content="a1b2c3d4e5f6a7b8c9d0e1f2"></head><body><h1>My Profile</h1><p>Secret balance: $1,234.56</p></body></html>`
+	const loginHTML = `<html><body><form><input type="password" name="pw"></form>Please log in</body></html>`
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		authed := false
+		if c, err := r.Cookie("session"); err == nil && c.Value == "valid" {
+			authed = true
+		}
+		isDeceptivePath := r.URL.Path != "/account/profile"
+		if !authed && !isDeceptivePath { // deceptive path skips auth -> the bug
+			fmt.Fprint(w, loginHTML)
+			return
+		}
+		fmt.Fprint(w, profileHTML)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/account/profile", handler)
+	mux.HandleFunc("/account/profile/{rest...}", handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	findings := Test(context.Background(), authedClient(srv), srv.URL+"/account/profile", nil)
+	if len(findings) == 0 {
+		t.Fatal("expected a confirmed finding via a per-session CSRF token")
+	}
+	for _, f := range findings {
+		if !f.Exploited {
+			t.Errorf("expected Exploited=true, got %+v", f)
+		}
+	}
+}
+
+// TestTest_NoFindingWhenNoExtractableToken proves the length-only report
+// was dropped: a deceptive path that genuinely leaks same-length content
+// to an anonymous client but exposes NO stable per-session identifier
+// (no email, CSRF, id, or username) must report NOTHING now.
+func TestTest_NoFindingWhenNoExtractableToken(t *testing.T) {
+	// Personalized-looking but with NO extractable stable token at all.
+	const profileHTML = `<html><body><h1>My Profile</h1><p>Secret balance shown here for the account owner only.</p></body></html>`
+	const loginHTML = `<html><body><form><input type="password" name="pw"></form>Please log in</body></html>`
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		authed := false
+		if c, err := r.Cookie("session"); err == nil && c.Value == "valid" {
+			authed = true
+		}
+		isDeceptivePath := r.URL.Path != "/account/profile"
+		if !authed && !isDeceptivePath {
+			fmt.Fprint(w, loginHTML)
+			return
+		}
+		fmt.Fprint(w, profileHTML) // deceptive path leaks the SAME content to anyone
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/account/profile", handler)
+	mux.HandleFunc("/account/profile/{rest...}", handler)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	findings := Test(context.Background(), authedClient(srv), srv.URL+"/account/profile", nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected NO findings when no stable per-session token can be extracted (length-only report dropped), got %+v", findings)
+	}
+}
+
+// TestExtractPersonalizedToken_AcceptsCSRFAndAccountID locks in the
+// broadened extractor: a per-session CSRF token and a per-user account id
+// are both accepted; a short/generic value is not.
+func TestExtractPersonalizedToken_AcceptsCSRFAndAccountID(t *testing.T) {
+	csrfBody := `<meta name="csrf-token" content="Zx9Qb3Kp7LmN2vR5">`
+	if tok, ok := extractPersonalizedToken(csrfBody); !ok || tok != "Zx9Qb3Kp7LmN2vR5" {
+		t.Errorf("expected the CSRF token to be extracted, got %q ok=%v", tok, ok)
+	}
+	jsonCSRF := `{"csrfToken":"abcdef0123456789abcdef"}`
+	if tok, ok := extractPersonalizedToken(jsonCSRF); !ok || tok != "abcdef0123456789abcdef" {
+		t.Errorf("expected the JSON CSRF token to be extracted, got %q ok=%v", tok, ok)
+	}
+	idBody := `{"userId":"usr_9fK2aLp"}`
+	if tok, ok := extractPersonalizedToken(idBody); !ok || tok != "usr_9fK2aLp" {
+		t.Errorf("expected the account id to be extracted, got %q ok=%v", tok, ok)
+	}
+	userBody := `{"username":"alice_01"}`
+	if tok, ok := extractPersonalizedToken(userBody); !ok || tok != "alice_01" {
+		t.Errorf("expected a real username to be extracted, got %q ok=%v", tok, ok)
+	}
+	if tok, ok := extractPersonalizedToken(`{"username":"admin"}`); ok {
+		t.Errorf("expected a generic username to be rejected, got %q", tok)
+	}
+	if _, ok := extractPersonalizedToken(`<html><body>No token of any kind here at all.</body></html>`); ok {
+		t.Errorf("expected no token from a page with none")
+	}
+}
+
 func TestTest_NoFindingsWhenRouterRequiresAuthRegardlessOfPath(t *testing.T) {
 	srv := newFakeApp(t, false)
 	defer srv.Close()

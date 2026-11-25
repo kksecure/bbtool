@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 // nvdAPIBase is a var, not a const, purely so tests can point it at a
@@ -159,7 +160,7 @@ func ExtractFingerprints(headers map[string]string) []Fingerprint {
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 type nvdResponse struct {

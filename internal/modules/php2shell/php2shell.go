@@ -57,12 +57,18 @@
 package php2shell
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 )
 
-const SeverityCritical = "critical"
+const (
+	SeverityInfo     = "info"
+	SeverityLow      = "low"
+	SeverityCritical = "critical"
+)
 
 // Finding is one observation from this package.
 type Finding struct {
@@ -133,11 +139,26 @@ func parseVersion(v string) (major, minor, patch int, ok bool) {
 // Check reports whether version (as extracted from a Server/X-Powered-By:
 // PHP/x.y.z header, e.g. by cvematch.ExtractFingerprints) falls in
 // CVE-2026-109618/CVE-2026-109619's ("PHP2Shell") affected range, and if
-// so returns a single Critical, Exploited:false Finding naming both
-// CVEs -- see this package's own doc comment for why exploitation is
-// never attempted. Returns nil for an unparseable version string or one
-// clearly past the fixed release for its branch.
-func Check(version, targetURL, rawReq string) *Finding {
+// so returns a single Exploited:false Finding naming both CVEs -- see
+// this package's own doc comment for why exploitation is never attempted.
+// Returns nil for an unparseable version string or one clearly past the
+// fixed release for its branch.
+//
+// SEVERITY GATE (FP fix): a bare Server/X-Powered-By version banner is
+// not proof of a vulnerable runtime -- it can be a spoofed/CDN/reverse-
+// proxy header with no real PHP behind it, and for an end-of-life branch
+// a distro backport can patch the bug WITHOUT bumping the version string.
+// So a version-only match is capped Low; it is only escalated to Critical
+// for a still-supported branch once the SAFE, non-destructive
+// CorroborateGenuinePHP probe actually observes a genuine live PHP
+// interpreter at targetURL. EOL-branch matches stay Low regardless (a
+// genuine PHP interpreter proves the engine, but not that this build is
+// unpatched -- the backport leaves the version string unchanged). This
+// mirrors cvematch's version-only Medium-cap discipline. Exploited is
+// never set (this probe is deliberately incapable of confirming the bug).
+// ctx/client are only used for the corroboration probe; a nil client is
+// handled by CorroborateGenuinePHP.
+func Check(ctx context.Context, client *http.Client, version, targetURL, rawReq string) *Finding {
 	major, minor, patch, ok := parseVersion(version)
 	if !ok {
 		return nil
@@ -147,13 +168,18 @@ func Check(version, targetURL, rawReq string) *Finding {
 		if major != br[0] || minor != br[1] {
 			continue
 		}
-		return &Finding{
-			Title:    "PHP Core critical RCE (\"PHP2Shell\", CVE-2026-109618 / CVE-2026-109619) -- unsupported PHP branch",
-			Severity: SeverityCritical, Exploited: false,
+		f := &Finding{
+			Title:    "PHP Core RCE (\"PHP2Shell\", CVE-2026-109618 / CVE-2026-109619) possible -- unsupported/EOL PHP branch",
+			Severity: SeverityLow, Exploited: false,
 			Description: fmt.Sprintf(phpShellDescTemplateEOL, version),
-			Evidence:    fmt.Sprintf("X-Powered-By/Server reported PHP %s (branch %d.%d is end-of-life; PHP published no official fixed version number for it)", version, major, minor),
+			Evidence:    fmt.Sprintf("X-Powered-By/Server reported PHP %s (branch %d.%d is end-of-life; PHP published no official fixed version number for it, and distro backports patch WITHOUT bumping the version string -- the version banner alone is not proof)", version, major, minor),
 			URL:         targetURL, RawRequest: rawReq,
 		}
+		// EOL stays Low even when corroboration confirms genuine PHP: the
+		// version string can't distinguish a backported-and-patched build
+		// from an unpatched one. Corroboration still annotates the finding.
+		corroborate(ctx, client, targetURL, f)
+		return f
 	}
 
 	for _, r := range vulnRanges {
@@ -163,15 +189,33 @@ func Check(version, targetURL, rawReq string) *Finding {
 		if patch > r.maxVulnPatch {
 			return nil // already on or past the fixed version for this branch
 		}
-		return &Finding{
-			Title:    "PHP Core critical RCE (\"PHP2Shell\", CVE-2026-109618 / CVE-2026-109619) confirmed by version",
-			Severity: SeverityCritical, Exploited: false,
+		f := &Finding{
+			Title:    "PHP Core RCE (\"PHP2Shell\", CVE-2026-109618 / CVE-2026-109619) suspected by version banner",
+			Severity: SeverityLow, Exploited: false,
 			Description: fmt.Sprintf(phpShellDescTemplate, version, r.fixedVersion),
 			Evidence:    fmt.Sprintf("X-Powered-By/Server reported PHP %s (vulnerable range %d.%d.0-%d.%d.%d, fixed in %s)", version, major, minor, major, minor, r.maxVulnPatch, r.fixedVersion),
 			URL:         targetURL, RawRequest: rawReq,
 		}
+		// SEVERITY GATE: only escalate to Critical once a genuine live PHP
+		// interpreter is corroborated here; otherwise the version banner
+		// alone keeps this Low.
+		if c := corroborate(ctx, client, targetURL, f); c.GenuinePHP {
+			f.Severity = SeverityCritical
+			f.Title = "PHP Core critical RCE (\"PHP2Shell\", CVE-2026-109618 / CVE-2026-109619) -- vulnerable version corroborated on a live PHP interpreter"
+		}
+		return f
 	}
 	return nil
+}
+
+// corroborate runs the SAFE, non-destructive CorroborateGenuinePHP probe
+// against targetURL and folds its result into f (annotation only, via
+// EnrichFinding -- it never changes Exploited). The returned Corroboration
+// lets Check use GenuinePHP as the severity gate.
+func corroborate(ctx context.Context, client *http.Client, targetURL string, f *Finding) Corroboration {
+	c := CorroborateGenuinePHP(ctx, client, targetURL)
+	c.EnrichFinding(f)
+	return c
 }
 
 const phpShellRootCause = "CVE-2026-109618 (an out-of-memory condition during hash-table insertion that leaves an uninitialized bucket " +

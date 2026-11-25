@@ -19,6 +19,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 const (
@@ -96,33 +97,52 @@ var catalog = []dork{
 		"A .env file was indexed by Google for this host. These commonly contain database credentials, API keys, and other secrets."},
 	{`filetype:sql`, "Exposed SQL Dump", SeverityHigh,
 		"A .sql file was indexed by Google for this host. SQL dumps can contain full database contents, including user credentials."},
-	{`filetype:log`, "Exposed Log File", SeverityMedium,
+	// Inherently noisy: .log is routinely a public access/changelog file.
+	// Catalog severity is Info -- only a live-verified secret (verifyLive
+	// -> Exploited) ever raises a finding from this dork above Info.
+	{`filetype:log`, "Exposed Log File", SeverityInfo,
 		"A .log file was indexed by Google for this host. Log files can leak internal paths, stack traces, session tokens, or credentials."},
 	{`filetype:bak OR filetype:backup OR filetype:old`, "Exposed Backup File", SeverityHigh,
 		"A backup file (.bak/.backup/.old) was indexed by Google for this host. Backups often contain source code or credentials not meant to be public."},
-	{`intitle:"index of"`, "Directory Listing Exposed", SeverityMedium,
+	// Bare "index of" matches countless ordinary/public listings (release
+	// dirs, media galleries). Catalog severity is Info unless live-verified.
+	{`intitle:"index of"`, "Directory Listing Exposed", SeverityInfo,
 		"Google indexed an open directory listing on this host, which can expose files never meant to be browsed directly."},
 	{`ext:pem OR ext:key OR ext:ppk OR ext:p12`, "Exposed Private Key or Certificate", SeverityHigh,
 		"A private key/certificate file was indexed by Google for this host."},
 	{`inurl:wp-config.php`, "Exposed WordPress Configuration", SeverityHigh,
 		"wp-config.php was indexed by Google for this host; it contains the WordPress database credentials and secret keys."},
-	{`filetype:xml OR filetype:conf OR filetype:cnf OR filetype:ini`, "Exposed Configuration File", SeverityMedium,
+	// filetype:xml matches sitemap.xml/RSS/Atom and other benign public XML;
+	// the whole group is inherently noisy, so catalog severity is Info and
+	// only a live-verified secret ever raises it.
+	{`filetype:xml OR filetype:conf OR filetype:cnf OR filetype:ini`, "Exposed Configuration File", SeverityInfo,
 		"A configuration file was indexed by Google for this host and may reveal internal architecture or credentials."},
-	{`filetype:json intext:password`, "Exposed Credentials in JSON File", SeverityHigh,
+	// A keyword-only "password" match fires on example/docs JSON (a schema,
+	// an API sample). Inherently noisy -> Info unless live-verified.
+	{`filetype:json intext:password`, "Exposed Credentials in JSON File", SeverityInfo,
 		`A JSON file mentioning "password" was indexed by Google for this host.`},
 	{`inurl:phpinfo.php`, "Exposed phpinfo() Page", SeverityMedium,
 		"A phpinfo() page was indexed by Google for this host; it discloses detailed server configuration useful for further attacks."},
 	{`inurl:".git" intitle:"index of"`, "Exposed .git Directory", SeverityHigh,
 		"An indexed .git directory listing was found for this host, which can allow reconstruction of the full source repository."},
-	{`intext:"api_key" OR intext:"apikey" OR intext:"secret_key" OR intext:"aws_secret_access_key"`, "Possible Exposed API Key or Secret", SeverityHigh,
+	// Keyword-only match: these strings appear in docs/blogs/example code far
+	// more often than in a real leak. Inherently noisy -> Info unless
+	// live-verified.
+	{`intext:"api_key" OR intext:"apikey" OR intext:"secret_key" OR intext:"aws_secret_access_key"`, "Possible Exposed API Key or Secret", SeverityInfo,
 		"Google indexed a page for this host containing text matching common API key/secret patterns."},
-	{`filetype:pdf intext:confidential`, "Confidential Document Exposed", SeverityMedium,
+	// "confidential" appears in boilerplate footers of ordinary public PDFs.
+	// Inherently noisy -> Info unless live-verified.
+	{`filetype:pdf intext:confidential`, "Confidential Document Exposed", SeverityInfo,
 		"A PDF marked confidential was indexed by Google for this host."},
 	{`inurl:swagger OR inurl:"api-docs"`, "Exposed API Documentation", SeverityInfo,
 		"API documentation (Swagger/OpenAPI) was indexed by Google for this host, potentially revealing internal endpoints."},
-	{`filetype:txt intext:password`, "Exposed Credentials in Text File", SeverityHigh,
+	// Keyword-only "password" match fires on robots/readme/docs .txt files.
+	// Inherently noisy -> Info unless live-verified.
+	{`filetype:txt intext:password`, "Exposed Credentials in Text File", SeverityInfo,
 		`A .txt file mentioning "password" was indexed by Google for this host.`},
-	{`filetype:yml OR filetype:yaml intext:password`, "Exposed Credentials in YAML File", SeverityHigh,
+	// Keyword-only "password" match fires on example CI/config YAML in docs
+	// and repos. Inherently noisy -> Info unless live-verified.
+	{`filetype:yml OR filetype:yaml intext:password`, "Exposed Credentials in YAML File", SeverityInfo,
 		`A YAML file mentioning "password" was indexed by Google for this host.`},
 	{`inurl:admin intitle:login`, "Exposed Admin Login Panel", SeverityInfo,
 		"An admin login panel was indexed by Google for this host."},
@@ -155,7 +175,7 @@ type searchResponse struct {
 func newHTTPClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 func search(ctx context.Context, query string) ([]searchItem, error) {
@@ -209,7 +229,7 @@ func verifyLive(ctx context.Context, host, hitURL string) (kind, snippet, rawReq
 
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	client := &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 
 	status, _, body, raw := httpcheck.FetchPath(ctx, client, hitURL)
 	if status == 0 {
@@ -231,6 +251,54 @@ func verifyLive(ctx context.Context, host, hitURL string) (kind, snippet, rawReq
 		return m.Kind, m.Snippet, raw, false, true
 	}
 	return m.Kind, m.Snippet, raw, true, false
+}
+
+// severityRank maps a severity to an orderable value so lowerSeverity
+// can pick the less-severe of two without a lookup table at each call.
+func severityRank(s string) int {
+	switch s {
+	case SeverityHigh:
+		return 3
+	case SeverityMedium:
+		return 2
+	case SeverityLow:
+		return 1
+	default: // info / anything unknown
+		return 0
+	}
+}
+
+// lowerSeverity returns whichever of a/b is the LESS severe -- used to
+// cap an unconfirmed-fragment hit so it can never end up rated above its
+// own catalog severity (a noisy Info-catalog dork stays Info, it isn't
+// bumped up to Low).
+func lowerSeverity(a, b string) string {
+	if severityRank(a) <= severityRank(b) {
+		return a
+	}
+	return b
+}
+
+// classifyFinding decides the severity and title a dork hit carries given
+// what verifyLive concluded about the live target -- the one place the
+// FP-safe rule lives: a finding only keeps its catalog (possibly High/
+// Medium) severity when the live content was ACTUALLY confirmed
+// secret-shaped (exploited). A merely-indexed hit (Google says something
+// is there, but a direct fetch found nothing secret / a soft-404 / a
+// since-removed file) is dropped to Info and retitled "indexed,
+// unverified" rather than persisting at full severity on a stale index
+// entry alone. A genuine-but-unconfirmed live fragment sits between the
+// two: real enough to keep above the bare "indexed" tier, but never at
+// catalog High/Medium -- capped at Low.
+func classifyFinding(d dork, exploited, unconfirmed bool) (severity, title string) {
+	switch {
+	case exploited:
+		return d.severity, d.title
+	case unconfirmed:
+		return lowerSeverity(d.severity, SeverityLow), d.title + " (possible, unverified)"
+	default:
+		return SeverityInfo, d.title + " (indexed, unverified)"
+	}
 }
 
 // Scan runs every catalog dork query against host (as "site:<host> "
@@ -304,11 +372,19 @@ func Scan(ctx context.Context, host string, onQuery func(query string)) ([]Findi
 		} else if unconfirmed {
 			desc += fmt.Sprintf(" The live page contains a possible %s -- an ID-only fragment, not confirmed live-exploitable; manual review needed.", kind)
 			ev = fmt.Sprintf("Possible %s in live response body (unconfirmed): %q\n\n%s", kind, snippet, ev)
+		} else {
+			// verifyLive confirmed nothing -- the file may have been
+			// removed, moved behind auth, soft-404'd, or never have been
+			// sensitive at all. Only Google's (possibly stale) index
+			// asserts anything is here, so this is informational, not a
+			// confirmed exposure (see classifyFinding).
+			desc += " Not live-verified: a direct fetch found no secret-shaped content (removed, behind auth, a soft-404, or never sensitive). Reported as informational on Google's index entry alone -- manual review needed."
 		}
 
+		severity, title := classifyFinding(d, exploited, unconfirmed)
 		findings = append(findings, Finding{
-			Title:       d.title,
-			Severity:    d.severity,
+			Title:       title,
+			Severity:    severity,
 			Description: desc,
 			Evidence:    ev,
 			URL:         items[0].Link,

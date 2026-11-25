@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 )
 
 // cdxURL is a var, not a const, purely so tests can point it at a local
@@ -55,7 +56,7 @@ var staticAssetExtensions = map[string]bool{
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 30 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // FetchURLs queries the CDX API for every distinct URL (deduplicated

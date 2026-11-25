@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/procutil"
 )
 
@@ -589,8 +590,17 @@ func runOnce(ctx context.Context, rawRequest, paramName string, useHTTPS bool, e
 	if useHTTPS {
 		args = append(args, "--force-ssl")
 	}
-	if httpproxy.Configured(runCtx) {
-		args = append(args, "--proxy", httpproxy.URL(runCtx))
+	if proxyURL := httpproxy.ToolProxyURL(runCtx, "sqlmap"); proxyURL != "" {
+		args = append(args, "--proxy", proxyURL)
+	}
+	// Honor the scan-wide request-rate cap (scope MaxRPS): sqlmap runs in
+	// its own process outside Go's http stack, so the Transport limiter
+	// can't throttle it -- pin it to a single thread and a per-request
+	// delay of 1/rps seconds so its request rate stays at or under the cap.
+	// 0 (no cap) leaves sqlmap at its own defaults. Added before extraArgs
+	// so an explicit caller override still wins.
+	if rps := ratelimit.RPS(runCtx); rps > 0 {
+		args = append(args, "--threads=1", fmt.Sprintf("--delay=%.3f", 1.0/float64(rps)))
 	}
 	args = append(args, extraArgs...)
 

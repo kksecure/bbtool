@@ -10,37 +10,88 @@ import (
 	"testing"
 )
 
-func TestTest_FlagsGopherSchemeAcceptance(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// stubConfirmer is a fake OOB provider: Confirm always issues the send
+// (so the real outbound request is made against the test server) and
+// then reports confirmed == its configured value, letting a test drive
+// both the "callback arrived" and "no callback" branches deterministically.
+type stubConfirmer struct{ confirm bool }
+
+func (s stubConfirmer) Confirm(ctx context.Context, send func(host string) error) (bool, string, error) {
+	if err := send("oob.test.invalid"); err != nil {
+		return false, "", err
+	}
+	if s.confirm {
+		return true, "stub OOB interaction observed", nil
+	}
+	return false, "", nil
+}
+
+// gopherSchemeServer returns a server that treats gopher:// differently
+// from an obviously-invalid scheme -- i.e. the protocol-scheme
+// PRECONDITION matches -- but never actually reaches any internal
+// service. This is exactly the shape that used to flood tracking params
+// with unproven "may accept gopher://" findings.
+func gopherSchemeServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		target := r.URL.Query().Get("url")
 		switch {
 		case strings.HasPrefix(target, "bbtoolinvalidscheme://"):
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprint(w, "unsupported scheme")
 		case strings.HasPrefix(target, "gopher://"):
-			// A different outcome than the invalid-scheme baseline --
-			// the fetcher tried to connect and got a network-level
-			// failure instead of an immediate scheme-validation reject.
 			w.WriteHeader(http.StatusBadGateway)
 			fmt.Fprint(w, "connection failed")
 		default:
 			fmt.Fprint(w, "ok")
 		}
 	}))
+}
+
+// A protocol-scheme acceptance is a precondition, not proof. Without an
+// OOB confirmation it must NOT be reported at all -- this locks in the
+// zero-FP fix for the live boursobank flood (2026-11-18) where ~34 pure
+// tracking parameters were each flagged "may accept gopher://".
+func TestTest_ProtocolSchemeDroppedWithoutOOBConfirmation(t *testing.T) {
+	srv := gopherSchemeServer()
 	defer srv.Close()
 
 	findings := Test(context.Background(), srv.Client(), srv.URL+"/?url=http://example.com/harmless", nil, nil, nil)
+	for i := range findings {
+		if strings.Contains(findings[i].Title, "gopher") || strings.Contains(findings[i].Title, "protocol") {
+			t.Fatalf("protocol-scheme precondition must be dropped without OOB confirmation, but got: %+v", findings[i])
+		}
+	}
+}
+
+// With a real OOB callback observed, the same precondition becomes a
+// confirmed blind SSRF -- reported Critical/Exploited:true.
+func TestTest_ProtocolSchemeReportedWhenOOBConfirms(t *testing.T) {
+	srv := gopherSchemeServer()
+	defer srv.Close()
+
+	findings := Test(context.Background(), srv.Client(), srv.URL+"/?url=http://example.com/harmless", nil, stubConfirmer{confirm: true}, nil)
 	var found *Finding
 	for i := range findings {
-		if strings.Contains(findings[i].Title, "gopher") {
+		if findings[i].Exploited && strings.Contains(strings.ToLower(findings[i].Title), "blind ssrf") {
 			found = &findings[i]
 		}
 	}
 	if found == nil {
-		t.Fatalf("expected a gopher-scheme finding, got %+v", findings)
+		t.Fatalf("expected a confirmed blind-SSRF finding when the OOB callback is observed, got %+v", findings)
 	}
-	if found.Exploited {
-		t.Error("expected Exploited=false -- this is a precondition flag, not a confirmed exploit")
+}
+
+// A confirmer that observes NO callback must still report nothing -- a
+// precondition plus a failed OOB check is not a finding.
+func TestTest_ProtocolSchemeDroppedWhenOOBDoesNotConfirm(t *testing.T) {
+	srv := gopherSchemeServer()
+	defer srv.Close()
+
+	findings := Test(context.Background(), srv.Client(), srv.URL+"/?url=http://example.com/harmless", nil, stubConfirmer{confirm: false}, nil)
+	for i := range findings {
+		if strings.Contains(strings.ToLower(findings[i].Title), "ssrf") || strings.Contains(findings[i].Title, "gopher") {
+			t.Fatalf("no finding expected when OOB does not confirm, got: %+v", findings[i])
+		}
 	}
 }
 

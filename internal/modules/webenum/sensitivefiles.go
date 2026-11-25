@@ -248,7 +248,22 @@ func isZipMagicBody(body string) bool {
 var dotEnvAssignmentRe = regexp.MustCompile(`(?m)^[A-Za-z_][A-Za-z0-9_]*=`)
 
 func isDotEnvBody(body string) bool {
-	return dotEnvAssignmentRe.MatchString(body)
+	// A real .env is plain-text KEY=VALUE lines -- never an HTML/JS/XML
+	// document. A catch-all landing page / SPA shell / error page commonly
+	// carries a minified-JS or inline line that starts "word=" and matched
+	// the bare assignment regex on its own, filing a bogus "Exposed .env
+	// file" HIGH (confirmed live 2026-11-17, amazon.fr: a www.amazon.fr
+	// homepage reached via a /.env -> homepage redirect passed this check).
+	// Reject anything that looks like markup, and require at least two
+	// assignment lines -- a real .env always has several, while a lone
+	// stray "x=" inside prose/markup does not make a config file.
+	lower := strings.ToLower(body)
+	for _, m := range []string{"<!doctype", "<html", "<head", "<body", "<script", "<div", "<?xml"} {
+		if strings.Contains(lower, m) {
+			return false
+		}
+	}
+	return len(dotEnvAssignmentRe.FindAllString(body, 2)) >= 2
 }
 
 // gitHeadRe matches .git/HEAD's own tiny, fixed content shape: either a
@@ -569,11 +584,18 @@ func CheckSensitivePaths(ctx context.Context, client *http.Client, baseURL strin
 			}
 		}
 
-		// See httpcheck.LooksLikeUnrelatedLoginRedirect's own doc comment --
-		// a curated path getting silently redirected to an unrelated login
-		// wall (a status-code change LooksPresentAgainstBaselines' own
-		// baseline comparison can't catch) is noise, not a genuine hit.
-		if status != 0 && !httpcheck.LooksLikeUnrelatedLoginRedirect(requestedURL, res.FinalURL, body) &&
+		// A curated sensitive path that got silently redirected to a
+		// different host/path entirely is NOT served at the requested path
+		// -- the server bounced the request to a catch-all landing page, and
+		// following that redirect to its final 200 is exactly what filed two
+		// bogus HIGH "Exposed .env file" findings (plus ten .env.example and
+		// the actuator hits) in a live amazon.fr scan: every subdomain 301'd
+		// /.env (and every other path) to www.amazon.fr/<section>. See
+		// httpcheck.RedirectedAway. The PathIsLoginShaped carve-out keeps a
+		// login-shaped curated path whose redirect-to-login is itself the
+		// interesting result (the older login-wall-only check it subsumes).
+		if status != 0 &&
+			!(httpcheck.RedirectedAway(requestedURL, res.FinalURL) && !httpcheck.PathIsLoginShaped(requestedURL)) &&
 			httpcheck.LooksPresentAgainstBaselines(status, length, body, baselines...) {
 			if sp.validate == nil || sp.validate(body) {
 				results = append(results, pathCheckResult{

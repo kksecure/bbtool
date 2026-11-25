@@ -340,7 +340,25 @@ func Test(ctx context.Context, pageURL string, onAttempt func(string)) []Finding
 		if onAttempt != nil {
 			onAttempt(fmt.Sprintf("%s confirmed via timing -- attempting differential-response proof-of-concept against %s", p.name, u.String()))
 		}
+		// Exploited:true is reserved for an ACTUALLY-OBSERVED desync --
+		// the differential-response split PoC reproducing a hijacked
+		// response twice (one request's smuggled data altering a separate
+		// request's own response). The timing signal above (a crafted
+		// probe hanging, reproduced on a second fresh connection, with a
+		// follow-up plain GET still completing inside budget) is strong
+		// evidence a front/back desync exists, but it is INFERRED, not
+		// observed -- no second request's data was ever seen altering a
+		// separate request's response. So when only the timing evidence is
+		// present and the differential split PoC did NOT reproduce, this is
+		// emitted HIGH but Exploited:false ("strongly suspected"), the same
+		// FP discipline this project applies to an attempted-but-
+		// unconfirmed 403/401 bypass: strong signal, not proof, so not
+		// flagged as exploited.
+		exploited := false
+		title := fmt.Sprintf("Suspected HTTP request smuggling (%s desync), timing reproduced twice", p.name)
 		if pocEvidence, pocRawReq, ok := attemptDifferentialPoCTwice(ctx, u, p, baselineStatus, onAttempt); ok {
+			exploited = true
+			title = fmt.Sprintf("HTTP request smuggling (%s desync), reproduced twice", p.name)
 			description += fmt.Sprintf(" Independently confirmed via differential response too: a separate, crafted "+
 				"request (raw bytes below) was sent smuggling a request to a bbtool-chosen, nonexistent path into the "+
 				"connection, immediately followed by bbtool's own plain confirmation request to %s on a fresh "+
@@ -356,13 +374,19 @@ func Test(ctx context.Context, pageURL string, onAttempt func(string)) []Finding
 				rawReq = pocRawReq
 			}
 		} else {
-			description += " Still verify manually (e.g. with Burp's HTTP Request Smuggler) to see the actual " +
-				"desynced second request/response before treating this as a complete exploit chain."
+			description += " This is strong TIMING evidence of a desync but NOT an observed split: the standard " +
+				"differential-response split proof-of-concept (smuggling a request to a bbtool-chosen, nonexistent " +
+				"path, then watching a separate confirmation request's status change away from this page's " +
+				"validated-stable baseline) was attempted but did NOT reproduce. Reported as a strongly-suspected " +
+				"request-smuggling desync (timing reproduced twice); differential split PoC not reproduced -- verify " +
+				"manually (e.g. with Burp's HTTP Request Smuggler) to see the actual desynced second request/response " +
+				"before treating this as a confirmed exploit."
+			evidence += "; differential-response split PoC not reproduced -- timing evidence only"
 		}
 
 		out = append(out, Finding{
-			Title:      fmt.Sprintf("HTTP request smuggling (%s desync), reproduced twice", p.name),
-			Severity:   SeverityHigh, Exploited: true,
+			Title:    title,
+			Severity: SeverityHigh, Exploited: exploited,
 			Description: description,
 			Evidence:    evidence,
 			URL:         u.String(), RawRequest: rawReq,
@@ -419,6 +443,18 @@ func timedGET(ctx context.Context, u *url.URL) (time.Duration, int, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	// DELIBERATELY NOT wrapped with the scan-wide rate limiter
+	// (ratelimit.WrapTransport), unlike every other module's client. This
+	// package's detection is timing-critical: timedGET measures response
+	// latency, and a limiter Wait inside the RoundTrip would be counted as
+	// part of that latency and corrupt the baseline; worse, the CL.TE/TE.CL
+	// differential PoC sends its attack request and this confirmation
+	// request back-to-back "as fast as possible" (see
+	// attemptDifferentialPoC) -- any throttle inserted between them breaks
+	// the desync window the whole test depends on. Request smuggling is an
+	// explicit opt-in (EnableRequestSmugglingTest) and low-volume, so it is
+	// a documented exception to the global request-rate cap rather than
+	// being forced through it and silently broken.
 	client := &http.Client{
 		Timeout: dialTimeout,
 		Transport: &http.Transport{

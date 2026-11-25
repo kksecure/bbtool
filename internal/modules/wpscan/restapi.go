@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -37,7 +38,7 @@ type wpRESTUser struct {
 func CheckRESTUserEnumeration(ctx context.Context, baseURL string) (Finding, bool) {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	client := &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: 15 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 
 	targetURL := strings.TrimRight(baseURL, "/") + "/wp-json/wp/v2/users"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)

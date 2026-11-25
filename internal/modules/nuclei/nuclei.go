@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/procutil"
+	"bbtool/internal/ratelimit"
 )
 
 // ErrNotInstalled is returned when the nuclei binary isn't on PATH.
@@ -30,6 +32,20 @@ func Available() bool {
 }
 
 var interactshServer, interactshToken string
+
+// headlessBulkSize caps how many headless-browser templates nuclei runs
+// CONCURRENTLY per pass (nuclei's -headless-bulk-size / -hbs, default
+// 10). Lowered to bound how many Chrome instances a headless pass can
+// have open at any instant -- the analog, for the external nuclei
+// binary, of browserlaunch's own in-process tab gate. With bbtool
+// running two headless passes concurrently (see Scan), the live Chrome
+// count peaks around 2*headlessBulkSize instead of climbing unbounded.
+// Kept modest because each headless template means a real Chrome tab
+// tree; this caps how many run in PARALLEL (it is a concurrency limit,
+// never a time limit -- it never cuts a template's own work short), and
+// procutil.SuperviseTree still reaps whatever a pass leaves behind when
+// it exits (see runNuclei).
+const headlessBulkSize = "5"
 
 // ConfigureInteractsh points nuclei's OOB detection at a self-hosted
 // interactsh server instead of its own public default rotation
@@ -153,6 +169,18 @@ type nucleiResult struct {
 	Info       nucleiInfo `json:"info"`
 	Host       string     `json:"host"`
 	MatchedAt  string     `json:"matched-at"`
+	// Type is nuclei's own protocol for this match -- "http", "headless",
+	// "network", "dns", "ssl", "tcp", "javascript", "whois", ... Only
+	// "http"/"headless" matches involve a real HTTP request/response that
+	// a request/response PoC matcher could confirm against; everything
+	// else is a raw-protocol banner/fingerprint grab (see isPoCConfirmed).
+	Type string `json:"type"`
+	// MatcherStatus is true when an actual matcher fired for this result
+	// (as opposed to an extractor-only line). Used as one conservative
+	// gate before ever claiming exploitation -- never as sufficient proof
+	// on its own, since a bare version-compare `dsl` matcher reports it
+	// just as a real response-content PoC matcher does.
+	MatcherStatus bool `json:"matcher-status"`
 	// Request is the exact raw request nuclei itself sent for this
 	// match -- nuclei includes it in JSON/JSONL output by default
 	// (-irr/-include-rr defaults to true; runNuclei never passes
@@ -200,6 +228,85 @@ func httpShapedRawRequest(raw string) string {
 		return ""
 	}
 	return raw
+}
+
+// cvePoCConfirmingTemplates is the curated allowlist of nuclei CVE
+// template IDs (upper-cased; a CVE template's own `id:` field IS the CVE
+// ID) whose match is produced by a real request/response PROOF-OF-CONCEPT
+// matcher -- an exploit-shaped request plus a distinctive response or OOB
+// callback match -- and NOT a bare version-string, service-banner, or
+// exposed-panel matcher.
+//
+// Only a match from a template on this list may set Finding.Exploited
+// (and only such a match makes RunCVETemplate return ok=true). Why an
+// allowlist rather than classifying from the JSONL fields: nuclei's
+// per-match JSONL does NOT expose the matcher TYPE. A version-detection
+// template (typically a `dsl: compare_versions(...)` matcher) and a
+// genuine PoC template emit an identical JSONL shape over HTTP -- same
+// `type:"http"`, same `matcher-status:true`, both carry a real raw
+// request, either may or may not carry extracted-results -- so there is
+// no reliable field to tell "the running version merely looks vulnerable"
+// apart from "an exploit primitive was actually reproduced." This is the
+// exact overclaim this package was found making: RunCVETemplate used to
+// mark EVERY matched CVE template Exploited:true, but a large share of
+// nuclei's CVE corpus is detection-only (version/banner/panel), so that
+// trusted a weak signal. Since RunCVETemplate is fed arbitrary
+// wpscan-surfaced CVE IDs (see scan.go's auto-exploit loop), the only
+// zero-false-positive way to claim exploitation is to vet each template
+// by hand and list it here.
+//
+// Adding an entry means: read that exact CVE-XXXX-YYYY.yaml template and
+// confirm its match condition is response/OOB proof of exploitation --
+// NOT a version compare, banner word-match, or default-panel check. Keep
+// this list small and vetted; a CVE not listed here is NOT dropped, it is
+// still reported as a reachable version match (Exploited:false), it just
+// never auto-claims exploitation on a signal nobody verified.
+var cvePoCConfirmingTemplates = map[string]bool{
+	// CVE-2018-17207 (Duplicator leftover-installer exposure): the real
+	// template requests the installer-backup endpoints and word-matches
+	// distinctive installer OUTPUT in the live response (the Duplicator
+	// banner plus "Deployment Path: ..."), i.e. response-content proof the
+	// exposed installer is actually present and reachable -- not a version
+	// string alone. Vetted against the real template; also exercised by
+	// TestRunCVETemplate_ConfirmsRealCVEMatch.
+	"CVE-2018-17207": true,
+}
+
+// isPoCConfirmed reports whether a single nuclei JSONL match is strong
+// enough to claim real exploitation (Exploited:true). It mirrors the
+// conservatism of Scan(), which never marks Exploited on its own and
+// leaves re-verification to scan.go's dedicated checks: a match clears
+// this bar ONLY when BOTH gates hold.
+//
+//  1. It carries a real HTTP request -- the SAME httpShapedRawRequest
+//     check used elsewhere in this file. This alone already rejects every
+//     raw-protocol (network/dns/ssl/tcp) banner-grab template, whose
+//     "request" field is non-HTTP bytes.
+//  2. The match is from a template hand-vetted as request/response-matcher
+//     -based (the cvePoCConfirmingTemplates allowlist), not a bare
+//     version/banner/panel matcher. See that list's doc comment for why
+//     the JSONL fields cannot distinguish the two on their own.
+//
+// `type` and `matcher-status` are additionally required to look like a
+// genuine HTTP matcher hit -- necessary, never sufficient, conditions
+// layered on top of the allowlist.
+func isPoCConfirmed(r nucleiResult) bool {
+	if httpShapedRawRequest(r.Request) == "" {
+		return false
+	}
+	switch t := strings.ToLower(strings.TrimSpace(r.Type)); t {
+	case "", "http", "headless":
+		// real HTTP (or DOM-rendered HTTP) interaction -- a response
+		// matcher is meaningful here. An empty type is tolerated only
+		// because some nuclei builds omit it; the HTTP-request gate above
+		// has already established this was HTTP.
+	default:
+		return false
+	}
+	if !r.MatcherStatus {
+		return false
+	}
+	return cvePoCConfirmingTemplates[strings.ToUpper(strings.TrimSpace(r.TemplateID))]
 }
 
 // Scan runs nuclei against targets (full URLs), invoking onFinding as
@@ -262,19 +369,26 @@ func Scan(ctx context.Context, targets []string, onFinding func(Finding)) error 
 		// panels/files, default credentials, tech-specific
 		// misconfigurations, etc. -headless is additive here (confirmed:
 		// it only adds DOM-XSS/JS-rendered templates on top of the
-		// default set, unlike -dast). -system-chrome makes it reuse the
-		// machine's real installed Chrome instead of nuclei's own
-		// separately-managed copy -- without it, found live, nuclei
-		// happily launched a stale Chromium a completely different tool
-		// (go-rod, for authcrawl) had auto-downloaded into its own cache
-		// directory, rather than either downloading its own or using the
-		// properly-installed browser. That specific leftover happened to
-		// work here, but it's the exact same "silently auto-download/
-		// launch an unmanaged Chromium" shape that once crashed this
-		// whole server with an OOM (see authcrawl's own
-		// launcher.LookPath() fix) -- this closes the same gap for
-		// nuclei.
-		err1 = runNuclei(ctx, tmp.Name(), []string{"-headless", "-system-chrome"}, onFinding)
+		// default set, unlike -dast).
+		//
+		// NO -system-chrome: it was the direct cause of a severe Chrome
+		// leak. With -system-chrome, nuclei drives the installed Chrome as
+		// an EXTERNAL process its go-rod/leakless reaper doesn't manage, so
+		// finished headless tabs were never closed -- they piled up without
+		// bound (live, 2026-11-19: 155 tabs in one browser, machine at 100%
+		// RAM). Dropped after validating the alternative live: WITHOUT
+		// -system-chrome (and with NO page-timeout, so no template's own
+		// work is ever cut short) nuclei still used the installed Chrome but
+		// in leakless-MANAGED mode, closing each tab as its template
+		// finishes -- a realistic multi-target two-pass run peaked at ~67
+		// Chrome processes and SETTLED to ~12, flat, instead of climbing
+		// past 150. Zero coverage cost (identical templates/engine) and no
+		// time limit on any page. The browser is still the installed one
+		// (go-rod's own LookPath finds it), so this does NOT reintroduce
+		// the auto-download OOM shape the flag was originally added to
+		// avoid; procutil.SuperviseTree remains the backstop that reaps the
+		// whole tree when the pass exits.
+		err1 = runNuclei(ctx, tmp.Name(), []string{"-headless", "-headless-bulk-size", headlessBulkSize}, onFinding)
 	}()
 	go func() {
 		defer wg.Done()
@@ -304,7 +418,11 @@ func Scan(ctx context.Context, targets []string, onFinding func(Finding)) error 
 		// dedicated, independently-verifying checks (see
 		// Finding.Exploited's doc comment) instead of trusting this
 		// field.
-		err2 = runNuclei(ctx, tmp.Name(), []string{"-dast", "-fuzz-aggression", "low", "-headless", "-system-chrome"}, onFinding)
+		// -headless WITHOUT -system-chrome for the same reason as pass 1
+		// (see that comment): -system-chrome left this pass's DOM-fuzzing
+		// tabs un-reaped and was the main leaker; leakless-managed Chrome
+		// closes them per-template with no coverage or timing cost.
+		err2 = runNuclei(ctx, tmp.Name(), []string{"-dast", "-fuzz-aggression", "low", "-headless", "-headless-bulk-size", headlessBulkSize}, onFinding)
 	}()
 	wg.Wait()
 
@@ -340,19 +458,31 @@ func Scan(ctx context.Context, targets []string, onFinding func(Finding)) error 
 // all -- the whole point is running the one template this CVE ID
 // names, even if nuclei's own maintainers tagged it intrusive.
 //
-// Exploited is true on Finding here (unlike Scan's own Finding.
-// Exploited, always false) because this genuinely is a real, vetted,
-// community-maintained PoC template that only produces a match by
-// running its own real confirmation logic (a distinctive response,
-// header diff, or callback) -- the same trust bbtool already places in
-// nuclei's template corpus for passive detection, extended here to its
-// exploit-confirmation half, scoped to exactly one already-suspected
-// CVE rather than nuclei's entire template set.
+// Exploited is NOT set on every match here. It used to be -- the old
+// code marked EVERY matched CVE template Exploited:true on the theory
+// that "the template ran its own confirmation logic." That overclaims: a
+// large share of nuclei's CVE corpus is detection-only (version-string /
+// service-banner / exposed-panel matchers), which prove the running
+// version merely LOOKS vulnerable, not that anything was exploited --
+// exactly the "never auto-Exploited on a weak signal" rule this project
+// holds everywhere else. So Exploited (and ok=true) is now reserved for a
+// match that clears isPoCConfirmed: a real HTTP request AND a template
+// hand-vetted as request/response-matcher-based (cvePoCConfirmingTemplates).
 //
-// ok is false whenever nuclei has no template tagged with this exact
-// CVE ID, the binary isn't installed, or the template ran but didn't
-// confirm anything against this target -- never a reason to alter or
-// downgrade whatever finding the caller already has.
+// A match that does NOT clear that bar is DOWNGRADED, not dropped: the
+// returned Finding carries Exploited:false and a "version-matched
+// (reachable), PoC not confirmed" label, so the caller can surface an
+// honest reachable-version note instead of a false exploitation claim. A
+// confirmed match always wins over a weaker one from the same run.
+//
+// ok is true ONLY for a PoC-confirmed match. It is false when nuclei has
+// no template with this exact CVE ID, the binary isn't installed, nothing
+// matched at all, OR the only match(es) were version/banner detections
+// that didn't clear isPoCConfirmed -- in which case the returned Finding
+// still carries the honest downgraded detail (Exploited:false) for a
+// caller that wants to record "reachable, not confirmed." ok=false is
+// never a reason to alter or downgrade whatever finding the caller
+// already has.
 func RunCVETemplate(ctx context.Context, target, cveID string) (Finding, bool) {
 	if !Available() || strings.TrimSpace(target) == "" || strings.TrimSpace(cveID) == "" {
 		return Finding{}, false
@@ -373,6 +503,7 @@ func RunCVETemplate(ctx context.Context, target, cveID string) (Finding, bool) {
 		}
 	}
 	args = append(args, httpproxy.NucleiArgs(ctx)...)
+	args = append(args, ratelimit.NucleiArgs(ctx)...)
 	cmd := exec.CommandContext(ctx, "nuclei", args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -384,8 +515,14 @@ func RunCVETemplate(ctx context.Context, target, cveID string) (Finding, bool) {
 	if err := cmd.Start(); err != nil {
 		return Finding{}, false
 	}
+	// Reap any Chrome this single-CVE run spawns once it has fully exited
+	// (see runNuclei's own call site and procutil.SuperviseTree).
+	if closer, cerr := procutil.SuperviseTree(cmd); cerr == nil && closer != nil {
+		defer closer.Close()
+	}
 
-	var found *Finding
+	var confirmed *Finding
+	var weak *Finding
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -401,30 +538,70 @@ func RunCVETemplate(ctx context.Context, target, cveID string) (Finding, bool) {
 		if severity == "" {
 			severity = "unknown"
 		}
-		f := Finding{
-			TemplateID:  r.TemplateID,
-			Name:        r.Info.Name,
-			Severity:    severity,
-			Host:        r.Host,
-			MatchedAt:   r.MatchedAt,
-			Description: r.Info.Description,
-			RawRequest:  httpShapedRawRequest(r.Request),
-			Exploited:   true,
+		if isPoCConfirmed(r) {
+			confirmed = &Finding{
+				TemplateID:  r.TemplateID,
+				Name:        r.Info.Name,
+				Severity:    severity,
+				Host:        r.Host,
+				MatchedAt:   r.MatchedAt,
+				Description: r.Info.Description,
+				RawRequest:  httpShapedRawRequest(r.Request),
+				Exploited:   true,
+			}
+			break // a PoC-confirmed match against an already-suspected CVE is enough
 		}
-		found = &f
-		break // one confirmed match against one already-suspected CVE is enough
+		// A match that did NOT clear the PoC bar -- a version/banner/panel
+		// detection, or a template not (yet) vetted as response-matcher-
+		// based. Remember the first one so it can be returned as an honest,
+		// DOWNGRADED finding (Exploited:false) if no confirmed match shows
+		// up, instead of either dropping it or overclaiming it. Keep
+		// scanning, in case a later line IS a confirmed match.
+		if weak == nil {
+			const label = "version-matched (reachable), PoC not confirmed"
+			name := r.Info.Name
+			if name != "" {
+				name += " [" + label + "]"
+			} else {
+				name = label
+			}
+			desc := r.Info.Description
+			if desc != "" {
+				desc = label + ": " + desc
+			} else {
+				desc = label
+			}
+			weak = &Finding{
+				TemplateID:  r.TemplateID,
+				Name:        name,
+				Severity:    severity,
+				Host:        r.Host,
+				MatchedAt:   r.MatchedAt,
+				Description: desc,
+				RawRequest:  httpShapedRawRequest(r.Request),
+				Exploited:   false,
+			}
+		}
 	}
 	// Drain and discard the rest of stdout so nuclei's process isn't left
-	// blocked writing to a full pipe buffer after the early break above.
+	// blocked writing to a full pipe buffer after an early break above.
 	go func() {
 		_, _ = io.Copy(io.Discard, stdout)
 	}()
 	_ = cmd.Wait()
 
-	if found == nil {
-		return Finding{}, false
+	if confirmed != nil {
+		return *confirmed, true
 	}
-	return *found, true
+	// A reachable version/banner match but no reproduced PoC: hand back the
+	// honest downgraded finding with ok=false, so the caller does not treat
+	// it as confirmed exploitation. Reserving ok=true for isPoCConfirmed is
+	// what keeps the overclaim from reaching a caller (e.g. scan.go's
+	// auto-exploit loop) that would otherwise mark it Exploited.
+	if weak != nil {
+		return *weak, false
+	}
+	return Finding{}, false
 }
 
 func runNuclei(ctx context.Context, targetsFile string, extraArgs []string, onFinding func(Finding)) error {
@@ -445,6 +622,7 @@ func runNuclei(ctx context.Context, targetsFile string, extraArgs []string, onFi
 	// ZAP/...) too, if one is set -- BBTOOL_PROXY covers this binary's
 	// traffic the same as every in-process http.Client bbtool builds.
 	args = append(args, httpproxy.NucleiArgs(ctx)...)
+	args = append(args, ratelimit.NucleiArgs(ctx)...)
 	cmd := exec.CommandContext(ctx, "nuclei", args...)
 
 	stdout, err := cmd.StdoutPipe()
@@ -461,6 +639,16 @@ func runNuclei(ctx context.Context, targetsFile string, extraArgs []string, onFi
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("nuclei: start: %w", err)
+	}
+	// Tie every Chrome instance this nuclei run spawns (-headless
+	// -system-chrome) to a job object that reaps them the moment this run
+	// has fully exited -- never before, so an in-flight browser mid-task is
+	// untouched. Without this, those Chrome processes outlive nuclei on
+	// both normal completion and ctx cancellation and pile up by the
+	// hundreds across a scan (Windows-only; a no-op elsewhere). See
+	// procutil.SuperviseTree's own doc comment.
+	if closer, cerr := procutil.SuperviseTree(cmd); cerr == nil && closer != nil {
+		defer closer.Close()
 	}
 
 	// 8MB, not the original 1MB: a DAST-pass match's "request"/omitted

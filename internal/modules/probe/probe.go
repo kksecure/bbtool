@@ -20,6 +20,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -187,7 +188,10 @@ func newClient(ctx context.Context) *http.Client {
 			}
 			return nil
 		},
-		Transport: transport,
+		// Wrapped with the scan-wide rate limiter (no-op unless the scan
+		// set one via scope MaxRPS). Every clone that reuses this
+		// Transport (patientClientFor, etc.) inherits the same global cap.
+		Transport: ratelimit.WrapTransport(ctx, transport),
 	}
 }
 

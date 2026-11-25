@@ -50,19 +50,18 @@ func TestHasCredentialShapedBodyField(t *testing.T) {
 	}
 }
 
-func TestTestAPIEndpoint_UnguardedServerRaces(t *testing.T) {
+// TestTestAPIEndpoint_NoCounterYieldsNoFinding is the FP-kill for the API
+// path: newRaceServer exposes no JSON counter, so a racy-but-unmeasurable
+// endpoint no longer produces the old look-alike "possible race" High
+// (successCount >= 2). Without a measured counter double-effect, nothing
+// actionable is reported.
+func TestTestAPIEndpoint_NoCounterYieldsNoFinding(t *testing.T) {
 	srv := newRaceServer(false)
 	defer srv.Close()
 
 	findings := TestAPIEndpoint(context.Background(), srv.Client(), srv.URL, couponEndpoint(), 10, nil)
-	if len(findings) != 1 || findings[0].Exploited {
-		t.Fatalf("expected a non-exploited race-condition finding against the unguarded server, got %+v", findings)
-	}
-	if !strings.Contains(findings[0].Title, "race condition") {
-		t.Errorf("unexpected title: %q", findings[0].Title)
-	}
-	if findings[0].RawRequest == "" {
-		t.Error("expected a captured raw request")
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding without a measurable counter, got %+v", findings)
 	}
 }
 
@@ -106,6 +105,40 @@ func TestTestAPIEndpoint_NeverFiresAgainstCredentialShapedField(t *testing.T) {
 	}
 	if got := calls.Load(); got != 0 {
 		t.Errorf("expected zero requests to ever be sent, got %d", got)
+	}
+}
+
+// TestTestAPIEndpoint_MeasuredDoubleEffectIsExploited mirrors the form
+// path's counter test for the JSON/API entry point: a companion GET on
+// the resource reads the usage counter before and after the burst, and a
+// measured delta of >= 2 is reported as Exploited:true.
+func TestTestAPIEndpoint_MeasuredDoubleEffectIsExploited(t *testing.T) {
+	srv := newCounterServer(false, false)
+	defer srv.Close()
+
+	findings := TestAPIEndpoint(context.Background(), srv.Client(), srv.URL, couponEndpoint(), 10, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly one finding, got %+v", findings)
+	}
+	if !findings[0].Exploited {
+		t.Errorf("expected Exploited:true for a measured double-effect, got %+v", findings[0])
+	}
+	if !strings.Contains(findings[0].Title, "confirmed") {
+		t.Errorf("expected a 'confirmed' title, got %q", findings[0].Title)
+	}
+}
+
+// TestTestAPIEndpoint_DedupedCounterSuppressesFalsePositive: a deduped
+// backend that still returns a success-looking body to the duplicate
+// (old heuristic would raise a High) but increments its counter once ->
+// measured delta 1 -> no finding.
+func TestTestAPIEndpoint_DedupedCounterSuppressesFalsePositive(t *testing.T) {
+	srv := newCounterServer(true, true)
+	defer srv.Close()
+
+	findings := TestAPIEndpoint(context.Background(), srv.Client(), srv.URL, couponEndpoint(), 10, nil)
+	if len(findings) != 0 {
+		t.Fatalf("expected no finding (measured single-effect proves no race), got %+v", findings)
 	}
 }
 

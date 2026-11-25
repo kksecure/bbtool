@@ -3,6 +3,7 @@
 package scope
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -32,6 +33,14 @@ type Scope struct {
 	// phase at all. It's a scan option rather than a scope boundary, but
 	// lives here so it round-trips through the same scope_json column the
 	// scan record already persists, without a separate schema column.
+	//
+	// Defaults ON for backward compatibility: a stored scope_json created
+	// before this option existed has no "enablePortScan" key at all, and
+	// would otherwise unmarshal to false and silently stop port-scanning
+	// on resume. Scope.UnmarshalJSON enforces the documented default --
+	// absent key -> true, explicit true/false -> honored. Every scan
+	// created through the API persists the key explicitly (the field has
+	// no omitempty), so only genuinely pre-field scopes get the default.
 	EnablePortScan bool `json:"enablePortScan"`
 
 	// EnableWPScan controls whether the wpscan phase runs at all against
@@ -182,6 +191,18 @@ type Scope struct {
 	// the two conditions already being explicit opt-ins on their own.
 	APIDocsSource string `json:"apiDocsSource,omitempty"`
 
+	// MaxRPS caps the TOTAL outbound HTTP requests per second the whole
+	// scan may emit across every target host, subdomain, and module
+	// combined (a single global token budget -- see internal/ratelimit).
+	// 0 means no limit (bbtool's historical behavior). Set from the new-
+	// scan "requests per second" slider (1-100) so a scan can stay under a
+	// bug-bounty program's stated rate cap (e.g. 10 req/s). Clamped to
+	// [0,100] by Normalized. Note: it throttles bbtool's own Go HTTP
+	// traffic and is passed to nuclei (-rate-limit); browser-driven crawl
+	// (authcrawl via Chrome) and external tools are not token-bucketed by
+	// it.
+	MaxRPS int `json:"maxRps,omitempty"`
+
 	// EnableMassAssignmentTest opts into submitting a real write
 	// request per documented write endpoint (that has a companion GET
 	// at the same path) with one extra, UNDOCUMENTED, privilege-shaped
@@ -241,6 +262,40 @@ type Scope struct {
 	// excluded by the user who requested this feature.
 	EnableVerticalBOLAWriteTest bool `json:"enableVerticalBOLAWriteTest"`
 
+	// EnableAggressiveExploit opts into the most intrusive, real-impact
+	// exploitation steps bbtool is capable of -- the ones deliberately
+	// held behind an explicit switch because running them performs a real
+	// destructive/irreversible action or an inherently guess-driven
+	// attempt. OFF by default (so default behavior is unchanged), and
+	// when off EVERY capability below is a complete no-op. It gates:
+	//   - apibola: a real mutate-then-REVERT write on a non-sensitive
+	//     field to positively prove a BOLA write took effect (a real,
+	//     if reverted, change on the target).
+	//   - bizlogic: completing a tampered checkout to prove the server
+	//     accepted the tampered total. Only ever finalized when it does
+	//     NOT result in a real paid order (zero/negative resulting total,
+	//     or an order-record created before any payment step); a flow
+	//     that would charge real money is NOT auto-completed even here.
+	//   - log4shell/ssti/lfirce: escalation to a CONFIRMED remote code
+	//     execution proof. The executed payload only performs a unique,
+	//     benign out-of-band callback (proving arbitrary code ran) -- it
+	//     never runs a destructive command or drops a persistent shell.
+	//   - grpcscan/wsscan: actively invoking a reflected gRPC method /
+	//     exchanging a WebSocket frame to demonstrate the auth bypass
+	//     reaches real data (read-shaped methods only; create/delete-
+	//     shaped names are still skipped).
+	//   - tokenpredict: predicting the next security token and verifying
+	//     it validates, against a TESTER-OWNED account only, without
+	//     performing the destructive action the token would authorize.
+	// Every one of these still reports Exploited:true ONLY on a real,
+	// independently-confirmed result (benign RCE callback, read-back,
+	// validated token, etc.) -- this switch widens what is ATTEMPTED, it
+	// never loosens what counts as confirmed. Payment/crypto/financial
+	// and email/notification actions remain excluded regardless (same
+	// sensitiveActionRe rule as EnableVerticalBOLAWriteTest). Intended
+	// only for targets whose program rules permit active exploitation.
+	EnableAggressiveExploit bool `json:"enableAggressiveExploit"`
+
 	// EnableBlindSQLiExtractionTest opts into the real-data-extraction
 	// phase of internal/modules/blindsqli: once a parameter is
 	// confirmed boolean-blind-SQL-injectable (that detection itself is
@@ -280,6 +335,14 @@ type Scope struct {
 	// actually test or confirm anything, it only adds a best-effort,
 	// fire-and-forget navigation call so there's something to watch.
 	EnableVisibleBrowserDemo bool `json:"enableVisibleBrowserDemo"`
+
+	// EnableLiveBrowser routes every outbound request of this scan
+	// through its own in-process Live Tap (internal/livetap) so the UI's
+	// live pane can show each request every check sends and what the
+	// target answered, labelled by module. Observe-only: the tap streams
+	// responses through untouched and never synthesizes one, so no
+	// check's confirmation logic sees anything different.
+	EnableLiveBrowser bool `json:"enableLiveBrowser"`
 
 	// SingleHostOnly restricts the whole scan to exactly RootDomain --
 	// the subfinder subdomain-enumeration recon phase is skipped
@@ -500,6 +563,24 @@ func burpMCPAddrOrDefault(addr string) string {
 }
 
 // Validate checks that the scope is well-formed enough to run a scan.
+// UnmarshalJSON decodes a scope_json blob while honoring the documented
+// backward-compatibility default for EnablePortScan: a blob missing the
+// "enablePortScan" key (one persisted before the option existed) decodes
+// to EnablePortScan=true rather than the zero value false, so resuming or
+// rescanning such a scan keeps port-scanning as it did originally. A blob
+// that DOES carry the key (every scan created since the option was added)
+// has it honored exactly, true or false. The type alias breaks the method
+// set so this does not recurse into itself.
+func (s *Scope) UnmarshalJSON(data []byte) error {
+	type rawScope Scope
+	tmp := rawScope{EnablePortScan: true} // default-on unless the key says otherwise
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	*s = Scope(tmp)
+	return nil
+}
+
 func (s Scope) Validate() error {
 	root := strings.TrimSpace(strings.ToLower(s.RootDomain))
 	if root == "" {
@@ -577,6 +658,17 @@ func (s Scope) Normalized() Scope {
 
 	singlePageURL := strings.TrimSpace(s.SinglePageURL)
 
+	// Clamp the request-rate cap to [0,100]: 0 = no limit, and the slider
+	// that feeds it tops out at 100 req/s. A negative value (malformed
+	// input) is treated as no limit rather than an error.
+	maxRPS := s.MaxRPS
+	if maxRPS < 0 {
+		maxRPS = 0
+	}
+	if maxRPS > 100 {
+		maxRPS = 100
+	}
+
 	return Scope{
 		RootDomain:                    strings.TrimSpace(strings.ToLower(s.RootDomain)),
 		AllowPatterns:                 norm(s.AllowPatterns),
@@ -592,8 +684,10 @@ func (s Scope) Normalized() Scope {
 		CookieCredentials:             cookieCreds,
 		EnableAuthHardeningTest:       s.EnableAuthHardeningTest,
 		EnableBusinessLogicTest:       s.EnableBusinessLogicTest,
+		EnableAggressiveExploit:       s.EnableAggressiveExploit,
 		EnableRaceConditionTest:       s.EnableRaceConditionTest,
 		APIDocsSource:                 strings.TrimSpace(s.APIDocsSource),
+		MaxRPS:                        maxRPS,
 		EnableMassAssignmentTest:      s.EnableMassAssignmentTest,
 		EnableStoredXSSTest:           s.EnableStoredXSSTest,
 		EnableRequestSmugglingTest:    s.EnableRequestSmugglingTest,
@@ -601,6 +695,7 @@ func (s Scope) Normalized() Scope {
 		EnableBlindSQLiExtractionTest: s.EnableBlindSQLiExtractionTest,
 		EnableCVELookup:               s.EnableCVELookup,
 		EnableVisibleBrowserDemo:      s.EnableVisibleBrowserDemo,
+		EnableLiveBrowser:             s.EnableLiveBrowser,
 		SingleHostOnly:                s.SingleHostOnly || singlePageURL != "",
 		SinglePageURL:                 singlePageURL,
 		// Meaningless without a SinglePageURL to seed from -- see this

@@ -31,6 +31,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -58,7 +59,7 @@ func newClient(ctx context.Context) *http.Client {
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Jar:       jar,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -93,13 +94,55 @@ func looksLikeLoginPage(body string) bool {
 	return strings.Contains(strings.ToLower(body), `type="password"`) || strings.Contains(strings.ToLower(body), "type='password'")
 }
 
-// personalizedTokenRe extracts an email address from a page's body --
-// a very common thing an authenticated/personalized page reflects
-// somewhere ("logged in as...", an account settings field, ...) and,
-// critically, something a generic/similar-length page of unrelated
-// content (a different route entirely that just happens to render at a
-// similar byte length) would essentially never coincidentally contain.
-var personalizedTokenRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+// emailTokenRe extracts an email address from a page's body -- a very
+// common thing an authenticated/personalized page reflects somewhere
+// ("logged in as...", an account settings field, ...) and, critically,
+// something a generic/similar-length page of unrelated content (a
+// different route entirely that just happens to render at a similar byte
+// length) would essentially never coincidentally contain.
+var emailTokenRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+
+// csrfJSONRe / csrfAttrRe capture a CSRF / XSRF / authenticity /
+// session token -- a per-session, high-entropy random string that an
+// authenticated page routinely embeds (a <meta> tag, a hidden form
+// field, or inline JSON state) and that an unrelated page of similar
+// length would never coincidentally contain. A 16+ character value is
+// required so a short or dictionary-ish value can never qualify. Two
+// shapes are matched: a JSON/attribute `key: "value"` pair, and an
+// HTML `name="csrf..." value/content="..."` field (Rails/Django-style).
+var (
+	csrfJSONRe = regexp.MustCompile(`(?i)(?:csrf[-_]?token|xsrf[-_]?token|authenticity_?token|_csrf|session[-_]?token)["']?\s*[:=]\s*["']([A-Za-z0-9._\-+/=]{16,})["']`)
+	csrfAttrRe = regexp.MustCompile(`(?i)name=["'](?:csrf[-_]?token|xsrf[-_]?token|authenticity_?token|_csrf|csrfmiddlewaretoken|session[-_]?token)["'][^>]{0,120}?(?:value|content)=["']([A-Za-z0-9._\-+/=]{16,})["']`)
+
+	// accountIDRe captures a per-user account/user/customer id echoed in
+	// the page's own JSON state. A 6+ character value is required so a
+	// tiny, coincidental numeric id (a list index, a count) can't match.
+	accountIDRe = regexp.MustCompile(`(?i)["'](?:user_?id|account_?id|customer_?id|profile_?id)["']\s*:\s*["']?([A-Za-z0-9_\-]{6,})`)
+
+	// usernameRe captures a username echoed in the page's own JSON state
+	// (the lowest-confidence signal, denylisted below against generic
+	// role words that aren't actually per-user).
+	usernameRe = regexp.MustCompile(`(?i)["'](?:username|user_?name|login|handle)["']\s*:\s*["']([A-Za-z0-9._\-]{4,})["']`)
+)
+
+// genericUsernames are values that commonly appear as a STATIC, sitewide
+// username-shaped string rather than the logged-in user's own per-user
+// identity -- the same false-positive class genericEmailLocalParts
+// guards against for email addresses.
+var genericUsernames = map[string]bool{
+	"admin": true, "administrator": true, "user": true, "guest": true,
+	"test": true, "support": true, "example": true, "unknown": true,
+	"null": true, "undefined": true, "root": true, "demo": true,
+}
+
+// firstSubmatch returns the first capture group of re in body, or "".
+func firstSubmatch(re *regexp.Regexp, body string) string {
+	m := re.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
 
 // genericEmailLocalParts are local-parts (the part before "@") that
 // commonly appear as a STATIC, sitewide address printed on every page
@@ -118,22 +161,43 @@ var genericEmailLocalParts = map[string]bool{
 	"webmaster": true, "hello": true,
 }
 
-// extractPersonalizedToken returns a concrete, identifying string found
-// in body, if any -- used to require the SAME real personalized content
-// (not just a similar byte length) came back for a second request.
-// Skips a match whose local-part looks like a generic, sitewide address
-// (see genericEmailLocalParts) rather than treating it as proof of
-// real personalization.
+// extractPersonalizedToken returns a concrete, identifying, stable per-
+// session string found in body, if any -- used to require the SAME real
+// personalized content (not just a similar byte length) came back for a
+// second request. It tries, in descending order of confidence: a high-
+// entropy CSRF/XSRF/authenticity/session token, an email address, a
+// per-user account/user id, and finally a username echo. Generic,
+// sitewide values that aren't actually per-user (support@ addresses,
+// "admin"/"guest" usernames) are rejected rather than treated as proof
+// of real personalization. When nothing qualifies it returns ok=false,
+// and the caller reports NOTHING -- a length-only match alone is too
+// weak to confirm cache deception without a false-positive risk.
 func extractPersonalizedToken(body string) (string, bool) {
-	m := personalizedTokenRe.FindString(body)
-	if m == "" {
-		return "", false
+	// 1. Highest confidence: a per-session CSRF/session token value.
+	if tok := firstSubmatch(csrfJSONRe, body); tok != "" {
+		return tok, true
 	}
-	local, _, ok := strings.Cut(m, "@")
-	if ok && genericEmailLocalParts[strings.ToLower(local)] {
-		return "", false
+	if tok := firstSubmatch(csrfAttrRe, body); tok != "" {
+		return tok, true
 	}
-	return m, true
+	// 2. An email address (the original signal), minus generic sitewide
+	//    addresses printed identically on every page.
+	if m := emailTokenRe.FindString(body); m != "" {
+		local, _, ok := strings.Cut(m, "@")
+		if !(ok && genericEmailLocalParts[strings.ToLower(local)]) {
+			return m, true
+		}
+	}
+	// 3. A per-user account/user id echoed in the page's JSON state.
+	if tok := firstSubmatch(accountIDRe, body); tok != "" {
+		return tok, true
+	}
+	// 4. A username echo (lowest confidence; denylisted against generic
+	//    role words that aren't actually per-user).
+	if tok := firstSubmatch(usernameRe, body); tok != "" && !genericUsernames[strings.ToLower(tok)] {
+		return tok, true
+	}
+	return "", false
 }
 
 // Test checks pageURL (fetched with authClient, an authenticated
@@ -158,16 +222,21 @@ func Test(ctx context.Context, authClient *http.Client, pageURL string, onAttemp
 		return nil // nothing personalized/authenticated to test here
 	}
 
-	// When the genuine page carries a concrete personalized token (an
-	// email address, most commonly), require it to also appear in both
-	// the deceptive-path response and the anonymous one below -- a
-	// same-length response is NOT proof it's the same real personalized
-	// page rather than a generic/similar-length page of unrelated
-	// content (a different route entirely) that happens to fall within
-	// the 20% length tolerance. When no such token can be extracted,
-	// fall back to the length-only check alone rather than silently
-	// suppressing every finding for an app with no such token to find.
+	// Require a concrete, stable per-session token (a CSRF/session token,
+	// an email address, a per-user account id, or a username echo) from
+	// the authenticated baseline, and require that SAME token to reappear
+	// in both the deceptive-path response and the anonymous one below.
+	// A same-length response is NOT proof it's the same real personalized
+	// page rather than a generic/similar-length page of unrelated content
+	// (a different route entirely) that happens to fall within the 20%
+	// length tolerance. When no such token can be extracted, report
+	// NOTHING: a length-only match alone is too weak to confirm cache
+	// deception without a false-positive risk (a coincidental same-length
+	// route would otherwise be reported, and a real one missed).
 	genuineToken, haveToken := extractPersonalizedToken(genuineBody)
+	if !haveToken {
+		return nil
+	}
 
 	anonClient := newClient(ctx)
 
@@ -187,7 +256,7 @@ func Test(ctx context.Context, authClient *http.Client, pageURL string, onAttemp
 	if anonStatus, anonBody, _, _, err := fetch(ctx, anonClient, pageURL); err == nil &&
 		anonStatus >= 200 && anonStatus < 300 && !looksLikeLoginPage(anonBody) &&
 		closeEnough(len(anonBody), len(genuineBody)) &&
-		(!haveToken || strings.Contains(anonBody, genuineToken)) {
+		strings.Contains(anonBody, genuineToken) {
 		return nil
 	}
 
@@ -220,7 +289,7 @@ func Test(ctx context.Context, authClient *http.Client, pageURL string, onAttemp
 		if !closeEnough(len(body), len(genuineBody)) {
 			continue // doesn't look like the same real page -- probably a genuine 404/different route
 		}
-		if haveToken && !strings.Contains(body, genuineToken) {
+		if !strings.Contains(body, genuineToken) {
 			continue // similar length, but not the SAME real personalized content
 		}
 
@@ -228,10 +297,13 @@ func Test(ctx context.Context, authClient *http.Client, pageURL string, onAttemp
 		if httpcheck.LooksLikeBlockPage(anonBody) || httpcheck.LooksLikeClientRedirect(anonBody) {
 			continue
 		}
-		anonAlsoSucceeds := anonErr == nil && anonStatus >= 200 && anonStatus < 300 && !looksLikeLoginPage(anonBody) && closeEnough(len(anonBody), len(genuineBody))
-		if anonAlsoSucceeds && haveToken {
-			anonAlsoSucceeds = strings.Contains(anonBody, genuineToken)
-		}
+		// The decisive second-observer step: a completely separate,
+		// unauthenticated client must reach the SAME real personalized
+		// content at the deceptive URL -- proven by the per-session token
+		// reappearing, not merely a coincidental same-length response.
+		anonAlsoSucceeds := anonErr == nil && anonStatus >= 200 && anonStatus < 300 &&
+			!looksLikeLoginPage(anonBody) && closeEnough(len(anonBody), len(genuineBody)) &&
+			strings.Contains(anonBody, genuineToken)
 		if !anonAlsoSucceeds {
 			continue
 		}

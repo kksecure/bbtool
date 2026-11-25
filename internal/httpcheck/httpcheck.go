@@ -205,10 +205,63 @@ func LooksLikeUnrelatedLoginRedirect(requestedURL, finalURL, body string) bool {
 	if finalURL == "" || finalURL == requestedURL {
 		return false // no redirect happened -- whatever this content is, it's what was actually asked for
 	}
-	if u, err := url.Parse(requestedURL); err == nil && loginPathSegmentRe.MatchString(u.Path) {
+	if PathIsLoginShaped(requestedURL) {
 		return false // the candidate itself is login-shaped -- landing on a login form is expected/interesting
 	}
 	return loginFormFieldRe.MatchString(body)
+}
+
+// PathIsLoginShaped reports whether rawURL's own path is unambiguously
+// login/auth-shaped (/login, /sign-in, /sso, /authentication, ...) --
+// the carve-out LooksLikeUnrelatedLoginRedirect and RedirectedAway's
+// callers use to keep a candidate that is ITSELF meant to reach a login
+// page: landing on (or being redirected to) a login page is then the
+// expected, genuinely interesting result, not noise.
+func PathIsLoginShaped(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return loginPathSegmentRe.MatchString(u.Path)
+}
+
+// RedirectedAway reports whether a probe for requestedURL was, after
+// following redirects, served from a DIFFERENT location than it asked for
+// -- a different host, or a different path (ignoring a trailing-slash
+// difference and an http->https scheme upgrade on the same host+path).
+//
+// For content-discovery probers (fuzz, sensitive-file / certificate
+// checks) a redirect to somewhere else means the path does not serve its
+// own content at all: the server is bouncing the request to a catch-all
+// landing page, and following that redirect and then trusting the final
+// 200's status/length is exactly what turns a blanket redirect into
+// thousands of bogus "reachable path" hits. Confirmed live 2026-11-17 (a
+// full amazon.fr scan): every subdomain 301'd EVERY path -- /.env,
+// /actuator/health, and a random nonexistent path alike -- to
+// www.amazon.fr/<section>, and the followed 200 homepage was filed as
+// 2031 bogus reachable-path hits plus two HIGH "exposed .env file"
+// findings. This is deliberately broader than
+// LooksLikeUnrelatedLoginRedirect, which only caught the subset that
+// happened to land on a login form: this catches ANY off-path/off-host
+// bounce. A genuine directory redirect (/admin -> /admin/) and a plain
+// http->https scheme upgrade on the same path are NOT flagged. Callers
+// that want to still report a candidate which is ITSELF login-shaped
+// (/login redirecting to a canonical login URL is the interesting
+// result) gate this with PathIsLoginShaped, the same carve-out the login
+// check makes.
+func RedirectedAway(requestedURL, finalURL string) bool {
+	if finalURL == "" || finalURL == requestedURL {
+		return false // no redirect happened -- this is what was actually asked for
+	}
+	req, err1 := url.Parse(requestedURL)
+	fin, err2 := url.Parse(finalURL)
+	if err1 != nil || err2 != nil {
+		return false // can't parse one of them -- don't suppress on a guess
+	}
+	if !strings.EqualFold(req.Host, fin.Host) {
+		return true // bounced to a different host entirely
+	}
+	return strings.TrimRight(req.Path, "/") != strings.TrimRight(fin.Path, "/")
 }
 
 // LooksPresent applies a conservative "is this really there" heuristic:

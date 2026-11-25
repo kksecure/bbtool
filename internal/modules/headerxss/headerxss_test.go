@@ -6,6 +6,7 @@ import (
 	"html"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -107,16 +108,51 @@ func TestTestHeaderValue_UnescapedHTML_NoVerifier_GradesMedium(t *testing.T) {
 	}
 }
 
-func TestTestHeaderValue_UnescapedJSON_GradesMedium(t *testing.T) {
+// TestTestHeaderValue_UnescapedJSON_IsInformationalNotStoredXSS locks in
+// the false-positive fix: a header value echoed unescaped into a JSON API
+// response is a real reflection but NOT cross-site scripting (a browser
+// never parses a JSON body as HTML), so it must be surfaced at the
+// informational level with a non-"Stored XSS" title, never as a Medium
+// "Stored XSS" the way markerConfirmed's raw-substring-anywhere check used
+// to report it.
+func TestTestHeaderValue_UnescapedJSON_IsInformationalNotStoredXSS(t *testing.T) {
 	srv, _ := newFakeHeaderStoreServer(t, "True-Client-IP")
 	defer srv.Close()
 
 	findings := TestHeaderValue(context.Background(), srv.Client(), srv.URL+"/inject", []string{srv.URL + "/check-json"}, nil, nil)
 	if len(findings) != 1 {
-		t.Fatalf("expected exactly 1 finding (JSON API response is a valid confirmation shape), got %d: %+v", len(findings), findings)
+		t.Fatalf("expected exactly 1 (informational) finding for a JSON reflection, got %d: %+v", len(findings), findings)
 	}
-	if findings[0].Severity != SeverityMedium || findings[0].Exploited {
-		t.Errorf("expected Medium/Exploited:false, got %q/%v", findings[0].Severity, findings[0].Exploited)
+	f := findings[0]
+	if f.Severity != SeverityInfo {
+		t.Errorf("expected informational severity for a non-HTML (JSON) reflection, got %q", f.Severity)
+	}
+	if f.Exploited {
+		t.Error("expected Exploited:false -- a JSON reflection is not XSS on its own")
+	}
+	if strings.Contains(f.Title, "Stored XSS") {
+		t.Errorf("a non-HTML reflection must NOT be titled \"Stored XSS\", got %q", f.Title)
+	}
+}
+
+// TestTestHeaderValue_UnescapedHTML_StillStoredXSS is the positive
+// counterpart: the SAME unescaped reflection, this time in a real HTML
+// response, must still be graded Medium "Stored XSS" (execution
+// unconfirmed without a verifier).
+func TestTestHeaderValue_UnescapedHTML_StillStoredXSS(t *testing.T) {
+	srv, _ := newFakeHeaderStoreServer(t, "True-Client-IP")
+	defer srv.Close()
+
+	findings := TestHeaderValue(context.Background(), srv.Client(), srv.URL+"/inject", []string{srv.URL + "/check-html"}, nil, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly 1 finding, got %d: %+v", len(findings), findings)
+	}
+	f := findings[0]
+	if f.Severity != SeverityMedium || f.Exploited {
+		t.Errorf("expected Medium/Exploited:false, got %q/%v", f.Severity, f.Exploited)
+	}
+	if !strings.Contains(f.Title, "Stored XSS") {
+		t.Errorf("an unescaped reflection in a real HTML response should be titled \"Stored XSS\", got %q", f.Title)
 	}
 }
 

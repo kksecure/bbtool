@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"bbtool/internal/htmlform"
@@ -80,7 +81,7 @@ func TestTest_VulnerableFixtureConfirmsRCE(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(vulnerableHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding (one confirmed param, LFI payloads tried in order until first hit), got %+v", findings)
 	}
@@ -127,7 +128,7 @@ func TestTest_EchoingNonPHPHandlerConfirmsLFINotRCE(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(echoingNonPHPHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
@@ -144,7 +145,7 @@ func TestTest_SafeFixtureProducesNoFindings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(safeHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings against a non-vulnerable fixture, got %+v", findings)
 	}
@@ -168,7 +169,7 @@ func TestTest_LFIOnlyFixtureConfirmsFileReadNotRCE(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(lfiOnlyHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
@@ -182,7 +183,7 @@ func TestTest_LFIOnlyFixtureConfirmsFileReadNotRCE(t *testing.T) {
 }
 
 func TestTest_UnreachableTargetProducesNoFindings(t *testing.T) {
-	findings := Test(context.Background(), newClient(context.Background()), "http://127.0.0.1:1/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), "http://127.0.0.1:1/?page=home", false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings against an unreachable target, got %+v", findings)
 	}
@@ -218,7 +219,7 @@ func TestTest_ChainsIntoProcSelfEnvironAfterConfirmedLinuxLFI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(procSelfEnvironHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
@@ -237,7 +238,7 @@ func TestTest_NoLeakedContentWhenEnvironLooksLikeAnOrdinaryPage(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(lfiOnlyHandler))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
@@ -264,7 +265,7 @@ func TestTest_NoLeakedContentAttemptedForWindowsLFI(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/?page=home", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}
@@ -287,6 +288,111 @@ func postFormLFIHandler(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("<html><body>normal page content</body></html>"))
 }
 
+// --- aggressive-mode log-poisoning LFI->RCE escalation ---
+
+// logPoisonFormHandler simulates a real PHP app with include($_POST[
+// 'document']): a confirmed POST-form-field LFI (etc/passwd), where every
+// request's User-Agent is written verbatim to an in-memory "access log",
+// and including that log path executes any PHP found in it (exactly what a
+// real log-poisoning LFI->RCE does). When executePHP is false the log is
+// returned as inert text instead (the raw PHP visible but never run) --
+// the reflection-not-execution case that must NOT be confirmed as RCE.
+func logPoisonFormHandler(executePHP bool) http.HandlerFunc {
+	var mu sync.Mutex
+	var accessLog strings.Builder
+	rce := regexp.MustCompile(`shell_exec\('echo \$\(\((\d+)\*(\d+)\)\)'\)`)
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		accessLog.WriteString(r.UserAgent() + "\n")
+		logContent := accessLog.String()
+		mu.Unlock()
+
+		r.ParseForm()
+		param := r.PostFormValue("document")
+		switch {
+		case strings.Contains(param, "etc/passwd"):
+			w.Write([]byte("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"))
+		case strings.Contains(param, "var/log/") && strings.Contains(param, "access.log"):
+			if executePHP {
+				if m := rce.FindStringSubmatch(logContent); m != nil {
+					a, _ := strconv.Atoi(m[1])
+					b, _ := strconv.Atoi(m[2])
+					fmt.Fprintf(w, "%d", a*b) // the poisoned PHP line executed
+					return
+				}
+			}
+			w.Write([]byte(logContent)) // raw log, no execution
+		default:
+			w.Write([]byte("<html><body>normal page content</body></html>"))
+		}
+	}
+}
+
+func TestTestForm_AggressiveLogPoisoningEscalatesToRCE(t *testing.T) {
+	srv := httptest.NewServer(logPoisonFormHandler(true))
+	defer srv.Close()
+
+	form := htmlform.Form{Action: "/", Method: "POST", Inputs: []htmlform.Input{
+		{Name: "document", Type: "text"},
+	}}
+	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, true, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly one finding, got %+v", findings)
+	}
+	f := findings[0]
+	if f.Severity != SeverityCritical || !f.Exploited {
+		t.Errorf("expected Critical/Exploited=true confirmed RCE, got severity=%q exploited=%v", f.Severity, f.Exploited)
+	}
+	if !strings.Contains(f.Title, "Remote code execution") {
+		t.Errorf("expected an RCE-confirmed title, got %q", f.Title)
+	}
+	if !strings.Contains(f.Title, "log poisoning") {
+		t.Errorf("expected the log-poisoning technique named in the title, got %q", f.Title)
+	}
+}
+
+func TestTestForm_AggressiveLogPoisonReflectionNotMistakenForRCE(t *testing.T) {
+	// LFI is confirmed and the log IS poisoned, but the "app" returns the
+	// raw log text instead of executing it -- the product never appears,
+	// only the operands inside the reflected PHP. Must stay at High LFI.
+	srv := httptest.NewServer(logPoisonFormHandler(false))
+	defer srv.Close()
+
+	form := htmlform.Form{Action: "/", Method: "POST", Inputs: []htmlform.Input{
+		{Name: "document", Type: "text"},
+	}}
+	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, true, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly one finding, got %+v", findings)
+	}
+	f := findings[0]
+	if f.Severity != SeverityHigh {
+		t.Errorf("expected High (LFI-only, reflection must not confirm RCE), got %q", f.Severity)
+	}
+	if strings.Contains(f.Title, "Remote code execution") {
+		t.Errorf("did not expect an RCE title when the log was only reflected, got %q", f.Title)
+	}
+}
+
+func TestTestForm_NotAggressiveNeverAttemptsLogPoisoning(t *testing.T) {
+	// A fully log-poison-RCE-capable app, but aggressive=false -- escalation
+	// must never be attempted, proving the opt-in is a true no-op and the
+	// POST-field path stays at confirmed file-read (High) as before.
+	srv := httptest.NewServer(logPoisonFormHandler(true))
+	defer srv.Close()
+
+	form := htmlform.Form{Action: "/", Method: "POST", Inputs: []htmlform.Input{
+		{Name: "document", Type: "text"},
+	}}
+	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, false, nil)
+	if len(findings) != 1 {
+		t.Fatalf("expected exactly one finding, got %+v", findings)
+	}
+	if findings[0].Severity != SeverityHigh {
+		t.Errorf("expected High (no escalation with aggressive=false), got %q", findings[0].Severity)
+	}
+}
+
 func TestTestForm_ConfirmsLFIViaPOSTField(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(postFormLFIHandler))
 	defer srv.Close()
@@ -294,7 +400,7 @@ func TestTestForm_ConfirmsLFIViaPOSTField(t *testing.T) {
 	form := htmlform.Form{Action: "/", Method: "POST", Inputs: []htmlform.Input{
 		{Name: "document", Type: "text"},
 	}}
-	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, nil)
+	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding via the POST form field, got %+v", findings)
 	}
@@ -320,7 +426,7 @@ func TestTestForm_DelegatesGETFormToQueryStringPathWithRCEEscalation(t *testing.
 	form := htmlform.Form{Action: "/", Method: "GET", Inputs: []htmlform.Input{
 		{Name: "page", Type: "text"},
 	}}
-	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, nil)
+	findings := TestForm(context.Background(), newClient(context.Background()), srv.URL+"/", form, false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected exactly one finding, got %+v", findings)
 	}

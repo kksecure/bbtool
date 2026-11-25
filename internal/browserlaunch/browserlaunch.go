@@ -4,10 +4,71 @@
 package browserlaunch
 
 import (
+	"context"
 	"os"
+	"sync"
 
 	"github.com/go-rod/rod/lib/launcher"
 )
+
+// defaultMaxTabs bounds how many browser tabs (pages) bbtool's own
+// go-rod modules may hold open AT ONCE across the WHOLE process, no
+// matter how many separate browsers (xssverify's shared one, authcrawl's
+// per-login one, demobrowser's) are alive. A new tab blocks until an
+// earlier one is released, so memory from open pages stays flat instead
+// of growing with the number of modules/hosts running concurrently. This
+// is deliberately modest: each Chrome tab is a real renderer process
+// (plus GPU/utility helpers), so a handful open at once is already
+// several hundred MB.
+const defaultMaxTabs = 8
+
+var (
+	tabGateMu sync.Mutex
+	tabGate   chan struct{}
+)
+
+// ConfigureMaxTabs sets the process-wide open-tab ceiling enforced by
+// AcquireTab. Call it once at startup (before any browser work) with a
+// positive n; n <= 0 is ignored. Safe to call before or after the gate
+// is first used -- a later call resizes it for tabs acquired from then
+// on. Not calling it at all leaves the gate at defaultMaxTabs.
+func ConfigureMaxTabs(n int) {
+	if n <= 0 {
+		return
+	}
+	tabGateMu.Lock()
+	tabGate = make(chan struct{}, n)
+	tabGateMu.Unlock()
+}
+
+func gate() chan struct{} {
+	tabGateMu.Lock()
+	defer tabGateMu.Unlock()
+	if tabGate == nil {
+		tabGate = make(chan struct{}, defaultMaxTabs)
+	}
+	return tabGate
+}
+
+// AcquireTab reserves one slot in the process-wide open-tab gate,
+// blocking until a slot is free or ctx is cancelled. On success it
+// returns a release function that MUST be called (via defer) once the
+// tab is closed, so the slot is handed to the next waiter. On ctx
+// cancellation it returns a non-nil error and a no-op release that is
+// still safe to call. Every bbtool-owned go-rod page creation should sit
+// behind this so the total number of live tabs is bounded regardless of
+// how many browsers or callers exist -- "a fixed number open, the next
+// one only once an earlier one finishes."
+func AcquireTab(ctx context.Context) (release func(), err error) {
+	g := gate()
+	select {
+	case g <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-g }) }, nil
+	case <-ctx.Done():
+		return func() {}, ctx.Err()
+	}
+}
 
 // New returns launcher.New(), with --no-sandbox already set if the
 // current process is running as root. Chromium refuses to start as

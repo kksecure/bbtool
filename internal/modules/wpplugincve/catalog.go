@@ -19,6 +19,7 @@ import (
 
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -93,7 +94,7 @@ func randomHex(n int) string {
 func httpClient(ctx context.Context, timeout time.Duration) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: timeout, Transport: transport}
+	return &http.Client{Timeout: timeout, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // doGet's own body-read cap is httpcheck.CompareCap (not a locally

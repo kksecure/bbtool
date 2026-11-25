@@ -59,6 +59,7 @@ import (
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/oob"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -116,7 +117,7 @@ func bccPayload(host string) string {
 func newClient(ctx context.Context) *http.Client {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
 	httpproxy.Apply(ctx, transport)
-	return &http.Client{Timeout: 20 * time.Second, Transport: transport}
+	return &http.Client{Timeout: 20 * time.Second, Transport: ratelimit.WrapTransport(ctx, transport)}
 }
 
 // Test attempts the technique above against form (found at pageURL),

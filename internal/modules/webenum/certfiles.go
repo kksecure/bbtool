@@ -189,8 +189,12 @@ func CheckCertificateFiles(ctx context.Context, client *http.Client, baseURL str
 		status, length, body, rawReq := res.Status, res.Length, res.Body, res.RawReq
 		time.Sleep(150 * time.Millisecond) // stay a polite scanner, same stagger as CheckSensitivePaths
 
-		if status != 0 && httpcheck.LooksLikeUnrelatedLoginRedirect(requestedURL, res.FinalURL, body) {
-			continue // see LooksLikeUnrelatedLoginRedirect's own doc comment
+		if status != 0 && httpcheck.RedirectedAway(requestedURL, res.FinalURL) && !httpcheck.PathIsLoginShaped(requestedURL) {
+			// Bounced to a different host/path entirely -- the certificate/
+			// key file is not served at this path. See httpcheck.Redirected-
+			// Away (subsumes the older login-wall-only check; live amazon.fr
+			// catch-all-redirect case).
+			continue
 		}
 
 		baselines := []httpcheck.Baseline{baseline}

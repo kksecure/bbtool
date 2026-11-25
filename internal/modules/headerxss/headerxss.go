@@ -71,6 +71,12 @@ const (
 	// independently confirmed.
 	SeverityCritical = "critical"
 	SeverityMedium   = "medium"
+	// SeverityInfo is used when the client-supplied header value was
+	// reflected unescaped but ONLY into a non-HTML response (a JSON API
+	// body, debug output, ...) that a browser never parses as HTML -- that
+	// is not cross-site scripting on its own, so it must never be reported
+	// as "Stored XSS"; it is surfaced at this informational level instead.
+	SeverityInfo = "info"
 
 	// maxPagesToRecheck bounds how many already-known pages get
 	// rechecked per header attempt -- storedxss.go's own identical
@@ -124,37 +130,37 @@ func randomMarker() string {
 // function's only job is causing the real side effect of storing
 // headerValue somewhere; TestHeaderValue's own later checks look for
 // where (if anywhere) it resurfaces.
-func sendHeaderValue(ctx context.Context, client *http.Client, targetURL, headerName, headerValue string) (status int, body string, rawReq string, err error) {
+func sendHeaderValue(ctx context.Context, client *http.Client, targetURL, headerName, headerValue string) (status int, body string, contentType string, rawReq string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", "", "", err
 	}
 	req.Header.Set(headerName, headerValue)
 	raw := rawreq.CaptureWithCookies(req, client.Jar)
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", raw, err
+		return 0, "", "", raw, err
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	return resp.StatusCode, string(b), raw, nil
+	return resp.StatusCode, string(b), resp.Header.Get("Content-Type"), raw, nil
 }
 
-func fetchBody(ctx context.Context, client *http.Client, u string) (string, error) {
+func fetchBody(ctx context.Context, client *http.Client, u string) (body string, contentType string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return string(raw), nil
+	return string(raw), resp.Header.Get("Content-Type"), nil
 }
 
 // markerConfirmed reports whether payload appears verbatim, unescaped
@@ -170,6 +176,22 @@ func fetchBody(ctx context.Context, client *http.Client, u string) (string, erro
 // shape, not a hypothetical one.
 func markerConfirmed(body, payload string) bool {
 	return strings.Contains(body, payload)
+}
+
+// looksLikeHTML reports whether a response a marker was found in is one a
+// real browser would actually parse as HTML (and could therefore execute
+// injected markup in) -- mirrors storedxss.looksLikeHTML exactly: trust an
+// explicit Content-Type first, then fall back to sniffing the body for the
+// usual HTML-document landmarks. A marker that survives unescaped only in
+// a JSON/plain-text/debug response is NOT stored XSS, so this is the gate
+// that keeps the "Stored XSS" title off that case (see TestHeaderValue's
+// own emission).
+func looksLikeHTML(contentType, body string) bool {
+	if contentType != "" {
+		return strings.Contains(strings.ToLower(contentType), "html")
+	}
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<body")
 }
 
 // TestHeaderValue tries each of candidateHeaders as a header on one
@@ -204,7 +226,7 @@ func TestHeaderValue(ctx context.Context, client *http.Client, targetURL string,
 		if onAttempt != nil {
 			onAttempt(fmt.Sprintf("trying header %s: %s at %s", headerName, payload, targetURL))
 		}
-		status, injectBody, injectRawReq, err := sendHeaderValue(ctx, client, targetURL, headerName, payload)
+		status, injectBody, injectContentType, injectRawReq, err := sendHeaderValue(ctx, client, targetURL, headerName, payload)
 		if err != nil || status >= 400 {
 			continue
 		}
@@ -226,17 +248,24 @@ func TestHeaderValue(ctx context.Context, client *http.Client, targetURL string,
 			if ctx.Err() != nil {
 				return nil
 			}
-			var body string
+			var body, bodyContentType string
 			var berr error
 			if i == 0 {
 				body = injectBody
+				bodyContentType = injectContentType
 			} else {
 				if onAttempt != nil {
 					onAttempt("checking " + checkURL + " for the stored header-value marker")
 				}
-				body, berr = fetchBody(ctx, client, checkURL)
+				body, bodyContentType, berr = fetchBody(ctx, client, checkURL)
 			}
 			rawFoundSomewhere := berr == nil && markerConfirmed(body, payload)
+			// The raw reflection only counts toward a "Stored XSS" claim if
+			// it landed in a response a browser would actually parse as HTML.
+			// A header value echoed unescaped into a JSON API body or debug
+			// output is a real reflection, but NOT cross-site scripting --
+			// that case is reported at the informational level below instead.
+			rawFoundInHTML := rawFoundSomewhere && looksLikeHTML(bodyContentType, body)
 
 			domConfirmed := false
 			if !rawFoundSomewhere && verifier != nil {
@@ -244,9 +273,59 @@ func TestHeaderValue(ctx context.Context, client *http.Client, targetURL string,
 					onAttempt("checking " + checkURL + " for the marker rendered in the live DOM (client-side JS, not just the raw HTTP response)")
 				}
 				domConfirmed = verifier.ConfirmMarkerRendered(ctx, checkURL, marker)
+				if !domConfirmed {
+					// Fall through to the reveal-click fallback exactly as
+					// storedxss/apiendpoint.go does: a stored header value
+					// (e.g. a persisted lastLoginIp) is routinely rendered
+					// only behind a safe, read-only "view details"/"see more"
+					// interaction, never on plain page load. The reveal
+					// targeting is already allowlist- and dangerousActionWords-
+					// guarded (see ConfirmMarkerRenderedAfterReveal), so this
+					// adds no new FP surface.
+					if onAttempt != nil {
+						onAttempt("checking " + checkURL + " for the marker rendered live in the DOM after a safe, read-only reveal click (e.g. a product card opening a details view)")
+					}
+					domConfirmed = verifier.ConfirmMarkerRenderedAfterReveal(ctx, checkURL, marker)
+				}
 			}
 			if !rawFoundSomewhere && !domConfirmed {
 				continue
+			}
+
+			fetchNote := fmt.Sprintf("then fetching %s, found", checkURL)
+			if i == 0 {
+				// The injection request's OWN response already contained
+				// it -- no separate fetch of a "later" page was needed or
+				// performed, an even stronger/simpler signal than the
+				// stored/second-order case every other checkURL covers.
+				fetchNote = "that SAME request's own response already contained"
+			}
+
+			// A raw reflection that landed ONLY in a non-HTML response (a
+			// JSON API body, debug output, ...) and was not separately
+			// confirmed as a live DOM element is a real unescaped reflection,
+			// but a browser never parses that response as HTML, so it is NOT
+			// cross-site scripting on its own. Report it honestly at the
+			// informational level -- never as "Stored XSS", never Exploited,
+			// no execution verification attempted (there is nothing to
+			// execute). This is the markerConfirmed-is-a-raw-substring-anywhere
+			// false-positive gate.
+			if !domConfirmed && !rawFoundInHTML {
+				return []Finding{{
+					Title:     fmt.Sprintf("Client-supplied %q header value reflected unescaped (non-HTML response)", headerName),
+					Severity:  SeverityInfo,
+					Exploited: false,
+					Description: fmt.Sprintf(
+						"Sending %s (a fake, non-existent HTML tag used purely as an unambiguous marker) as the %q header on a "+
+							"request to %s, %s that exact tag verbatim and unescaped -- but in a response a browser never parses "+
+							"as HTML (a JSON API body, debug output, or similar), so this is NOT cross-site scripting by itself. "+
+							"It is still worth noting: the client-supplied header is 100%% attacker-controlled and echoed/stored "+
+							"without escaping, so if any OTHER view ever renders this same value as HTML it would become stored XSS.",
+						payload, headerName, targetURL, fetchNote),
+					Evidence:   payload,
+					URL:        checkURL,
+					RawRequest: injectRawReq,
+				}}
 			}
 
 			severity, exploited := SeverityMedium, false
@@ -265,7 +344,7 @@ func TestHeaderValue(ctx context.Context, client *http.Client, targetURL string,
 					if ctx.Err() != nil {
 						break
 					}
-					if _, _, _, rerr := sendHeaderValue(ctx, client, targetURL, headerName, execPayload); rerr != nil {
+					if _, _, _, _, rerr := sendHeaderValue(ctx, client, targetURL, headerName, execPayload); rerr != nil {
 						continue
 					}
 					if confirmed, shot := verifier.ConfirmGET(ctx, checkURL, marker); confirmed {
@@ -285,19 +364,11 @@ func TestHeaderValue(ctx context.Context, client *http.Client, targetURL string,
 				}
 			}
 
-			where := "a server-rendered page or JSON API response"
-			if domConfirmed && !rawFoundSomewhere {
+			where := "a server-rendered HTML page"
+			if domConfirmed && !rawFoundInHTML {
 				where = "a live DOM element rendered by this page's own client-side JavaScript (the raw HTTP response never " +
 					"contains it at all -- this page's own JS fetches and decodes the stored value separately, e.g. from a " +
 					"JWT token, and inserts it into the DOM unsanitized)"
-			}
-			fetchNote := fmt.Sprintf("then fetching %s, found", checkURL)
-			if i == 0 {
-				// The injection request's OWN response already contained
-				// it -- no separate fetch of a "later" page was needed or
-				// performed, an even stronger/simpler signal than the
-				// stored/second-order case every other checkURL covers.
-				fetchNote = "that SAME request's own response already contained"
 			}
 
 			return []Finding{{

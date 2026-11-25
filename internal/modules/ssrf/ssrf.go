@@ -54,6 +54,7 @@ import (
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/modules/apischema"
 	"bbtool/internal/oob"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -114,7 +115,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return http.ErrUseLastResponse
@@ -378,8 +379,18 @@ func TestAPIEndpoint(ctx context.Context, client *http.Client, baseURL string, e
 		if f := testFileReadParam(ctx, name, get); f != nil {
 			return f
 		}
-		if f := testBlacklistBypassParam(ctx, name, get); f != nil {
-			return f
+		if testBlacklistBypassParam(ctx, name, get) != nil {
+			// A blacklist-bypass hit is a PRECONDITION only -- the app's
+			// filter not rejecting the encoded form the same way it rejected
+			// the plain form proves the filter is string-shaped, NOT that the
+			// request actually reached an internal service (it could fail
+			// differently for an unrelated reason). Same precondition-only FP
+			// class as the protocol-scheme signal: report the confirmed
+			// blind-SSRF ONLY if a real OOB callback confirms, and DROP the
+			// unproven signal otherwise (testBlindOOB returns the Critical/
+			// Exploited:true finding or nil -- oobConfirmOrDrop's semantics in
+			// *Finding form).
+			return testBlindOOB(ctx, confirmer, name, get, onAttempt)
 		}
 		return testBlindOOB(ctx, confirmer, name, get, onAttempt)
 	}
@@ -443,11 +454,27 @@ func testQueryParam(ctx context.Context, client *http.Client, u *url.URL, name s
 	if f := testFileReadParam(ctx, name, get); f != nil {
 		return []Finding{*f}
 	}
-	if f := testBlacklistBypassParam(ctx, name, get); f != nil {
-		return append([]Finding{*f}, testInternalPortScanIfWarranted(ctx, u, name, onAttempt)...)
+	if testBlacklistBypassParam(ctx, name, get) != nil {
+		// A blacklist-bypass hit is a PRECONDITION only, not evidence the
+		// request reached an internal service -- on its own it fires just as
+		// readily where the encoded form merely fails differently (a parse
+		// error, etc.) with no real SSRF. Same precondition-only FP class as
+		// the protocol-scheme signal: report the confirmed blind-SSRF ONLY if
+		// a real OOB callback confirms the request left the server, and DROP
+		// the unproven signal otherwise (see oobConfirmOrDrop). The internal
+		// port scan stays gated on this same precondition as its own,
+		// independently double-reproduced confirmation path (see portscan.go),
+		// appended to whatever the OOB check concludes.
+		return append(oobConfirmOrDrop(ctx, confirmer, name, get, onAttempt),
+			testInternalPortScanIfWarranted(ctx, u, name, onAttempt)...)
 	}
-	if f := testProtocolSchemeParam(ctx, name, get, decoyGet); f != nil {
-		return []Finding{*f}
+	if testProtocolSchemeParam(ctx, name, get, decoyGet) != nil {
+		// A protocol-scheme acceptance is a PRECONDITION, not evidence --
+		// on its own it floods tracking/marketing params the app merely
+		// reflects (see oobConfirmOrDrop). Report it ONLY if a real OOB
+		// callback confirms the request actually left the server; drop it
+		// otherwise.
+		return oobConfirmOrDrop(ctx, confirmer, name, get, onAttempt)
 	}
 	if f := testBlindOOB(ctx, confirmer, name, get, onAttempt); f != nil {
 		return []Finding{*f}
@@ -498,8 +525,11 @@ func testFormField(ctx context.Context, client *http.Client, pageURL string, for
 	if f := testFileReadParam(ctx, name, post); f != nil {
 		return []Finding{*f}
 	}
-	if f := testBlacklistBypassParam(ctx, name, post); f != nil {
-		return []Finding{*f}
+	if testBlacklistBypassParam(ctx, name, post) != nil {
+		// Precondition-only signal -- confirm via a real OOB callback or drop
+		// it, exactly like testQueryParam's identical reasoning (see
+		// oobConfirmOrDrop).
+		return oobConfirmOrDrop(ctx, confirmer, name, post, onAttempt)
 	}
 	if f := testBlindOOB(ctx, confirmer, name, post, onAttempt); f != nil {
 		return []Finding{*f}

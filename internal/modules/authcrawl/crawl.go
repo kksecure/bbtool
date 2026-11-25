@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"bbtool/internal/ratelimit"
+
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/proto"
 	"golang.org/x/net/html"
@@ -30,15 +32,111 @@ func NetworkCookieParams(cookies []*http.Cookie, forURL string) []*proto.Network
 	}
 	out := make([]*proto.NetworkCookieParam, 0, len(cookies))
 	for _, c := range cookies {
-		out = append(out, &proto.NetworkCookieParam{
-			Name:   c.Name,
-			Value:  c.Value,
-			URL:    forURL,
-			Domain: c.Domain,
-			Path:   c.Path,
-		})
+		p := &proto.NetworkCookieParam{
+			Name:     c.Name,
+			Value:    c.Value,
+			URL:      forURL,
+			Domain:   c.Domain,
+			Path:     c.Path,
+			Secure:   c.Secure,
+			HTTPOnly: c.HttpOnly,
+		}
+		// Preserve SameSite so a cross-subdomain SSO session cookie keeps
+		// being sent on the app's own cross-site auth/API XHRs. Omitting it
+		// makes Chromium treat the cookie as SameSite=Lax and withhold it
+		// cross-site -- the replayed browser then silently acts logged-out.
+		// Chromium requires Secure alongside SameSite=None or it drops the
+		// cookie, so set it in that case (http.Cookie parsing already forces
+		// Secure for a None cookie too). An unspecified SameSite is left
+		// empty so the browser applies its own default -- never a downgrade.
+		switch c.SameSite {
+		case http.SameSiteNoneMode:
+			p.SameSite = proto.NetworkCookieSameSiteNone
+			p.Secure = true
+		case http.SameSiteLaxMode:
+			p.SameSite = proto.NetworkCookieSameSiteLax
+		case http.SameSiteStrictMode:
+			p.SameSite = proto.NetworkCookieSameSiteStrict
+		}
+		out = append(out, p)
 	}
 	return out
+}
+
+// sessionVerifyWindow / sessionVerifyPollInterval bound VerifyCookieSession's
+// wait for a client-side auth guard to bounce the page to a login page.
+// A modern SPA can ACCEPT the pasted cookie (the document loads 200) yet
+// still redirect to /login a second or two later, once its own token-
+// refresh/XHR handshake fails on a replayed session -- so a single check
+// right after load misses it. Polled across this window instead; sized a
+// little above the ~4s real bounce observed live on a Next.js target.
+// var (not const) only so tests can shrink the window; production always
+// uses these values.
+var sessionVerifyWindow = 9 * time.Second
+var sessionVerifyPollInterval = 1 * time.Second
+
+// VerifyCookieSession loads baseURL in a real browser tab with cookies
+// applied and reports whether the app actually stays logged in, rather
+// than bouncing to a login page. It exists because a supplied session
+// cookie can be accepted at the HTTP layer (and even by /api/auth/session)
+// yet still leave the SPA logged out: a client-side token-issue/refresh
+// handshake that fails on a replayed (rotated) session redirects the
+// browser to /login, so an authenticated crawl silently sees only public
+// pages. Confirmed live (2026-11-12, arkenone.arken.legal): valid session
+// cookie, /api/auth/session 200, but /api/auth/issue-token 400 -> every
+// /api/proxy call 401 -> client bounced to /auth/login ~4s after load.
+//
+// Fails OPEN: any error opening/navigating the tab returns authed=true so
+// a transient browser hiccup never wrongly blocks a genuinely-working
+// crawl. Only a positively-observed login bounce returns false. landedURL
+// is the page's final URL, for the log/finding.
+func (b *Browser) VerifyCookieSession(ctx context.Context, baseURL string, cookies []*http.Cookie) (authed bool, landedURL string) {
+	page, release, err := b.openPage(ctx)
+	if err != nil {
+		return true, ""
+	}
+	defer release()
+	if len(cookies) > 0 {
+		_ = page.SetCookies(NetworkCookieParams(cookies, baseURL))
+	}
+	if err := navigateWithRetry(page, baseURL); err != nil {
+		return true, ""
+	}
+	// Judge by the state at the END of a short window, not the first
+	// dead-looking sample. A client-side auth guard can bounce to a login
+	// page a second or two AFTER load (it waits on an XHR/token call to
+	// fail first -- the real arken case), and conversely a legit SSO
+	// handshake can transit a login-shaped URL mid-flight before landing
+	// authenticated; waiting out the window and judging the final state
+	// handles both.
+	//
+	// SessionLooksDead is given the page's CURRENT URL as the "expected"
+	// one, deliberately NOT baseURL. Passing baseURL would turn the ordinary
+	// root->/dashboard redirect that almost every app does on login into the
+	// "redirected to a different URL carrying a password field" signal the
+	// moment ANY password field exists on the landed page (a change-password
+	// widget, a hidden re-auth input) -- a false "dead" that would wrongly
+	// block a perfectly good authenticated crawl. With the current URL as
+	// expected, that URL-change signal stays off on the normal redirect, and
+	// detection rests on the reliable login-FORM shape (a password field AND
+	// a username/email field in the same form), which is exactly what a real
+	// bounce-to-login page has. Fail-open everywhere else keeps a working
+	// crawl safe.
+	deadCheck := func() bool {
+		landedURL = currentURL(page, baseURL)
+		return SessionLooksDead(page, landedURL)
+	}
+	deadline := time.Now().Add(sessionVerifyWindow)
+	dead := deadCheck()
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return true, landedURL // fail open on cancellation
+		case <-time.After(sessionVerifyPollInterval):
+		}
+		dead = deadCheck()
+	}
+	return !dead, landedURL
 }
 
 // dangerousLinkRe matches link paths that likely trigger a state change
@@ -220,9 +318,33 @@ const menuToggleSelector = `[aria-haspopup], [aria-expanded], [role="tab"], ` +
 // up entirely in JS is a well-documented, common pattern across modern
 // React/Vue/Angular SPAs (bottom tab bars, mobile-app-shaped nav being
 // the single most common instance), not specific to any one target.
-const navButtonSelector = `nav button, nav a:not([href]), nav a[href="#"], nav [role="button"], nav [role="link"], ` +
-	`[role="navigation"] button, [role="navigation"] a:not([href]), [role="navigation"] a[href="#"], ` +
-	`[role="navigation"] [role="button"], [role="navigation"] [role="link"]`
+// navButtonSelector is built from every (navigation container x clickable
+// shape) pair. The containers are a semantic <nav>/role="navigation" AND
+// the equally-common SIDEBAR conventions -- <aside>, or an element whose
+// class name contains "sidebar"/"side-nav" -- that a large share of
+// dashboard SPAs use for their PRIMARY navigation instead of a <nav>
+// element. Confirmed needed by a real dashboard target (arken.legal): its
+// left-hand primary nav (Client Manager, Analytics, Arken Solutions, ...)
+// lives in a sidebar, not a <nav>, so a <nav>/role=navigation-only
+// selector would never click-discover any of it if those items are
+// JS-only (no real href). Widening the container set is FP-safe by design:
+// the click loop below only ever enqueues a candidate whose click
+// ACTUALLY changed the route (routeAwareKey before != after), so a
+// non-navigating sidebar control (a collapse toggle, a theme switch) is
+// clicked at most once and contributes no page.
+var navButtonSelector = buildNavButtonSelector()
+
+func buildNavButtonSelector() string {
+	containers := []string{`nav`, `[role="navigation"]`, `aside`, `[class*="sidebar" i]`, `[class*="side-nav" i]`}
+	clickables := []string{`button`, `a:not([href])`, `a[href="#"]`, `[role="button"]`, `[role="link"]`}
+	parts := make([]string, 0, len(containers)*len(clickables))
+	for _, c := range containers {
+		for _, cl := range clickables {
+			parts = append(parts, c+" "+cl)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
 
 // maxNavButtonClicksPerPage bounds how many navButtonSelector candidates
 // get tried per page -- each one that DOES navigate costs a full extra
@@ -932,21 +1054,37 @@ func (b *Browser) Crawl(ctx context.Context, startURL string, maxPages int, logi
 		capturedAuthHeader string
 	)
 	hijackRouter := page.HijackRequests()
-	addHijack := func(resourceType proto.NetworkResourceType) {
-		_ = hijackRouter.Add("*", resourceType, func(h *rod.Hijack) {
-			method := h.Request.Method()
-			reqURL := h.Request.URL()
-			// Same scope discipline enqueue (below) already applies to
-			// discovered LINKS: a request to a third-party host (a CDN,
-			// an analytics/ads beacon, an embedded widget's own backend)
-			// observed only because the page happened to load it must
-			// never become an injection-testing TARGET later -- that
-			// would silently send attack payloads at infrastructure
-			// this scan was never authorized to touch.
-			if reqURL == nil || !strings.EqualFold(reqURL.Host, effectiveHost) {
-				h.ContinueRequest(&proto.FetchContinueRequest{})
-				return
-			}
+	// The scan-wide rate limiter (scope MaxRPS) also governs THIS live
+	// browser's own requests when a cap is set -- otherwise a single page
+	// load (its document + dozens of scripts/images/fonts/XHRs) would burst
+	// far past the cap the Go-side HTTP clients already respect. lim is nil
+	// when no cap is set, in which case only XHR/Fetch are intercepted (for
+	// capture, exactly as before) and nothing is throttled.
+	lim := ratelimit.FromContext(ctx)
+	handle := func(h *rod.Hijack) {
+		method := h.Request.Method()
+		reqURL := h.Request.URL()
+		// Same scope discipline enqueue (below) already applies to
+		// discovered LINKS: a request to a third-party host (a CDN,
+		// an analytics/ads beacon, an embedded widget's own backend)
+		// observed only because the page happened to load it must
+		// never become an injection-testing TARGET later -- that
+		// would silently send attack payloads at infrastructure
+		// this scan was never authorized to touch. Third-party requests
+		// are also NOT counted against the target's own rate budget.
+		if reqURL == nil || !strings.EqualFold(reqURL.Host, effectiveHost) {
+			h.ContinueRequest(&proto.FetchContinueRequest{})
+			return
+		}
+		// In-scope request to the target host: spend one token from the
+		// scan-wide budget before it goes out (no-op when lim is nil). On
+		// cancellation Wait returns an error we ignore and still continue,
+		// so a tearing-down browser never leaves a request hung.
+		_ = lim.Wait(ctx)
+		// Capture only the request types worth replaying as API endpoints
+		// (XHR/Fetch); the other resource types are intercepted solely so
+		// they draw from the rate budget above.
+		if capturableResourceType(h.Request.Type()) {
 			contentType := hijackContentType(h.Request)
 			body := h.Request.Body()
 			authHeader := hijackAuthorizationHeader(h.Request)
@@ -965,11 +1103,39 @@ func (b *Browser) Crawl(ctx context.Context, startURL string, maxPages int, logi
 				capturedAuthHeader = authHeader
 			}
 			capturedMu.Unlock()
-			h.ContinueRequest(&proto.FetchContinueRequest{})
-		})
+		}
+		h.ContinueRequest(&proto.FetchContinueRequest{})
 	}
-	addHijack(proto.NetworkResourceTypeXHR)
-	addHijack(proto.NetworkResourceTypeFetch)
+	// Always intercept XHR/Fetch (needed for SPA API capture). When a rate
+	// cap is active, also intercept every other ordinary resource type so
+	// the browser's WHOLE request stream is throttled, not just its API
+	// calls -- handler matching is by URL pattern only ("*" matches all),
+	// so one shared handler serves every registered resource type and the
+	// first match wins (go-rod HijackRouter dispatch); the extra entries
+	// only widen which types Chrome pauses.
+	interceptTypes := []proto.NetworkResourceType{
+		proto.NetworkResourceTypeXHR,
+		proto.NetworkResourceTypeFetch,
+	}
+	if lim != nil {
+		interceptTypes = append(interceptTypes,
+			proto.NetworkResourceTypeDocument,
+			proto.NetworkResourceTypeStylesheet,
+			proto.NetworkResourceTypeImage,
+			proto.NetworkResourceTypeMedia,
+			proto.NetworkResourceTypeFont,
+			proto.NetworkResourceTypeScript,
+			proto.NetworkResourceTypeTextTrack,
+			proto.NetworkResourceTypeManifest,
+			proto.NetworkResourceTypePing,
+			proto.NetworkResourceTypeCSPViolationReport,
+			proto.NetworkResourceTypePreflight,
+			proto.NetworkResourceTypeOther,
+		)
+	}
+	for _, rt := range interceptTypes {
+		_ = hijackRouter.Add("*", rt, handle)
+	}
 	go hijackRouter.Run()
 	// Stop, not MustStop: see login.go's identical attemptLogin fix --
 	// MustStop() panics if ctx's deadline already passed, which would

@@ -2,10 +2,12 @@ package cvematch
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain points trickestCVEBase/exploitDBCSVURL at an address that
@@ -174,6 +176,50 @@ func TestExploitDBPoCs_FindsMatchAndFlagsDosType(t *testing.T) {
 	}
 	if !strings.Contains(dosMatch[0].Note, "denial-of-service") {
 		t.Errorf("expected a dos-type warning note, got %q", dosMatch[0].Note)
+	}
+}
+
+// TestExploitDBPoCs_TruncatedBodyDoesNotHang is the regression test for
+// the live incident where a whole scan wedged for 33 minutes in the
+// probe phase: fetchExploitDBIndex's parse loop treated EVERY read error
+// as "skip one malformed row" and `continue`d. A malformed row is a
+// *csv.ParseError and recovers, but an underlying reader failure (here a
+// body truncated below its declared Content-Length, which the client
+// surfaces as a persistent io.ErrUnexpectedEOF) is permanent: csv.Reader
+// returns the same error on every subsequent Read and never reaches EOF,
+// so the old `continue` spun a 100%-CPU infinite loop forever while
+// holding exploitDBIndexMu and starving every other PoC lookup. The fix
+// must bail out on any non-ParseError read error. A watchdog turns a
+// regression into a failed test instead of a hung test run.
+func TestExploitDBPoCs_TruncatedBodyDoesNotHang(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Declare far more bytes than we actually write, then return so
+		// the connection closes mid-body. The client's body Read then
+		// returns io.ErrUnexpectedEOF -- a non-ParseError error that
+		// recurs on every subsequent Read.
+		w.Header().Set("Content-Length", "1000000")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, "id,file,description,codes,verified,type\n1,exploits/x.py,partial row with no newline and a dangling field")
+	}))
+	defer srv.Close()
+
+	origURL := exploitDBCSVURL
+	exploitDBCSVURL = srv.URL
+	resetExploitDBIndexForTest()
+	defer func() { exploitDBCSVURL = origURL; resetExploitDBIndexForTest() }()
+
+	done := make(chan struct{})
+	go func() {
+		// We only care that this RETURNS; it legitimately yields no PoCs
+		// because the index fetch fails. The point is it must not spin.
+		_ = exploitDBPoCs(context.Background(), srv.Client(), "CVE-2021-41773")
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("exploitDBPoCs hung on a truncated body -- the parse loop is spinning on a persistent read error instead of bailing out (regression of the 33-minute probe-phase hang)")
 	}
 }
 

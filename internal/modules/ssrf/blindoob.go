@@ -36,6 +36,30 @@ import (
 // SUPPRESS behavior and this project's standing no-false-positives-by-
 // design rule: a real negative OOB check is stronger evidence of "not
 // vulnerable" than silence would be, never just a weaker positive.
+
+// oobConfirmOrDrop turns a precondition-only signal into a strict
+// pass/fail: the caller reached here because a weak precondition matched
+// (e.g. a non-HTTP scheme wasn't rejected the way an obviously-invalid
+// one is), but that precondition PROVES NOTHING on its own -- it fires
+// just as readily on an ordinary parameter the app merely reflects
+// (tracking/marketing params like at_campaign/trk/utm_* are the live FP
+// class this was added for: boursobank, 2026-11-18, ~34 "may accept
+// gopher://" findings on pure tracking params). So instead of emitting
+// an unproven "verify manually" finding, this attempts a real OOB
+// callback on the same parameter: a received callback is a genuine blind
+// SSRF (reported Critical/Exploited:true), and ANYTHING else -- no
+// callback, or no OOB provider configured -- reports NOTHING. No
+// unproven precondition is ever surfaced as a finding, matching this
+// project's standing "don't report a precondition you can't confirm"
+// rule (see rscdos's fingerprint-only correction and h2smuggling's
+// redirect-only suppression).
+func oobConfirmOrDrop(ctx context.Context, confirmer oob.Confirmer, paramName string, get func(string) (fetchResult, string, error), onAttempt func(string)) []Finding {
+	if oobF := testBlindOOB(ctx, confirmer, paramName, get, onAttempt); oobF != nil {
+		return []Finding{*oobF}
+	}
+	return nil
+}
+
 func testBlindOOB(ctx context.Context, confirmer oob.Confirmer, paramName string, get func(string) (fetchResult, string, error), onAttempt func(string)) *Finding {
 	if confirmer == nil {
 		return nil

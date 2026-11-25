@@ -37,7 +37,7 @@ func newFakeSafeWhereJSFetcher() whereJSFetcher {
 }
 
 func TestWhereJSBooleanBlind_ConfirmsRealInjection(t *testing.T) {
-	f, ok := testWhereJSBooleanBlind(context.Background(), newFakeVulnerableWhereJSFetcher(), "original", "test param", "http://example.com/", nil)
+	f, ok := testWhereJSBooleanBlind(context.Background(), newFakeVulnerableWhereJSFetcher(), "original", "test param", "http://example.com/", false, nil)
 	if !ok {
 		t.Fatal("expected a boolean-blind finding against a genuinely injectable fake backend")
 	}
@@ -50,7 +50,7 @@ func TestWhereJSBooleanBlind_ConfirmsRealInjection(t *testing.T) {
 }
 
 func TestWhereJSBooleanBlind_NoFindingAgainstSafeApp(t *testing.T) {
-	_, ok := testWhereJSBooleanBlind(context.Background(), newFakeSafeWhereJSFetcher(), "original", "test param", "http://example.com/", nil)
+	_, ok := testWhereJSBooleanBlind(context.Background(), newFakeSafeWhereJSFetcher(), "original", "test param", "http://example.com/", false, nil)
 	if ok {
 		t.Error("expected no finding when the response never varies regardless of the injected condition")
 	}
@@ -68,9 +68,100 @@ func TestWhereJSBooleanBlind_DynamicContentNotConfirmed(t *testing.T) {
 		// reference to compare against.
 		return 200, strings.Repeat("x", call*50), "", nil
 	}
-	_, ok := testWhereJSBooleanBlind(context.Background(), f, "original", "test param", "http://example.com/", nil)
+	_, ok := testWhereJSBooleanBlind(context.Background(), f, "original", "test param", "http://example.com/", false, nil)
 	if ok {
 		t.Error("expected no finding when the baseline itself drifts between rounds (dynamic content, not a stable oracle)")
+	}
+}
+
+// newExtractableWhereJSFetcher simulates a backend that genuinely
+// concatenates the injected value into a MongoDB $where JS expression
+// AND really evaluates it against a live document whose comma-joined
+// field names are `secret`. It understands the exact expression shapes
+// the extraction phase emits ((...).length<=N and (...).charCodeAt(P)>C)
+// plus the (1)/(0) confirmation probes, so a correct binary search
+// reconstructs `secret` character by character -- the $where analogue of
+// blindsqli's extractable-version fake backend.
+func newExtractableWhereJSFetcher(secret string) whereJSFetcher {
+	const trueBody = "match: original record padding padding padding padding"
+	const falseBody = "no"
+	lenRe := regexp.MustCompile(`\.length<=(\d+)`)
+	charRe := regexp.MustCompile(`\.charCodeAt\((\d+)\)>(\d+)`)
+	return func(ctx context.Context, payload string) (int, string, string, error) {
+		cond := func() bool {
+			if m := charRe.FindStringSubmatch(payload); m != nil {
+				pos, _ := strconv.Atoi(m[1])
+				code, _ := strconv.Atoi(m[2])
+				if pos < 0 || pos >= len(secret) {
+					return false
+				}
+				return int(secret[pos]) > code
+			}
+			if m := lenRe.FindStringSubmatch(payload); m != nil {
+				n, _ := strconv.Atoi(m[1])
+				return len(secret) <= n
+			}
+			if strings.Contains(payload, "(1)") {
+				return true
+			}
+			if strings.Contains(payload, "(0)") {
+				return false
+			}
+			return true // untouched original baseline
+		}()
+		if cond {
+			return 200, trueBody, "", nil
+		}
+		return 200, falseBody, "", nil
+	}
+}
+
+// TestWhereJSBooleanBlind_ExtractsRealFieldNames proves the opt-in
+// extraction phase pulls a real, plausibility-gated value (the matched
+// document's field names, which always contain _id) out of a genuinely
+// injectable backend via the confirmed boolean oracle.
+func TestWhereJSBooleanBlind_ExtractsRealFieldNames(t *testing.T) {
+	const secret = "_id,user,passwordHash"
+	f, ok := testWhereJSBooleanBlind(context.Background(), newExtractableWhereJSFetcher(secret), "original", "test param", "http://example.com/", true, nil)
+	if !ok {
+		t.Fatal("expected a finding against an extractable backend")
+	}
+	if !f.Exploited || f.Severity != SeverityHigh {
+		t.Errorf("expected Exploited=true, High severity, got %+v", f)
+	}
+	if !strings.Contains(f.Title, "extracted real document field names") {
+		t.Errorf("expected an extraction-titled finding, got title %q", f.Title)
+	}
+	if !strings.Contains(f.Evidence, secret) || !strings.Contains(f.Description, secret) {
+		t.Errorf("expected extracted value %q echoed in evidence/description, got evidence=%q desc=%q", secret, f.Evidence, f.Description)
+	}
+}
+
+// TestWhereJSBooleanBlind_ExtractionGatedOff confirms default behavior is
+// unchanged: with extract=false the same extractable backend yields only
+// the injection-point-confirmed finding, never an extraction.
+func TestWhereJSBooleanBlind_ExtractionGatedOff(t *testing.T) {
+	f, ok := testWhereJSBooleanBlind(context.Background(), newExtractableWhereJSFetcher("_id,user,passwordHash"), "original", "test param", "http://example.com/", false, nil)
+	if !ok {
+		t.Fatal("expected the injection point to still confirm")
+	}
+	if strings.Contains(f.Title, "extracted") {
+		t.Errorf("extraction must not run when gated off, got title %q", f.Title)
+	}
+}
+
+// TestWhereJSBooleanBlind_ImplausibleExtractionFallsBack locks in the
+// plausibility gate: a confirmed oracle whose extracted value lacks the
+// universal _id field must NOT be reported as extracted data -- it falls
+// back to the ordinary injection-point-only finding instead of fabricating
+// a "real data" claim.
+func TestWhereJSBooleanBlind_ImplausibleExtractionFallsBack(t *testing.T) {
+	f, ok := testWhereJSBooleanBlind(context.Background(), newExtractableWhereJSFetcher("aaa,bbb,ccc"), "original", "test param", "http://example.com/", true, nil)
+	if !ok {
+		t.Fatal("expected the injection point to still confirm")
+	}
+	if strings.Contains(f.Title, "extracted") {
+		t.Errorf("implausible extraction (no _id) must not be reported as extracted data, got title %q", f.Title)
 	}
 }
 
@@ -192,7 +283,7 @@ func TestWhereInjection_QueryParamEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	findings := TestWhereInjection(context.Background(), srv.Client(), srv.URL+"/search?category=fizzy", "", nil)
+	findings := TestWhereInjection(context.Background(), srv.Client(), srv.URL+"/search?category=fizzy", "", false, nil)
 	if len(findings) == 0 {
 		t.Fatal("expected a finding against a genuinely vulnerable query parameter")
 	}
@@ -209,7 +300,7 @@ func TestWhereInjection_SafeAppProducesNoFinding(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	findings := TestWhereInjection(context.Background(), srv.Client(), srv.URL+"/search?category=fizzy", "", nil)
+	findings := TestWhereInjection(context.Background(), srv.Client(), srv.URL+"/search?category=fizzy", "", false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings against a safe app, got %+v", findings)
 	}

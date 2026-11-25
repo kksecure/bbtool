@@ -1021,6 +1021,55 @@ func TestNonEmptyBaseline(t *testing.T) {
 	}
 }
 
+// TestTestWithFetcher_TransientNoiseSplitRejectedByStabilityGate models
+// the live asm.goallsecure.com/__l5e/trackevents false positive
+// (2026-11-19): a telemetry ingest endpoint that validates its own JSON
+// envelope and 400s every payload identically, but during the scan a
+// short-lived response wobble made a bogus TRUE/FALSE split reproduce
+// across BOTH confirmation rounds and got reported as a confirmed
+// boolean-blind injection. Here the "false" side differs only for the
+// first two false-condition requests (the two reproduction rounds),
+// then the endpoint settles and answers every payload identically. The
+// jitter-hostile stability gate must reject it -- a real SQL oracle is
+// deterministic.
+func TestTestWithFetcher_TransientNoiseSplitRejectedByStabilityGate(t *testing.T) {
+	base := strings.Repeat("A", 100)
+	var falseCalls int
+	fetch := func(ctx context.Context, payload string) (int, string, string, error) {
+		// Every FALSE condition carries the literal "1=2"; the TRUE
+		// condition and the plain baseline never do.
+		if strings.Contains(payload, "1=2") {
+			falseCalls++
+			if falseCalls <= 2 {
+				return 500, "x", "", nil // transient "distinct" side -- reproduces across the 2 rounds
+			}
+		}
+		return 400, base, "", nil // settled: identical to everything, no real split
+	}
+	f, ok := TestWithFetcher(context.Background(), "5", "field envelope_schema_version",
+		"https://asm.example/__l5e/trackevents", true, fetch, nil)
+	if ok {
+		t.Fatalf("a transient, non-deterministic split must NOT confirm an oracle; got finding: %q", f.Title)
+	}
+}
+
+func TestLooksLikeVersionBanner(t *testing.T) {
+	real := []string{"8.0.35", "10.6.12-MariaDB", "5.7.44-log", "3.42.0", "PostgreSQL 15.2 on x86_64"}
+	for _, s := range real {
+		if !looksLikeVersionBanner(s) {
+			t.Errorf("looksLikeVersionBanner(%q) = false, want true (real DB banner)", s)
+		}
+	}
+	// "9;:ft1," is the exact garbage a flaky oracle binary-searched out
+	// of asm.goallsecure.com -- has digits but no dotted version.
+	garbage := []string{"9;:ft1,", "abcdef", "12", "x1y", "", "99999"}
+	for _, s := range garbage {
+		if looksLikeVersionBanner(s) {
+			t.Errorf("looksLikeVersionBanner(%q) = true, want false (not a real banner)", s)
+		}
+	}
+}
+
 func TestExtractParamName(t *testing.T) {
 	cases := []struct {
 		title    string

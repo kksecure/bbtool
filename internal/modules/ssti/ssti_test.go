@@ -95,7 +95,7 @@ func TestTestQueryParams_NoFindingWhenMarkerCoincidentallyOnEveryPage(t *testing
 	baselineBody := string(rawBaseline)
 
 	client := newClient(context.Background())
-	findings := testQueryParams(context.Background(), client, pageURL, 2, 617, coincidentalMarker, baselineBody, nil)
+	findings := testQueryParams(context.Background(), client, pageURL, 2, 617, coincidentalMarker, baselineBody, false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings when the marker already appears in the real baseline page, got %+v", findings)
 	}
@@ -134,7 +134,7 @@ func TestTestQueryParams_NoFindingWhenMarkerDriftsInAfterStaleBaseline(t *testin
 	const staleBaselineBody = "<html><body>trending id 0000</body></html>"
 
 	client := newClient(context.Background())
-	findings := testQueryParams(context.Background(), client, pageURL, 47, 67, driftedMarker, staleBaselineBody, nil)
+	findings := testQueryParams(context.Background(), client, pageURL, 47, 67, driftedMarker, staleBaselineBody, false, nil)
 	if len(findings) != 0 {
 		t.Errorf("expected no findings when the marker is ambient/cached content unrelated to the payload (even though it's absent from the stale baseline snapshot), got %+v", findings)
 	}
@@ -144,7 +144,7 @@ func TestTest_FindsSSTIInQueryParam(t *testing.T) {
 	srv := newFakeTarget(t, true)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 1 {
 		t.Fatalf("expected 1 finding, got %d: %+v", len(findings), findings)
 	}
@@ -163,7 +163,7 @@ func TestTest_NoFindingAgainstProperlyEscapingServer(t *testing.T) {
 	srv := newFakeTarget(t, false)
 	defer srv.Close()
 
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/search?q=hello", "", false, nil)
 	if len(findings) != 0 {
 		t.Fatalf("expected no findings against a properly-escaping server, got %+v", findings)
 	}
@@ -174,7 +174,7 @@ func TestTest_FindsSSTIInFormField(t *testing.T) {
 	defer srv.Close()
 
 	body := `<form action="/contact" method="POST"><input type="text" name="name" value="Guest"><textarea name="message"></textarea><input type="submit" value="Send"></form>`
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, false, nil)
 	if len(findings) == 0 {
 		t.Fatal("expected at least 1 finding")
 	}
@@ -214,7 +214,7 @@ func TestTest_SynthesizesRealisticValueForOtherRequiredFields(t *testing.T) {
 		<textarea name="message"></textarea>
 		<input type="email" name="contact_email">
 	</form>`
-	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, nil)
+	findings := Test(context.Background(), newClient(context.Background()), srv.URL+"/contact", body, false, nil)
 	if len(findings) == 0 {
 		t.Fatal("expected at least 1 finding once contact_email is synthesized non-empty (the server rejects the whole request otherwise)")
 	}

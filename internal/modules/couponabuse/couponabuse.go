@@ -854,26 +854,17 @@ func TestReapplication(ctx context.Context, client *http.Client, baseURL string,
 		}}
 	}
 
-	hasMonetaryData := len(snap1.cost) > 0 || len(snap1.benefit) > 0 || len(snap2.cost) > 0 || len(snap2.benefit) > 0
-	if !hasMonetaryData {
-		return []Finding{{
-			Title:     "Possible coupon/promo/voucher code reuse: no duplicate-application check observed",
-			Severity:  SeverityMedium,
-			Exploited: false,
-			Description: fmt.Sprintf(
-				"Submitting the SAME code (%s) to %s twice in a row succeeded both times (status 2xx, no rejection wording), but the response carried no monetary total/discount field to compare -- this COULD mean the code can be reapplied indefinitely, it just can't be confirmed from the response alone. Verify manually whether reapplying this code has a cumulative effect.",
-				code, fullURL,
-			),
-			Evidence:   "2nd identical submission also looked successful, with no monetary field in the response to compare",
-			URL:        fullURL,
-			RawRequest: raw2,
-		}}
-	}
-
-	// Monetary fields were present but showed no favorable change --
-	// confirmed-safe/idempotent behavior. No finding, deliberately: the
-	// same "attempted, not confirmed" noise class this project's other
-	// business-logic checks already avoid reporting.
+	// No finding beyond the measured-change path above, deliberately. The
+	// only remaining cases are:
+	//   (a) no monetary/count field in the response to compare at all, and
+	//   (b) monetary fields present but showing NO favorable change.
+	// Case (b) is confirmed-safe/idempotent behavior. Case (a) used to emit
+	// a Medium "possible coupon reuse" finding purely because the same code
+	// submitted twice both returned 2xx with no rejection wording -- a known
+	// false positive on benign endpoints that simply re-ack a code without
+	// re-applying it. Without a measured monetary/count change (the proven
+	// evidenceParts path above, Exploited:true) there is no ground truth
+	// that reapplication compounded anything, so nothing is reported here.
 	return nil
 }
 

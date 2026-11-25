@@ -106,6 +106,46 @@ func TestIsConfirmedVulnerable_MixedVulnerableAndNotVulnerableBlock(t *testing.T
 	}
 }
 
+// TestIsReportableFinding locks in the gate that keeps nmap's non-finding
+// script output OUT of the findings list -- every case below was filed as
+// a bogus "medium" finding before the gate (confirmed live 2026-11-17 on
+// a full amazon.fr scan).
+func TestIsReportableFinding(t *testing.T) {
+	cases := []struct {
+		scriptID string
+		output   string
+		want     bool
+	}{
+		// Negative / errored output -- not findings.
+		{"http-csrf", "Couldn't find any CSRF vulnerabilities.", false},
+		{"http-dombased-xss", "Couldn't find any DOM based XSS.", false},
+		{"http-stored-xss", "Couldn't find any stored XSS vulnerabilities.", false},
+		{"http-aspnet-debug", "ERROR: Script execution failed (use -d to debug)", false},
+		{"tls-ticketbleed", "ERROR: Script execution failed (use -d to debug)", false},
+		{"http-vuln-cve2014-3704", "ERROR: Script execution failed (use -d to debug)", false},
+		// Purely-informational -sC default scripts -- context, not findings.
+		{"http-server-header", "CloudFront", false},
+		{"http-server-header", "Amazon Web Server", false},
+		{"fingerprint-strings", "FourOhFourRequest:\n  HTTP/1.1 404 Not Found\n  Server: Server", false},
+		{"ssl-cert", "Subject: commonName=example.com", false},
+		// DoS assessment -- bbtool never surfaces DoS as a finding.
+		{"http-slowloris-check", "VULNERABLE:\n  Slowloris DOS attack\n  State: LIKELY VULNERABLE\n  IDs: CVE:CVE-2007-6750", false},
+		// Empty / whitespace -- not a finding.
+		{"http-enum", "   ", false},
+		// Genuine vuln assertions -- MUST stay reportable.
+		{"http-vuln-cve2017-5638", "VULNERABLE:\n  Apache Struts RCE\n  State: VULNERABLE\n  Risk factor: High", true},
+		{"ssl-poodle", "VULNERABLE:\n  SSL POODLE\n  State: LIKELY VULNERABLE", true},
+		// A non-denylisted default script that genuinely enumerated
+		// something stays reportable (http-enum found a real path).
+		{"http-enum", "/admin/: Possible admin folder", true},
+	}
+	for _, c := range cases {
+		if got := IsReportableFinding(c.scriptID, c.output); got != c.want {
+			t.Errorf("IsReportableFinding(%q, %q) = %v, want %v", c.scriptID, c.output, got, c.want)
+		}
+	}
+}
+
 // TestIsConfirmedVulnerable locks in that only nmap's OWN "VULNERABLE"
 // assertion (not bbtool's severity heuristic) drives Exploited -- the
 // ambiguous "medium" default case must stay unconfirmed rather than

@@ -8,11 +8,21 @@
 // attacker-chosen Host, then serves that poisoned response to other
 // visitors).
 //
-// This only ever inspects the ONE response to a single crafted
-// request -- it never attempts to actually poison a shared cache
-// (which would need a second, unauthenticated request confirming the
-// poisoned response persists, and risks affecting real visitors) or to
-// trigger a real password-reset email.
+// For most paths this only inspects the ONE response to a single
+// crafted request. The single exception is the X-Forwarded-Host body-
+// URL sink: once an attacker-controlled X-Forwarded-Host has already
+// been reflected as the HOST of an absolute URL in the body, one
+// additional, completely clean (no injected header at all) read-only
+// GET is sent to the same URL, and the finding is upgraded to a
+// confirmed exploit ONLY if that independent clean response still
+// carries the attacker URL -- the decisive second-observer proof that a
+// shared cache keyed on the path (but not on X-Forwarded-Host) stored
+// and now serves the poisoned response. That extra request injects
+// nothing harmful; it merely re-reads what the cache already holds (the
+// same second-observer discipline cachepoison.Test uses). A body URL
+// built from the REAL Host header is never upgraded -- a shared cache
+// keys on Host, so that variant isn't poisonable -- and this never
+// triggers a real password-reset email.
 //
 // Found live (2026-10-01, a real target): the original version of this
 // package flagged ANY substring appearance of the injected marker
@@ -51,6 +61,7 @@ import (
 	"time"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 )
 
@@ -84,7 +95,7 @@ func newClient(ctx context.Context) *http.Client {
 	httpproxy.Apply(ctx, transport)
 	return &http.Client{
 		Timeout:   15 * time.Second,
-		Transport: transport,
+		Transport: ratelimit.WrapTransport(ctx, transport),
 		// Never follow the redirect -- only its Location header is
 		// inspected, so a poisoned Location is never actually visited.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
@@ -151,6 +162,28 @@ func curlRepro(pageURL, headerName, marker string) string {
 		return fmt.Sprintf("curl -sI -H 'Host: %s' %q", marker, pageURL)
 	}
 	return fmt.Sprintf("curl -sI -H '%s: %s' %q", headerName, marker, pageURL)
+}
+
+// cleanFetchBody sends ONE independent, completely clean request (no
+// attacker-controlled header at all) to pageURL and returns its body --
+// the second, independent observer used to prove a reflection was
+// actually CACHED and is served back to an unrelated request, rather
+// than merely echoed to the one poisoned request that set the header.
+// This is exactly cachepoison.Test's decisive second-clean-request
+// step; it injects nothing, only re-reads whatever the cache in front
+// already holds for this URL.
+func cleanFetchBody(ctx context.Context, client *http.Client, pageURL string) (string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return "", false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	resp.Body.Close()
+	return string(body), true
 }
 
 // Test sends pageURL a baseline request (the real, unmodified Host)
@@ -279,6 +312,52 @@ func Test(ctx context.Context, client *http.Client, pageURL string, onAttempt fu
 
 		if loc := sinkRe.FindStringIndex(bodyStr); loc != nil {
 			ctxSnippet := sinkContext(bodyStr, sinkRe)
+
+			// Second-observer cache-poison confirmation, scoped to the
+			// X-Forwarded-Host vector and the URL-SHAPED body sink only.
+			//
+			// A shared cache keys its entries on the real Host header, so a
+			// body URL built from the real req.Host is served only to the
+			// one client that sent that Host -- not poisonable, left
+			// Exploited:false below. An X-Forwarded-Host-derived URL, by
+			// contrast, CAN be cached under a key that ignores that header:
+			// send one independent, completely clean request (no
+			// X-Forwarded-Host at all, like an unrelated visitor) and only
+			// upgrade to a confirmed exploit if that clean response STILL
+			// carries the URL-SHAPED marker -- proof the poisoned response
+			// was cached and served back, not merely echoed to the request
+			// that set the header.
+			//
+			// The URL-SHAPE guard (sinkRe, not a bare substring) is the
+			// discipline cachepoison's own containsMarker does NOT apply,
+			// so this stays the specific "attacker Host built an absolute
+			// URL" finding (reset-link / canonical-URL poisoning) rather
+			// than duplicating cachepoison's generic unkeyed-header report;
+			// cachepoison additionally runs only behind the real-cache-
+			// poison opt-in, so for the common default scan this is the
+			// only second-observer-confirmed coverage of this sink.
+			if v.name == "X-Forwarded-Host header" {
+				if cleanBody, ok := cleanFetchBody(ctx, client, pageURL); ok && sinkRe.MatchString(cleanBody) {
+					cleanSnippet := sinkContext(cleanBody, sinkRe)
+					out = append(out, Finding{
+						Title:    "Host header injection: " + v.name + " cached and served back as an absolute URL (confirmed cache poisoning)",
+						Severity: SeverityCritical, Exploited: true,
+						Description: fmt.Sprintf("Sending %s=%s to %s (response status %d, matching the baseline's own %d -- a "+
+							"normal page render, not an error page) returned that exact attacker-controlled value used as the HOST "+
+							"of an absolute URL in the response body: %q. A SECOND, completely clean request to the same URL (no "+
+							"X-Forwarded-Host header at all, exactly like an unrelated visitor) immediately afterward STILL received "+
+							"that attacker-controlled URL: %q. That is proof a shared cache/CDN in front of this app keys its entries "+
+							"on the path but not on X-Forwarded-Host, while the origin still uses it to build the response -- the "+
+							"poisoned response was cached and is now served to every visitor of this URL until the entry expires "+
+							"(e.g. a poisoned password-reset/invite link, or an attacker-controlled canonical/asset URL). "+
+							"Reproduce: %s", v.name, marker, u.String(), status, baselineStatus, ctxSnippet, cleanSnippet, repro),
+						Evidence: fmt.Sprintf("Injected on first request: %s\nStill present in a SEPARATE, clean request's response body (no %s sent): %s\nReproduce: %s", ctxSnippet, v.name, cleanSnippet, repro),
+						URL:      u.String(), RawRequest: raw,
+					})
+					continue
+				}
+			}
+
 			out = append(out, Finding{
 				Title:    "Host header injection: " + v.name + " used to build an absolute URL in the response",
 				Severity: SeverityMedium, Exploited: false,
@@ -286,7 +365,8 @@ func Test(ctx context.Context, client *http.Client, pageURL string, onAttempt fu
 					"normal page render, not an error page) returned that exact attacker-controlled value used as the HOST "+
 					"of an absolute URL in the response body: %q. If this URL is ever sent in a password-reset/invite email, "+
 					"or a shared cache keys responses on path alone, this enables link poisoning or cache poisoning -- "+
-					"reproduce and inspect the body yourself with: %s", v.name, marker, u.String(), status, baselineStatus, ctxSnippet, repro),
+					"a second, independent clean request did NOT return the poisoned URL from cache, so this is reported "+
+					"unconfirmed: reproduce and inspect the body yourself with: %s", v.name, marker, u.String(), status, baselineStatus, ctxSnippet, repro),
 				Evidence: fmt.Sprintf("Found in response body: %s\nReproduce: %s", ctxSnippet, repro),
 				URL:      u.String(), RawRequest: raw,
 			})

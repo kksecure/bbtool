@@ -40,23 +40,23 @@ var obfuscationTargets = []obfuscationTarget{
 		label: "loopback (127.0.0.1)",
 		plain: "http://127.0.0.1/",
 		obfuscated: []string{
-			"http://2130706433/",       // decimal
+			"http://2130706433/",          // decimal
 			"http://0177.0000.0000.0001/", // octal
-			"http://0x7f000001/",       // hex (combined)
-			"http://127.1/",            // shorthand
-			"http://[::ffff:127.0.0.1]/", // IPv6-mapped
-			"http://[::1]/",            // IPv6 loopback
-			"http://[::]/",             // the Slack #386292 bypass -- all-interfaces IPv6 wildcard
-			"http://127.0.0.1.nip.io/", // DNS rebinding-style resolver
+			"http://0x7f000001/",          // hex (combined)
+			"http://127.1/",               // shorthand
+			"http://[::ffff:127.0.0.1]/",  // IPv6-mapped
+			"http://[::1]/",               // IPv6 loopback
+			"http://[::]/",                // the Slack #386292 bypass -- all-interfaces IPv6 wildcard
+			"http://127.0.0.1.nip.io/",    // DNS rebinding-style resolver
 		},
 	},
 	{
 		label: "cloud metadata IP (169.254.169.254)",
 		plain: "http://169.254.169.254/",
 		obfuscated: []string{
-			"http://2852039166/",           // decimal
-			"http://0251.0376.0251.0376/",  // octal
-			"http://0xa9fea9fe/",           // hex (combined)
+			"http://2852039166/",               // decimal
+			"http://0251.0376.0251.0376/",      // octal
+			"http://0xa9fea9fe/",               // hex (combined)
 			"http://[::ffff:169.254.169.254]/", // IPv6-mapped
 		},
 	},
