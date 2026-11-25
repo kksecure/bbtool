@@ -245,15 +245,27 @@ func (s *scanner) repeatStable(method, rawURL string, n int) (status int, raw st
 // character stem drawn from the same charset real short names use --
 // long/random enough that no real file's own stem could plausibly
 // equal it by chance, used by confirm's own artifact check below.
+//
+// Letters only, deliberately NOT the full short-name charset: that
+// charset contains '~' and digits, so a random stem could itself read
+// as a counter ("XQ~4AB~1*") -- the probe then no longer asks "does a
+// name with THIS stem exist under counter 1", the artifact check
+// passed by accident (~12% of stems), and a pattern-shape artifact was
+// enumerated as dozens of fake AAAAAA~1-style names.
 func randomStem() string {
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	b := make([]byte, maxNameLen)
 	_, _ = rand.Read(b)
 	out := make([]byte, maxNameLen)
 	for i, v := range b {
-		out[i] = charset[int(v)%len(charset)]
+		out[i] = letters[int(v)%len(letters)]
 	}
 	return string(out)
 }
+
+// artifactChecks is how many independent random stems must all get the
+// no-match status before a differential is trusted.
+const artifactChecks = 3
 
 // looksLikeRealDifferential guards against a false-positive class found
 // LIVE (2026-10-05, dotsquares.com's own hosts, including a genuine
@@ -273,9 +285,14 @@ func randomStem() string {
 // shape, not by real content, and this (method, ext) combination must
 // not be trusted.
 func (s *scanner) looksLikeRealDifferential(dirPath, ext, method string, negStatus int) bool {
-	cURL := s.buildURL(dirPath, randomStem()+"~1*", ext)
-	cStatus, _, ok := s.repeatStable(method, cURL, stabilityReps)
-	return ok && cStatus == negStatus
+	for i := 0; i < artifactChecks; i++ {
+		cURL := s.buildURL(dirPath, randomStem()+"~1*", ext)
+		cStatus, _, ok := s.repeatStable(method, cURL, stabilityReps)
+		if !ok || cStatus != negStatus {
+			return false
+		}
+	}
+	return true
 }
 
 // confirm empirically discovers this specific server's own match/no-

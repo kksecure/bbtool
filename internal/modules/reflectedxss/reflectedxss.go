@@ -1612,27 +1612,37 @@ func angularSandboxEscapeNoStrings(codeCharCodesCSV string) string {
 // window[flag]=true shape can never be observed here even though real
 // code execution genuinely happened.
 //
-// The alert call is itself wrapped in an assignment ("x=alert(...)"),
-// never bare -- found live: orderBy's own per-element evaluation only
-// actually RUNS the re-parsed expression when it's shaped as an
-// assignment; a bare non-assignment expression (plain "alert(1)" here)
-// never fires at all, even though the exact same "alert(1)" DOES fire
-// as the right-hand side of one.
+// The alert call is wrapped as a computed member access
+// ("x[alert(...)]"). Why: with charAt corrupted, the lexer hands the
+// WHOLE re-parsed text to AngularJS's code generator as one identifier,
+// which pastes it verbatim into the generated function in four places
+// -- "v5=s.<text>;", "v2=l.<text>;", "ensureSafeObject(v3.<text>,text)"
+// and "v0=v3.<text>=v1;". The older "x=alert(...)" shape turned the
+// last one into "v3.x=alert(...)=v1" -- an assignment to a call, which
+// old V8 tolerated (alert ran, then a runtime ReferenceError) but
+// current Chrome rejects as an early SyntaxError ("Invalid left-hand
+// side in assignment"), so the whole function never compiled and
+// alert() never fired (verified 2026-11-25 by capturing the generated
+// source). "x[alert(...)]" is valid JavaScript in all four positions
+// and still calls alert() when the getter runs.
 //
-// token is embedded as a HEX NUMBER LITERAL (0x<token>) rather than a
-// quoted -- or even a quote-free fromCharCode-reconstructed -- string:
-// a number needs no quoting at all, sidestepping a second, nested level
-// of fromCharCode entirely. The tradeoff is that alert() then displays
-// token's DECIMAL value, not its original hex text -- expectedMessage
-// is that decimal string, already converted, for the caller to check
-// the fired dialog's message against.
+// token is embedded as a DECIMAL number literal rather than a quoted --
+// or even a quote-free fromCharCode-reconstructed -- string: a number
+// needs no quoting at all, sidestepping a second, nested level of
+// fromCharCode entirely. It must be decimal: AngularJS's own expression
+// lexer has no hex-literal support, so the earlier "0x<token>" form
+// lexed as the number 0 followed by an identifier, the whole re-parsed
+// expression was a parse error, alert() never fired, and a real,
+// exploitable sandbox escape was reported as Exploited:false. The value
+// is kept below 2^53 so JavaScript prints it back exactly.
 func angularSandboxEscapeNoStringsAlertGadget(token string) (gadgetName, expectedMessage string, err error) {
 	n, err := strconv.ParseUint(token, 16, 64)
 	if err != nil {
 		return "", "", err
 	}
+	n %= 1 << 53 // exact as a JS number
 	expectedMessage = strconv.FormatUint(n, 10)
-	alertCall := "x=alert(0x" + token + ")"
+	alertCall := "x[alert(" + expectedMessage + ")]"
 	return angularSandboxEscapeNoStrings(charCodesCSV(alertCall)), expectedMessage, nil
 }
 
