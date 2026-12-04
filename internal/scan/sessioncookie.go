@@ -439,11 +439,10 @@ func (o *Orchestrator) attemptAutoRelogin(ctx context.Context, scanID, host stri
 		o.log(scanID, "authcrawl: "+host+": auto-relogin reported success but returned no session cookies")
 		return false
 	}
-	u, err := url.Parse(w.baseURL)
-	if err != nil || w.client.Jar == nil {
+	if w.client.Jar == nil {
 		return false
 	}
-	w.client.Jar.SetCookies(u, result.Cookies)
+	authcrawl.SetJarCookies(w.client.Jar, w.baseURL, result.Cookies)
 	o.log(scanID, "authcrawl: "+host+": auto-relogin succeeded -- resuming with a fresh session, no human intervention needed")
 	return true
 }
@@ -526,14 +525,10 @@ func (o *Orchestrator) SubmitSessionCookie(scanID, host, role, cookieText string
 		return errNoSessionForHost
 	}
 
-	u, err := url.Parse(w.baseURL)
-	if err != nil {
-		return err
-	}
 	if w.client.Jar == nil {
 		return errNoSessionForHost
 	}
-	w.client.Jar.SetCookies(u, cookies)
+	authcrawl.SetJarCookies(w.client.Jar, w.baseURL, cookies)
 
 	w.mu.Lock()
 	if w.waiting {

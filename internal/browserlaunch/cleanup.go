@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -72,7 +73,19 @@ func NewToolTempDir(cmd *exec.Cmd) func() {
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd.Env = append(env, "TMP="+dir, "TEMP="+dir, "TMPDIR="+dir)
+	env = append(env, "TMP="+dir, "TEMP="+dir, "TMPDIR="+dir)
+	if runtime.GOOS == "windows" {
+		// nuclei's go-rod validates its Chromium with --dump-dom and no
+		// --user-data-dir, so Chromium uses its DEFAULT profile
+		// (%LOCALAPPDATA%\Chromium\User Data) and leaves a 4 MB
+		// BrowserMetrics-*.pma there per headless run -- enough of them
+		// filled C: and broke nuclei itself ("not enough space on the
+		// disk"). Pointing LOCALAPPDATA here puts that profile in this
+		// dir, removed with it. (go-rod's downloaded browser and nuclei's
+		// config/templates live under APPDATA/home, so they are unaffected.)
+		env = append(env, "LOCALAPPDATA="+dir)
+	}
+	cmd.Env = env
 	return func() { removeDir(dir) }
 }
 
@@ -112,7 +125,7 @@ func SweepStale() int {
 			continue
 		}
 		dir := filepath.Join(tmp, e.Name())
-		if !isOurs(e.Name()) && !isOrphanNucleiProfile(e.Name(), dir) {
+		if !isOurs(e.Name()) && !isOrphanNucleiProfile(e.Name(), dir) && !isLeftoverNucleiTemp(e.Name(), dir) {
 			continue
 		}
 		info, err := e.Info()
@@ -123,6 +136,53 @@ func SweepStale() int {
 			continue
 		}
 		if os.RemoveAll(dir) == nil {
+			removed++
+		}
+	}
+	return removed + sweepBrowserMetrics(defaultChromiumMetricsDir())
+}
+
+// defaultChromiumMetricsDir is the BrowserMetrics dir of Chromium's own
+// default profile -- where any Chromium started without --user-data-dir
+// (go-rod's binary validation, nuclei's headless engine) drops a 4 MB
+// BrowserMetrics-*.pma per run and never removes it. Branded Chrome/Edge
+// profiles live elsewhere and are not touched.
+func defaultChromiumMetricsDir() string {
+	if runtime.GOOS == "windows" {
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			return filepath.Join(la, "Chromium", "User Data", "BrowserMetrics")
+		}
+		return ""
+	}
+	if cfg, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(cfg, "chromium", "BrowserMetrics")
+	}
+	return ""
+}
+
+// sweepBrowserMetrics deletes BrowserMetrics-*.pma files in dir older
+// than staleMinAge. They are only Chromium usage-histogram spill files;
+// a running browser's own file is recent (and locked on Windows), so it
+// is never taken.
+func sweepBrowserMetrics(dir string) int {
+	if dir == "" {
+		return 0
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasPrefix(name, "BrowserMetrics-") || !strings.HasSuffix(name, ".pma") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < staleMinAge {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, name)) == nil {
 			removed++
 		}
 	}
@@ -141,6 +201,38 @@ func isOrphanNucleiProfile(name, dir string) bool {
 	}
 	_, err := os.Stat(filepath.Join(dir, "Local State"))
 	return err == nil
+}
+
+// isLeftoverNucleiTemp matches the "nuclei<digits>" scratch dir nuclei
+// creates in the temp dir it is given (the system one, for runs that
+// predate the private TMP) and leaves behind. Only an EMPTY one is
+// taken -- the name alone could be anything's.
+func isLeftoverNucleiTemp(name, dir string) bool {
+	rest, ok := strings.CutPrefix(name, "nuclei")
+	if !ok || rest == "" || strings.Trim(rest, "0123456789") != "" {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) == 0
+}
+
+// SweepPeriodically runs SweepStale every interval until stop is
+// closed, so a browser or tool run that was killed (and so never ran
+// its own cleanup) doesn't leave its temp dir behind until the next
+// server restart. Each sweep still skips anything in use or recent.
+func SweepPeriodically(interval time.Duration, stop <-chan struct{}, onRemoved func(int)) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			if n := SweepStale(); n > 0 && onRemoved != nil {
+				onRemoved(n)
+			}
+		}
+	}
 }
 
 // treeInUse reports whether any Chromium profile inside dir (dir itself,

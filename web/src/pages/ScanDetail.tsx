@@ -1233,17 +1233,17 @@ export default function ScanDetail() {
             {scan.status === "running" && (
               <button className="secondary" onClick={cancel}>Stop</button>
             )}
-            {(scan.status === "cancelled" || scan.status === "failed") && (
+            {(scan.status === "cancelled" || scan.status === "failed" || scan.status === "error") && (
               <button
                 className="secondary"
                 disabled={resuming}
                 onClick={resume}
-                title={`Continue this scan from the "${scan.phase}" phase, where it stopped -- earlier phases are not re-run`}
+                title={scan.status === "error" ? "Re-run only the parts that failed (listed in the error report) -- everything that already finished is kept and skipped" : `Continue this scan from the "${scan.phase}" phase, where it stopped -- earlier phases are not re-run`}
               >
                 {resuming ? "Resuming..." : "Resume"}
               </button>
             )}
-            {(scan.status === "cancelled" || scan.status === "failed") && (
+            {(scan.status === "cancelled" || scan.status === "failed" || scan.status === "error") && (
               <Link
                 className="secondary"
                 to={`/scans/${id}/edit-resume`}
@@ -1254,13 +1254,18 @@ export default function ScanDetail() {
             )}
           </div>
         </div>
-        {scan.error && <div className="error-box" style={{ marginTop: "1rem" }}>{scan.error}</div>}
+        {scan.error && (
+          <div className="error-box" style={{ marginTop: "1rem", whiteSpace: "pre-wrap" }}>
+            {scan.status === "error" && <strong>Scan finished with errors. </strong>}
+            {scan.error}
+          </div>
+        )}
 
         <div className="phase-track" style={{ marginTop: "1rem" }}>
           {visiblePhases.map((p) => {
             const i = PHASES.indexOf(p); // canonical index -- backend's phase events number phases from this full list
             let stepClass = "";
-            if (i < currentPhaseIdx || scan.status === "completed") {
+            if (i < currentPhaseIdx || scan.status === "completed" || scan.status === "error") {
               stepClass = "done";
             } else if (i === currentPhaseIdx && scan.status === "running") {
               // Only pulse while the scan is actually running -- a phase
@@ -1322,7 +1327,7 @@ export default function ScanDetail() {
           </div>
         )}
 
-        {(scan.status === "completed" || scan.status === "failed" || (scan.status === "running" && findings.length > 0)) && (
+        {(scan.status === "completed" || scan.status === "error" || scan.status === "failed" || (scan.status === "running" && findings.length > 0)) && (
           <div className="actions" style={{ flexDirection: "column", alignItems: "flex-start" }}>
             {scan.status === "running" && (
               <p className="muted" style={{ margin: "0 0 0.4rem", fontSize: "0.8rem" }}>

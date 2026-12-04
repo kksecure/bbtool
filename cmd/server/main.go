@@ -165,6 +165,11 @@ func main() {
 	if n := browserlaunch.SweepStale(); n > 0 {
 		log.Printf("temp cleanup: removed %d leftover browser-profile / nuclei temp dir(s)", n)
 	}
+	// ...and keep doing it while running, so a killed run's leftovers
+	// don't wait for the next restart.
+	go browserlaunch.SweepPeriodically(10*time.Minute, nil, func(n int) {
+		log.Printf("temp cleanup: removed %d leftover browser-profile / nuclei temp dir(s)", n)
+	})
 
 	if v := strings.TrimSpace(os.Getenv("BBTOOL_MAX_BROWSER_TABS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -228,7 +233,13 @@ func main() {
 	)
 
 	orch := scan.New(st, hub)
+	if n, err := orch.ReclassifyErroredScans(context.Background()); err != nil {
+		log.Printf("re-checking completed scans for failed parts: %v", err)
+	} else if n > 0 {
+		log.Printf("marked %d earlier \"completed\" scan(s) whose tools failed as \"error\" (full report in each scan)", n)
+	}
 	srv := api.NewServer(st, hub, orch)
+	srv.ResumePendingDeletes(context.Background())
 
 	webFS, err := fs.Sub(web.Dist, "dist")
 	if err != nil {
@@ -259,6 +270,7 @@ func main() {
 		if ok := orch.Shutdown(30 * time.Second); !ok {
 			log.Print("shutdown timed out waiting for scans to clean up -- exiting anyway")
 		}
+		srv.CloseBrowsers()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)

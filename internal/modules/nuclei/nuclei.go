@@ -128,6 +128,9 @@ func UpdateTemplates(ctx context.Context) error {
 		return ErrNotInstalled
 	}
 	cmd := exec.CommandContext(ctx, "nuclei", "-update-templates", "-silent")
+	// Same private TMP as a scan run: the updater otherwise leaves an
+	// empty "nuclei<digits>" dir in the system temp dir on every start.
+	defer browserlaunch.NewToolTempDir(cmd)()
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Run(); err != nil {

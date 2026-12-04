@@ -21,7 +21,7 @@ export interface Scan {
   id: string;
   targetDomain: string;
   scopeJson: string;
-  status: "pending" | "running" | "completed" | "failed" | "cancelled";
+  status: "pending" | "running" | "completed" | "error" | "failed" | "cancelled" | "deleting";
   phase: string;
   error?: string;
   createdAt: string;

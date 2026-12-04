@@ -5,6 +5,7 @@ package procutil
 import (
 	"io"
 	"os/exec"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -94,4 +95,50 @@ func SuperviseTree(cmd *exec.Cmd) (io.Closer, error) {
 		return noopCloser{}, err
 	}
 	return &jobCloser{job: job}, nil
+}
+
+var (
+	lifetimeJobOnce sync.Once
+	lifetimeJob     windows.Handle
+	lifetimeJobErr  error
+)
+
+// TieToProcessLifetime puts pid into a kill-on-close job whose only
+// handle this process holds and never closes. Windows closes it when
+// this process ends -- normally, by crash, or by a forced kill -- and
+// then terminates every process still in the job. Used for the Chrome
+// instances bbtool launches itself: go-rod's leakless reaper is off
+// (antivirus flags it), so without this a dead bbtool left its browsers
+// running, still locking their temp profile directories so nothing
+// could delete them. Processes the browser spawns after this call join
+// the job automatically.
+func TieToProcessLifetime(pid int) error {
+	lifetimeJobOnce.Do(func() {
+		job, err := windows.CreateJobObject(nil, nil)
+		if err != nil {
+			lifetimeJobErr = err
+			return
+		}
+		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+			BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+				LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+			},
+		}
+		if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+			uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+			windows.CloseHandle(job)
+			lifetimeJobErr = err
+			return
+		}
+		lifetimeJob = job
+	})
+	if lifetimeJobErr != nil {
+		return lifetimeJobErr
+	}
+	ph, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(ph)
+	return windows.AssignProcessToJobObject(lifetimeJob, ph)
 }

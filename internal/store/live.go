@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -53,6 +55,9 @@ const liveCols = `seq, module, method, url, url_decoded, host, status, req_size,
 const (
 	maxLiveInsertBytes = 4 << 20
 	minLiveInsertBytes = 256 << 10 // still fits the largest single captured row
+	// maxLiveInsertRows keeps one INSERT under MySQL's 65535-placeholder
+	// limit (21 per row) however small the rows are.
+	maxLiveInsertRows = 3000
 )
 
 // liveInsertBudget sizes live_requests batches to half the database's
@@ -80,31 +85,49 @@ func liveInsertBudget(db *sql.DB) int {
 func (s *Store) SaveLiveRequests(ctx context.Context, scanID string, entries []*livetap.Entry) error {
 	for len(entries) > 0 {
 		var (
-			sb    strings.Builder
-			args  []any
-			bytes int
-			n     int
+			sb     strings.Builder
+			args   []any
+			bytes  int
+			n      int
+			stored int64 // body bytes this batch actually stores
 		)
+		lowDisk := s.disk.isLow()
 		sb.WriteString("INSERT IGNORE INTO live_requests (scan_id, " + liveCols + ") VALUES ")
 		for n < len(entries) {
 			e := entries[n]
-			size := len(e.URL)*2 + len(e.ReqHeaders) + len(e.RespHeaders) + len(e.ReqBody) + len(e.RespBody) + 512
-			if n > 0 && bytes+size > s.liveBatchBytes() {
+			reqBody, respBody := packBody(e.ReqBody), packBody(e.RespBody)
+			// Batch-size check first (with the bodies included, the most
+			// this row can take): an entry that moves to the next batch
+			// must not be counted against the budget twice.
+			size := len(e.URL)*2 + len(e.ReqHeaders) + len(e.RespHeaders) + len(reqBody) + len(respBody) + 512
+			if n > 0 && (bytes+size > s.liveBatchBytes() || n >= maxLiveInsertRows) {
 				break
 			}
+			reqTrunc, respTrunc := e.ReqTruncated, e.RespTruncated
+			if lowDisk || !s.bodies.allow(ctx, s, scanID, int64(len(reqBody)+len(respBody))) {
+				reqTrunc = reqTrunc || len(e.ReqBody) > 0
+				respTrunc = respTrunc || len(e.RespBody) > 0
+				reqBody, respBody = []byte{}, []byte{}
+			}
+			stored += int64(len(reqBody) + len(respBody))
 			if n > 0 {
 				sb.WriteString(",")
 			}
 			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 			args = append(args, scanID, e.ID, trunc(e.Module, 64), trunc(e.Method, 16), e.URL, decodeURL(e.URL), trunc(e.Host, 255),
 				e.Status, e.ReqSize, e.RespSize, trunc(e.ContentType, 255), e.DurationMs, e.Error, e.Tunnel,
-				e.Time.UTC().Format(sortableTimeLayout), e.ReqHeaders, nonNil(e.ReqBody), e.ReqTruncated,
-				e.RespHeaders, nonNil(e.RespBody), e.RespTruncated)
+				e.Time.UTC().Format(sortableTimeLayout), e.ReqHeaders, reqBody, reqTrunc,
+				e.RespHeaders, respBody, respTrunc)
 			bytes += size
 			n++
 		}
 		if _, err := s.db.ExecContext(ctx, sb.String(), args...); err != nil {
 			return fmt.Errorf("save live requests: %w", err)
+		}
+		if s.bodies.limit > 0 {
+			if err := s.addBodyUsage(ctx, scanID, stored); err != nil {
+				log.Printf("scan %s: saving Live Browser body usage: %v", scanID, err)
+			}
 		}
 		entries = entries[n:]
 	}
@@ -203,7 +226,21 @@ func (s *Store) GetLiveRequest(ctx context.Context, scanID string, seq int64) (*
 		return nil, false, err
 	}
 	e.Time, _ = time.Parse(sortableTimeLayout, created)
+	e.ReqBody, e.RespBody = unpackBody(e.ReqBody), unpackBody(e.RespBody)
 	return e, true, nil
+}
+
+// localDataDir is the database's data directory when it is on this
+// machine (so its free space can be checked), else "".
+func localDataDir(db *sql.DB) string {
+	var dir string
+	if err := db.QueryRow(`SELECT @@datadir`).Scan(&dir); err != nil || dir == "" {
+		return ""
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		return ""
+	}
+	return dir
 }
 
 func decodeURL(raw string) string {

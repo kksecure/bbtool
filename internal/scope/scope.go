@@ -833,8 +833,9 @@ func (m *Matcher) Allowed(host string) bool {
 		// Nothing else -- not a subdomain, not an AllowPatterns entry --
 		// is in scope: the whole point of this option is "only this one
 		// domain," even if a crawl later turns up a link to a subdomain
-		// or another allowed host.
-		return matchPattern(m.scope.RootDomain, h)
+		// or another allowed host. The apex and its "www." form count as
+		// that one site (see isWWWTwin).
+		return matchPattern(m.scope.RootDomain, h) || isWWWTwin(h, m.scope.RootDomain)
 	}
 
 	if matchPattern(m.scope.RootDomain, h) || isSubdomainOf(h, m.scope.RootDomain) {
@@ -910,6 +911,19 @@ func isSubdomainOf(host, root string) bool {
 		return false
 	}
 	return host == root || strings.HasSuffix(host, "."+root)
+}
+
+// isWWWTwin reports whether host and root are the same site's apex and
+// "www." forms (globe.gov <-> www.globe.gov). SingleHostOnly means "only
+// this site", and a site that 301s its apex to www (or the reverse)
+// lives entirely on the other form: rejecting it made the crawl treat
+// every page as an off-site redirect and crawl 0 pages (found live
+// 2026-12-04, globe.gov). Any other subdomain stays excluded.
+func isWWWTwin(host, root string) bool {
+	if host == "" || root == "" {
+		return false
+	}
+	return host == "www."+root || root == "www."+host
 }
 
 func matchPattern(pattern, host string) bool {

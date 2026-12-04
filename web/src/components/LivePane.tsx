@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getLiveEntry, queryLive, subscribeLive, type LiveEntry, type LiveStats, type LiveSummary } from "../api/client";
+import BrowserView, { type OpenRequest } from "./BrowserView";
 
 // LivePane is the scan page's right-side "bbtool Browser" pane (Phase 1:
 // the live request feed). Every request the scan sends shows up here,
@@ -87,18 +88,44 @@ function isPageLike(s: LiveSummary): boolean {
   return !s.tunnel && !s.error && (s.contentType ?? "").toLowerCase().includes("html");
 }
 
-// Static, inert preview of an HTML response: scripts disabled by the
-// iframe sandbox, and a CSP blocks every network fetch (no requests to
-// the target from the viewer's own browser).
-function previewDoc(html: string): string {
-  const csp = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:">`;
-  return csp + html;
-}
+type Tab = "browser" | "response" | "request";
+const MAX_KEY = "bbtool.livePane.browserMax";
 
-type Tab = "preview" | "response" | "request";
+// A module counts as "running now" if it sent a request this recently.
+const ACTIVE_WINDOW_MS = 5000;
 
-export default function LivePane({ scanId, running, onWidthChange }: { scanId: string; running: boolean; onWidthChange: (w: number) => void }) {
-  const [open, setOpen] = useState<boolean>(() => readStored(OPEN_KEY, true));
+type SortKey = "id" | "module" | "method" | "status" | "url" | "size" | "time";
+const SORT_COLS: { key: SortKey; label: string }[] = [
+  { key: "module", label: "module" },
+  { key: "method", label: "method" },
+  { key: "status", label: "status" },
+  { key: "url", label: "url" },
+  { key: "size", label: "size" },
+  { key: "time", label: "time" },
+];
+// ERR sorts below every real status, a tunnel just above it.
+const statusRank = (r: LiveSummary) => (r.error ? -2 : r.tunnel ? -1 : r.status);
+const sortValue = (r: LiveSummary, k: SortKey): number | string =>
+  k === "module" ? r.module : k === "method" ? r.method : k === "status" ? statusRank(r) : k === "url" ? r.url : k === "size" ? r.respSize : k === "time" ? r.durationMs : r.id;
+
+// standalone: the pane is the whole page (opened in its own browser tab
+// via "pane in new tab"); it then never collapses, resizes, or touches
+// the docked pane's saved open/width settings.
+export default function LivePane({
+  scanId,
+  running,
+  onWidthChange,
+  standalone = false,
+}: {
+  scanId: string;
+  running: boolean;
+  onWidthChange: (w: number) => void;
+  standalone?: boolean;
+}) {
+  const [openState, setOpen] = useState<boolean>(() => readStored(OPEN_KEY, true));
+  const open = standalone || openState;
+  const [sortKey, setSortKey] = useState<SortKey>("id");
+  const [sortDesc, setSortDesc] = useState(true);
   // Clamped on read AND on render: a page loaded while its window had no
   // size yet (hidden tab) once stored a width of 0, which made the pane
   // invisible from then on.
@@ -113,7 +140,17 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [entry, setEntry] = useState<LiveEntry | null>(null);
   const [entryError, setEntryError] = useState<string>("");
-  const [tab, setTab] = useState<Tab>("preview");
+  const [tab, setTab] = useState<Tab>("browser");
+  // What the real browser should show next (a captured request).
+  const [openReq, setOpenReq] = useState<OpenRequest | null>(null);
+  const openNonce = useRef(0);
+  const lastOpened = useRef<number | null>(null);
+  const showInBrowser = (entryId: number, opts: { newTab?: boolean; activate?: boolean } = {}) => {
+    lastOpened.current = entryId;
+    setOpenReq({ entryId, newTab: Boolean(opts.newTab), activate: Boolean(opts.activate), nonce: ++openNonce.current });
+  };
+  // Browser takes the whole pane (request list hidden).
+  const [browserMax, setBrowserMax] = useState<boolean>(() => readStored(MAX_KEY, false));
   const [rate, setRate] = useState(0);
   // Rows fetched from the server for the active module/search filter
   // (null = no filter active, or not loaded yet).
@@ -133,8 +170,13 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
   runningRef.current = running;
   const lastTotal = useRef<{ t: number; n: number } | null>(null);
 
-  useEffect(() => writeStored(OPEN_KEY, open), [open]);
-  useEffect(() => writeStored(WIDTH_KEY, width), [width]);
+  useEffect(() => {
+    if (!standalone) writeStored(OPEN_KEY, openState);
+  }, [openState, standalone]);
+  useEffect(() => {
+    if (!standalone) writeStored(WIDTH_KEY, width);
+  }, [width, standalone]);
+  useEffect(() => writeStored(MAX_KEY, browserMax), [browserMax]);
   // Re-clamp when the window itself is resized.
   useEffect(() => {
     const onResize = () => setWidth((w) => clampWidth(w));
@@ -176,6 +218,41 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
     );
     return stop;
   }, [scanId]);
+
+  // Which modules are sending requests RIGHT NOW: a module whose count
+  // grew within the last ACTIVE_WINDOW_MS. The first snapshot only sets
+  // the baseline (old traffic is not "now").
+  const prevByModule = useRef<Record<string, number> | null>(null);
+  const lastActiveAt = useRef<Record<string, number>>({});
+  const [nowTick, setNowTick] = useState(0);
+  useEffect(() => {
+    prevByModule.current = null;
+    lastActiveAt.current = {};
+  }, [scanId]);
+  useEffect(() => {
+    if (!stats) return;
+    const prev = prevByModule.current;
+    if (prev) {
+      const t = Date.now();
+      for (const [name, n] of Object.entries(stats.byModule)) {
+        if (n > (prev[name] ?? 0)) lastActiveAt.current[name] = t;
+      }
+    }
+    prevByModule.current = { ...stats.byModule };
+    setNowTick(Date.now());
+  }, [stats]);
+  useEffect(() => {
+    if (!stats?.active) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [stats?.active]);
+  const activeNow = useMemo(() => {
+    if (!stats?.active) return [] as string[];
+    return Object.entries(lastActiveAt.current)
+      .filter(([, t]) => nowTick - t <= ACTIVE_WINDOW_MS)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name]) => name);
+  }, [nowTick, stats?.active]);
 
   // requests/second from the running total
   useEffect(() => {
@@ -276,6 +353,10 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
       const list = filteredRef.current;
       const newest = list.find(isPageLike) ?? list[0];
       if (newest) setSelectedId((cur) => (cur === newest.id ? cur : newest.id));
+      // The browser's "scan" tab follows the newest page the scan got
+      // back (without stealing focus from a tab the operator is using).
+      const page = list.find(isPageLike);
+      if (page && page.id !== lastOpened.current) showInBrowser(page.id);
     };
     pick();
     const timer = setInterval(pick, WATCH_INTERVAL_MS);
@@ -336,7 +417,29 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
     );
   }
 
-  const shown = filtered.slice(0, renderLimit);
+  const sorted = useMemo(() => {
+    if (sortKey === "id" && sortDesc) return filtered; // already newest first
+    const out = [...filtered];
+    out.sort((a, b) => {
+      const x = sortValue(a, sortKey);
+      const y = sortValue(b, sortKey);
+      const c = typeof x === "number" && typeof y === "number" ? x - y : String(x).localeCompare(String(y));
+      return (sortDesc ? -c : c) || b.id - a.id;
+    });
+    return out;
+  }, [filtered, sortKey, sortDesc]);
+  const clickSort = (k: SortKey) => {
+    if (k !== sortKey) {
+      setSortKey(k);
+      setSortDesc(true);
+    } else if (sortDesc) {
+      setSortDesc(false);
+    } else {
+      setSortKey("id"); // third click: back to newest first
+      setSortDesc(true);
+    }
+  };
+  const shown = sorted.slice(0, renderLimit);
   // Known total for the current view (unfiltered, or one module); when
   // everything is already listed there is nothing older to load.
   const viewTotal = search.trim() ? undefined : moduleFilter ? stats?.byModule[moduleFilter] : stats?.total;
@@ -344,8 +447,8 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
   const live = Boolean(stats?.active && connected);
 
   return (
-    <aside className="live-pane" style={{ width }}>
-      <div className="live-pane-resize" onMouseDown={startResize} />
+    <aside className={`live-pane ${browserMax ? "browser-max" : ""} ${standalone ? "standalone" : ""}`} style={standalone ? undefined : { width }}>
+      {!standalone && <div className="live-pane-resize" onMouseDown={startResize} />}
       <header className="live-pane-head">
         <span className={`live-dot ${live ? "on" : ""}`} />
         <strong>bbtool Browser</strong>
@@ -358,9 +461,20 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
         <label className="live-small live-watch" title="Keep the newest page response open">
           <input type="checkbox" checked={watch} onChange={(e) => setWatch(e.target.checked)} /> Watch
         </label>
-        <button className="secondary live-btn" onClick={() => setOpen(false)} title="Collapse">
-          ✕
-        </button>
+        {!standalone && (
+          <button
+            className="secondary live-btn"
+            onClick={() => window.open(`/scans/${scanId}/live`, "_blank")}
+            title="Open this whole pane in its own browser tab (this one keeps running too)"
+          >
+            ⧉ pane in new tab
+          </button>
+        )}
+        {!standalone && (
+          <button className="secondary live-btn" onClick={() => setOpen(false)} title="Collapse">
+            ✕
+          </button>
+        )}
       </header>
 
       {missing && !stats && (
@@ -371,6 +485,37 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
         </div>
       )}
 
+      {stats && (
+        <div className="live-now">
+          {stats.active ? (
+            activeNow.length > 0 ? (
+              <>
+                <span className="live-now-label">Running now:</span>
+                {activeNow.map((name) => (
+                  <button
+                    key={name}
+                    className="live-now-mod"
+                    style={{ color: `hsl(${moduleHue(name)} 80% 65%)` }}
+                    onClick={() => setModuleFilter(name)}
+                    title={`Show only ${name}'s requests`}
+                  >
+                    {name}
+                  </button>
+                ))}
+              </>
+            ) : (
+              <span className="muted">Running now: no module is sending requests this moment (waiting / processing)</span>
+            )
+          ) : (
+            <span className="muted">Scan finished — no module is running</span>
+          )}
+          <span style={{ flex: 1 }} />
+          <span className="live-now-filter">
+            Showing: <strong>{moduleFilter || "all modules"}</strong>
+          </span>
+        </div>
+      )}
+
       <div className="live-chips">
         <button className={`live-chip ${moduleFilter === "" ? "active" : ""}`} onClick={() => setModuleFilter("")}>
           all
@@ -378,16 +523,42 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
         {modules.map(([name, n]) => (
           <button
             key={name}
-            className={`live-chip ${moduleFilter === name ? "active" : ""}`}
+            className={`live-chip ${moduleFilter === name ? "active" : ""} ${activeNow.includes(name) ? "busy" : ""}`}
+            title={activeNow.includes(name) ? `${name} is sending requests right now` : undefined}
             style={{ borderColor: `hsl(${moduleHue(name)} 70% 45%)` }}
             onClick={() => setModuleFilter(moduleFilter === name ? "" : name)}
           >
+            {activeNow.includes(name) && <span className="live-chip-dot" />}
             {name} <span className="muted">{n}</span>
           </button>
         ))}
       </div>
       <input className="live-search" placeholder="Filter URL / payload…" value={search} onChange={(e) => setSearch(e.target.value)} />
 
+      <div className="live-sortbar">
+        {SORT_COLS.map((c) => (
+          <button
+            key={c.key}
+            className={`live-sort ${sortKey === c.key ? "on" : ""}`}
+            onClick={() => clickSort(c.key)}
+            title={`Sort by ${c.label} (click again to flip, third click = newest first)`}
+          >
+            {c.label} {sortKey === c.key ? (sortDesc ? "▼" : "▲") : "↕"}
+          </button>
+        ))}
+        {sortKey !== "id" && (
+          <button
+            className="live-sort"
+            onClick={() => {
+              setSortKey("id");
+              setSortDesc(true);
+            }}
+            title="Back to newest first"
+          >
+            reset
+          </button>
+        )}
+      </div>
       <div className="live-list">
         {shown.map((r) => (
           <div
@@ -397,6 +568,7 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
               setWatch(false);
               if (r.id !== selectedId) setEntry(null);
               setSelectedId(r.id);
+              if (!r.tunnel && !r.error) showInBrowser(r.id, { activate: true });
             }}
             title={safeDecode(r.url)}
           >
@@ -451,36 +623,58 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
       </div>
 
       <div className="live-detail">
-        {selectedId === null && <div className="live-empty muted">Select a request (or turn on Watch) to see it here.</div>}
-        {entryError && <div className="live-empty muted">{entryError}</div>}
-        {entry && !entryError && (
+        <div className="live-tabs">
+          {(["browser", "response", "request"] as Tab[]).map((t) => (
+            <button key={t} className={`live-tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
+              {t}
+            </button>
+          ))}
+          {entry && !entryError && (
+            <span className="muted live-small live-tabs-meta" title={safeDecode(entry.url)}>
+              <span style={{ color: statusColor(entry) }}>{entry.error ? "ERR" : entry.status}</span> {entry.method} #{entry.id} · {entry.module} ·{" "}
+              {entry.durationMs}ms
+            </span>
+          )}
+          <span style={{ flex: 1 }} />
+          {entry && !entry.tunnel && !entry.error && (
+            <button
+              className="secondary live-btn"
+              title="Open this captured request in a new browser tab"
+              onClick={() => {
+                setTab("browser");
+                showInBrowser(entry.id, { newTab: true, activate: true });
+              }}
+            >
+              ↗ new tab
+            </button>
+          )}
+          <button
+            className="secondary live-btn"
+            title={browserMax ? "Show the request list again" : "Give the browser the whole pane"}
+            onClick={() => setBrowserMax((v) => !v)}
+          >
+            {browserMax ? "⤡" : "⤢"}
+          </button>
+        </div>
+        <BrowserView scanId={scanId} open={openReq} visible={tab === "browser"} />
+        {tab !== "browser" && selectedId === null && <div className="live-empty muted">Select a request (or turn on Watch) to see it here.</div>}
+        {tab !== "browser" && entryError && <div className="live-empty muted">{entryError}</div>}
+        {tab !== "browser" && entry && !entryError && (
           <>
             <div className="live-addr" title={entry.url}>
               <span style={{ color: statusColor(entry) }}>{entry.error ? "ERR" : entry.status}</span>{" "}
               <span className="live-method">{entry.method}</span> {safeDecode(entry.url)}
             </div>
-            <div className="live-tabs">
-              {(["preview", "response", "request"] as Tab[]).map((t) => (
-                <button key={t} className={`live-tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-                  {t}
-                </button>
-              ))}
-              <span className="muted live-small" style={{ marginLeft: "auto" }}>
-                {entry.module} · {entry.durationMs}ms
-              </span>
-            </div>
-            {tab === "preview" &&
-              (isPageLike(entry) && entry.respBody ? (
-                <iframe className="live-frame" sandbox="" srcDoc={previewDoc(entry.respBody)} title="response preview" />
-              ) : (
-                <pre className="live-pre">{entry.error || (entry.respBinary ? "(binary response)" : prettyBody(entry.respBody, entry.contentType))}</pre>
-              ))}
             {tab === "response" && (
               <pre className="live-pre">
                 {entry.respHeaders}
                 {"\n"}
                 {entry.respBinary ? "(binary response)" : prettyBody(entry.respBody, entry.contentType)}
-                {entry.respTruncated ? `\n\n… truncated (${fmtSize(entry.respSize)} total)` : ""}
+                {entry.respTruncated
+                  ? entry.respBody || entry.respBinary
+                    ? `\n\n… truncated (${fmtSize(entry.respSize)} total)`
+                    : `(body not stored: this scan's body storage limit was reached, or the disk was low -- ${fmtSize(entry.respSize)} total)`
+                  : ""}
               </pre>
             )}
             {tab === "request" && (
@@ -488,7 +682,11 @@ export default function LivePane({ scanId, running, onWidthChange }: { scanId: s
                 {entry.reqHeaders}
                 {"\n"}
                 {entry.reqBody}
-                {entry.reqTruncated ? `\n\n… truncated (${fmtSize(entry.reqSize)} total)` : ""}
+                {entry.reqTruncated
+                  ? entry.reqBody
+                    ? `\n\n… truncated (${fmtSize(entry.reqSize)} total)`
+                    : `(body not stored: this scan's body storage limit was reached, or the disk was low -- ${fmtSize(entry.reqSize)} total)`
+                  : ""}
               </pre>
             )}
           </>

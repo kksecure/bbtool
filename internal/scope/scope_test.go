@@ -47,7 +47,7 @@ func TestNormalized_SinglePageURLImpliesSingleHostOnly(t *testing.T) {
 		t.Error("expected SinglePageURL to imply SingleHostOnly")
 	}
 	m := New(s)
-	if m.Allowed("www.example.com") {
+	if m.Allowed("admin.example.com") {
 		t.Error("expected a subdomain to be excluded once SinglePageURL implied SingleHostOnly")
 	}
 	if !m.Allowed("example.com") {
@@ -78,11 +78,24 @@ func TestAllowed_SingleHostOnlyExcludesSubdomains(t *testing.T) {
 	if !m.Allowed("example.com") {
 		t.Error("expected the exact root domain to remain in scope")
 	}
-	if m.Allowed("www.example.com") {
-		t.Error("expected a subdomain to be excluded when SingleHostOnly is set")
+	if !m.Allowed("www.example.com") {
+		t.Error("expected the www form of the same site to stay in scope (apex<->www is one site)")
 	}
 	if m.Allowed("admin.example.com") {
 		t.Error("expected a subdomain to be excluded when SingleHostOnly is set")
+	}
+	if m.Allowed("admin.www.example.com") {
+		t.Error("expected a subdomain of www to be excluded when SingleHostOnly is set")
+	}
+}
+
+func TestAllowed_SingleHostOnlyWWWTargetAllowsApex(t *testing.T) {
+	m := New(Scope{RootDomain: "www.example.com", SingleHostOnly: true})
+	if !m.Allowed("example.com") || !m.Allowed("www.example.com") {
+		t.Error("expected both the apex and www form to be in scope")
+	}
+	if m.Allowed("api.example.com") {
+		t.Error("expected another subdomain to stay excluded")
 	}
 }
 

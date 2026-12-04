@@ -639,8 +639,8 @@ func (o *Orchestrator) Resume(scanID string, newScope *scope.Scope) error {
 	if err != nil {
 		return fmt.Errorf("%w: %s", ErrScanNotFound, scanID)
 	}
-	if sc.Status != store.StatusCancelled && sc.Status != store.StatusFailed {
-		return fmt.Errorf("%w: scan is %s (only a cancelled or failed scan can be resumed)", ErrScanNotResumable, sc.Status)
+	if sc.Status != store.StatusCancelled && sc.Status != store.StatusFailed && sc.Status != store.StatusError {
+		return fmt.Errorf("%w: scan is %s (only a cancelled, failed or errored scan can be resumed)", ErrScanNotResumable, sc.Status)
 	}
 
 	var scopeVal scope.Scope
@@ -649,6 +649,20 @@ func (o *Orchestrator) Resume(scanID string, newScope *scope.Scope) error {
 	}
 
 	resumeFrom := sc.Phase
+	// An "error" scan ran to the end (phase "done"); resuming it redoes
+	// only what failed, from the earliest failed phase -- every host and
+	// page already finished is skipped via the usual checkpoints.
+	var errPlan errorResumePlan
+	if sc.Status == store.StatusError {
+		notes, err := o.st.ListSystemNotes(ctx, scanID, store.StatusError)
+		if err != nil {
+			return fmt.Errorf("reading the scan's failed parts: %w", err)
+		}
+		errPlan = planErrorResume(notes)
+		if errPlan.fromPhase != "" {
+			resumeFrom = errPlan.fromPhase
+		}
+	}
 	if resumeFrom == "" || resumeFrom == PhaseDone {
 		resumeFrom = PhaseRecon // nothing usable was recorded -- just start over
 	}
@@ -762,6 +776,15 @@ func (o *Orchestrator) Resume(scanID string, newScope *scope.Scope) error {
 			return fmt.Errorf("persisting edited scope: %w", err)
 		}
 		scopeVal = normalized
+	}
+
+	for _, hp := range errPlan.unmark {
+		if err := o.st.UnmarkHostPhaseDone(ctx, scanID, hp.phase, hp.host); err != nil {
+			return fmt.Errorf("re-queuing %s for %s: %w", hp.host, hp.phase, err)
+		}
+	}
+	if err := o.st.DeleteSystemNotes(ctx, scanID, errPlan.titles); err != nil {
+		return fmt.Errorf("clearing the scan's old failure notes: %w", err)
 	}
 
 	if cutoff, err := o.st.GetScanPhaseStartedAt(ctx, scanID); err != nil {
@@ -1160,6 +1183,19 @@ func (o *Orchestrator) run(ctx context.Context, scanID string, sc scope.Scope, r
 	}
 
 	o.setPhase(bg, scanID, PhaseDone)
+	// A scan where any part failed (nuclei crashed, a tool errored or
+	// could not run) must never read as "completed": those results are
+	// missing. It finishes as "error" with the full report instead.
+	report, rerr := o.scanErrorReport(bg, scanID)
+	if rerr != nil {
+		report = "Could not check this scan for failed parts (" + rerr.Error() + ") -- treat its results as possibly incomplete."
+	}
+	if report != "" {
+		o.log(scanID, "scan finished WITH ERRORS:\n"+report)
+		o.setStatus(bg, scanID, store.StatusError, report)
+		o.hub.Publish(scanID, sse.Event{Type: "done", Data: map[string]string{"status": store.StatusError}})
+		return
+	}
 	o.setStatus(bg, scanID, store.StatusCompleted, "")
 	o.hub.Publish(scanID, sse.Event{Type: "done", Data: map[string]string{"status": "completed"}})
 }
@@ -1779,13 +1815,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 		if len(cookies) == 0 || client.Jar == nil {
 			return
 		}
-		u, err := url.Parse(baseURL)
-		if err != nil {
-			return
-		}
-		before := client.Jar.Cookies(u)
-		client.Jar.SetCookies(u, cookies)
-		if !sameCookieValues(before, cookies) {
+		if authcrawl.SetJarCookies(client.Jar, baseURL, cookies) {
 			o.log(scanID, "authcrawl: "+host+": the crawl's own session cookie changed during crawling (likely a form submission rotated it) -- refreshed the authenticated client so later checks use the still-live session")
 		}
 	}
@@ -4384,6 +4414,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								"Wait for the quota to reset or enable billing on the Custom Search API to continue.")
 						o.log(scanID, "dorking: google api quota exceeded, stopping dorking for the rest of this scan")
 					} else if ctx.Err() == nil {
+						o.systemFinding(scanID, fmt.Sprintf("Google dorking failed for %s", host), err.Error())
 						o.log(scanID, fmt.Sprintf("dorking: %s: %v", host, err))
 					}
 				}
@@ -5034,8 +5065,13 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									// didn't hold. If a fresh cookie is pasted into the popup,
 									// the watch's client picks it up for the later vuln phase.
 									crawlLabel = "public pages"
+								} else if landed == "" {
+									// VerifyCookieSession fails open when the browser can't
+									// even load the page -- nothing was verified, so don't
+									// claim it was.
+									o.log(scanID, "authcrawl: "+p.host+": using the provided session cookie, but could NOT verify it -- the browser failed to load "+baseURL+" (possible bot-detection/WAF block); crawling with the cookie anyway")
 								} else {
-									o.log(scanID, "authcrawl: "+p.host+": using the provided session cookie -- verified logged in, crawling authenticated, no login attempted")
+									o.log(scanID, "authcrawl: "+p.host+": using the provided session cookie -- the app did not bounce to a login page ("+landed+"), crawling authenticated, no login attempted")
 									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "authcrawl", "Session cookie supplied for this host",
 										webenum.SeverityInfo,
 										fmt.Sprintf("A session cookie was provided for %s -- the automated login form was skipped entirely, the session was verified "+

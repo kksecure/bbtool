@@ -53,3 +53,36 @@ func headerValue(text, name string) string {
 	}
 	return ""
 }
+
+// ReqHeader returns one header from the captured request ("" if absent).
+func (e *Entry) ReqHeader(name string) string { return headerValue(e.ReqHeaders, name) }
+
+// RespHeaderPairs returns the captured response headers in order, one
+// pair per header line (repeated headers such as Set-Cookie stay
+// separate), plus the status code from the status line (0 if unparsable).
+func (e *Entry) RespHeaderPairs() (status int, pairs [][2]string) {
+	lines := strings.Split(e.RespHeaders, "\r\n")
+	if len(lines) > 0 {
+		// "HTTP/1.1 200 OK"
+		if f := strings.Fields(lines[0]); len(f) >= 2 {
+			n := 0
+			for _, c := range f[1] {
+				if c < '0' || c > '9' {
+					n = 0
+					break
+				}
+				n = n*10 + int(c-'0')
+			}
+			status = n
+		}
+		lines = lines[1:]
+	}
+	for _, line := range lines {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		pairs = append(pairs, [2]string{strings.TrimSpace(k), strings.TrimSpace(v)})
+	}
+	return status, pairs
+}

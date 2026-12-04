@@ -330,7 +330,7 @@ func Launch(ctx context.Context, maxTabs int, forceVisible bool) (*Browser, erro
 			Set("disable-renderer-backgrounding").
 			Set("blink-settings", "imagesEnabled=false")
 	}
-	u, err := l.Launch()
+	u, err := browserlaunch.Launch(l)
 	if err != nil {
 		browserlaunch.Release(l)
 		return nil, fmt.Errorf("authcrawl: launching browser: %w", err)
@@ -1246,11 +1246,7 @@ func httpCookies(page *rod.Page) []*http.Cookie {
 // rather than "never actually tested as a logged-in user at all."
 func HTTPClient(ctx context.Context, cookies []*http.Cookie, forURL string, authHeader string) *http.Client {
 	jar, _ := cookiejar.New(nil)
-	if len(cookies) > 0 {
-		if u, err := url.Parse(forURL); err == nil {
-			jar.SetCookies(u, cookies)
-		}
-	}
+	SetJarCookies(jar, forURL, cookies)
 	transport := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 		ForceAttemptHTTP2:   true,

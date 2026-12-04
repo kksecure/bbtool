@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -116,5 +117,117 @@ func TestLiveTap_PersistsEverythingThroughSink(t *testing.T) {
 	}
 	if tap.Stats().ByModule["fuzz"] != 5100 {
 		t.Fatalf("base counts not seeded: %+v", tap.Stats())
+	}
+}
+
+// Bodies are stored compressed (and read back intact), and once a scan's
+// body budget is used up its later requests are still recorded but
+// without bodies, marked truncated.
+func TestLiveRequests_CompressedAndBodyBudget(t *testing.T) {
+	st := OpenTest(t)
+	ctx := context.Background()
+	if err := st.CreateScan(ctx, Scan{ID: "scan-budget", TargetDomain: "x.test", ScopeJSON: "{}", Status: StatusRunning, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	st.bodies = bodyBudget{limit: 1200}
+	page := strings.Repeat("<p>same page</p>", 1000) // 16 KB raw, tiny packed
+	noise := func(i int) string {                    // incompressible-ish 1 KB
+		r := rand.New(rand.NewSource(int64(i)))
+		buf := make([]byte, 1024)
+		r.Read(buf)
+		return string(buf)
+	}
+	var entries []*livetap.Entry
+	add := func(body string) {
+		entries = append(entries, &livetap.Entry{
+			Summary:  livetap.Summary{ID: int64(len(entries) + 1), Time: time.Now(), Module: "m", Method: "GET", URL: "https://x.test/", Host: "x.test", Status: 200},
+			RespBody: []byte(body),
+		})
+	}
+	add(page)
+	for i := 0; i < 5; i++ {
+		add(noise(i))
+	}
+	if err := st.SaveLiveRequests(ctx, "scan-budget", entries); err != nil {
+		t.Fatal(err)
+	}
+	first, ok, err := st.GetLiveRequest(ctx, "scan-budget", 1)
+	if err != nil || !ok || string(first.RespBody) != page || first.RespTruncated {
+		t.Fatalf("compressed body not read back intact (ok=%v err=%v len=%d)", ok, err, len(first.RespBody))
+	}
+	last, ok, err := st.GetLiveRequest(ctx, "scan-budget", 6)
+	if err != nil || !ok {
+		t.Fatalf("request past the budget was not recorded: %v", err)
+	}
+	if len(last.RespBody) != 0 || !last.RespTruncated || last.Status != 200 {
+		t.Fatalf("past the budget: want no body + truncated + metadata kept, got len=%d truncated=%v status=%d", len(last.RespBody), last.RespTruncated, last.Status)
+	}
+}
+
+// The body budget survives a restart via the live_body_usage counter, and
+// a scan stored before the counter existed is summed once in the
+// background -- without blocking saves and without double-counting bytes
+// saved while that sum runs.
+func TestLiveRequests_BodyUsageCounterAndLegacySeed(t *testing.T) {
+	st := OpenTest(t)
+	ctx := context.Background()
+	if err := st.CreateScan(ctx, Scan{ID: "scan-usage", TargetDomain: "x.test", ScopeJSON: "{}", Status: StatusRunning, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	body := func(i int) []byte { // 1 KB, incompressible
+		r := rand.New(rand.NewSource(int64(1000 + i)))
+		b := make([]byte, 1024)
+		r.Read(b)
+		return b
+	}
+	next := int64(0)
+	save := func(k int) {
+		var es []*livetap.Entry
+		for i := 0; i < k; i++ {
+			next++
+			es = append(es, &livetap.Entry{
+				Summary:  livetap.Summary{ID: next, Time: time.Now(), Module: "m", Method: "GET", URL: "https://x.test/", Host: "x.test", Status: 200},
+				RespBody: body(int(next)),
+			})
+		}
+		if err := st.SaveLiveRequests(ctx, "scan-usage", es); err != nil {
+			t.Fatal(err)
+		}
+	}
+	counter := func() int64 {
+		var n int64
+		_ = st.db.QueryRowContext(ctx, `SELECT bytes FROM live_body_usage WHERE scan_id = ?`, "scan-usage").Scan(&n)
+		return n
+	}
+
+	// "Old server": no budget, no counter -- 3 legacy bodies.
+	st.bodies = bodyBudget{}
+	save(3)
+	if c := counter(); c != 0 {
+		t.Fatalf("counter written with no budget: %d", c)
+	}
+
+	// "New server": the first save must not wait for the legacy sum.
+	st.bodies = bodyBudget{limit: 1 << 20}
+	start := time.Now()
+	save(2)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("first save blocked %v", d)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for counter() != 5*1024 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if c := counter(); c != 5*1024 {
+		t.Fatalf("counter = %d, want %d (3 legacy + 2 new, none twice)", c, 5*1024)
+	}
+
+	// "Restart" with a budget already used up: known instantly from the
+	// counter, so the next body is not stored.
+	st.bodies = bodyBudget{limit: 5 * 1024}
+	save(1)
+	e, ok, err := st.GetLiveRequest(ctx, "scan-usage", next)
+	if err != nil || !ok || len(e.RespBody) != 0 || !e.RespTruncated {
+		t.Fatalf("after restart over budget: want no body, got ok=%v err=%v len=%d", ok, err, len(e.RespBody))
 	}
 }

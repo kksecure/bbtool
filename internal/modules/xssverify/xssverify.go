@@ -371,7 +371,7 @@ func Launch(ctx context.Context, maxTabs int) (*Verifier, error) {
 		// machine with no browser already cached.
 		l = l.Bin(bin)
 	}
-	u, err := l.Launch()
+	u, err := browserlaunch.Launch(l)
 	if err != nil {
 		browserlaunch.Release(l)
 		return nil, fmt.Errorf("xssverify: launching browser: %w", err)

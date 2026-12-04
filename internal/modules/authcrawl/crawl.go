@@ -32,10 +32,11 @@ func NetworkCookieParams(cookies []*http.Cookie, forURL string) []*proto.Network
 	}
 	out := make([]*proto.NetworkCookieParam, 0, len(cookies))
 	for _, c := range cookies {
+		owner, c := cookieOwner(c, forURL) // a cookie for another host (www.x vs x) is rejected if anchored to forURL
 		p := &proto.NetworkCookieParam{
 			Name:     c.Name,
 			Value:    c.Value,
-			URL:      forURL,
+			URL:      owner,
 			Domain:   c.Domain,
 			Path:     c.Path,
 			Secure:   c.Secure,

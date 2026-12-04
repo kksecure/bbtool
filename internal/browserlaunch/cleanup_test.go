@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
@@ -20,7 +21,7 @@ func launchReal(t *testing.T) (*launcher.Launcher, *rod.Browser) {
 		t.Skip("no Chrome/Chromium installed")
 	}
 	l := New().Bin(bin).Headless(true).Leakless(false)
-	u, err := l.Launch()
+	u, err := Launch(l)
 	if err != nil {
 		t.Skipf("cannot launch browser: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestSweepStale_NucleiOrphansOnly(t *testing.T) {
 func TestNewToolTempDir(t *testing.T) {
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/c", "echo %TEMP%")
+		cmd = exec.Command("cmd", "/c", "echo %LOCALAPPDATA%")
 	} else {
 		cmd = exec.Command("sh", "-c", "echo $TMPDIR")
 	}
@@ -115,5 +116,79 @@ func TestNewToolTempDir(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("tool temp dir not removed")
+	}
+}
+
+func TestIsLeftoverNucleiTemp(t *testing.T) {
+	tmp := t.TempDir()
+	mk := func(name string, withFile bool) string {
+		d := filepath.Join(tmp, name)
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if withFile {
+			if err := os.WriteFile(filepath.Join(d, "x"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return d
+	}
+	cases := []struct {
+		name     string
+		withFile bool
+		want     bool
+	}{
+		{"nuclei4114890876", false, true},
+		{"nuclei4114890877", true, false}, // not empty: not provably ours
+		{"nuclei", false, false},
+		{"nucleiabc", false, false},
+		{"nuclei-123", false, false}, // handled by isOrphanNucleiProfile
+	}
+	for _, c := range cases {
+		d := mk(c.name, c.withFile)
+		if got := isLeftoverNucleiTemp(c.name, d); got != c.want {
+			t.Errorf("isLeftoverNucleiTemp(%q, file=%v) = %v, want %v", c.name, c.withFile, got, c.want)
+		}
+	}
+}
+
+// Stale Chromium BrowserMetrics spill files are swept; a fresh one (a
+// running browser's) and anything not named like one are left alone.
+func TestSweepBrowserMetrics(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "BrowserMetrics-6B100BB0-9668.pma")
+	fresh := filepath.Join(dir, "BrowserMetrics-6B100C84-9864.pma")
+	other := filepath.Join(dir, "keep.pma")
+	for _, p := range []string{old, fresh, other} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-2 * staleMinAge)
+	_ = os.Chtimes(old, past, past)
+	_ = os.Chtimes(other, past, past)
+
+	if n := sweepBrowserMetrics(dir); n != 1 {
+		t.Fatalf("removed %d, want 1", n)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatal("stale metrics file was kept")
+	}
+	for _, p := range []string{fresh, other} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s should be kept: %v", filepath.Base(p), err)
+		}
+	}
+}
+
+// A bbtool launch must never write into Chromium's default profile: go-rod
+// validated an unnamed binary with --dump-dom and no --user-data-dir,
+// leaving a 4 MB BrowserMetrics file there per launch (filled the disk).
+func TestNew_NamesBinarySoNoDefaultProfileWrites(t *testing.T) {
+	if _, ok := launcher.LookPath(); !ok {
+		t.Skip("no Chrome/Chromium installed")
+	}
+	if New().Get(flags.Bin) == "" {
+		t.Fatal("New() left the browser binary unset; go-rod would validate it against the default profile")
 	}
 }

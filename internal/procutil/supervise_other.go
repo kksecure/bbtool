@@ -15,3 +15,7 @@ import (
 func SuperviseTree(cmd *exec.Cmd) (io.Closer, error) {
 	return noopCloser{}, nil
 }
+
+// TieToProcessLifetime is a no-op off Windows (go-rod's own process
+// handling applies there). See the Windows build.
+func TieToProcessLifetime(pid int) error { return nil }

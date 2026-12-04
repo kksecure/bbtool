@@ -3,6 +3,7 @@ import NewScan from "./pages/NewScan";
 import History from "./pages/History";
 import ScanDetail from "./pages/ScanDetail";
 import EditResumeScan from "./pages/EditResumeScan";
+import LiveFull from "./pages/LiveFull";
 
 export default function App() {
   return (
@@ -22,6 +23,7 @@ export default function App() {
         <Route path="/history" element={<History />} />
         <Route path="/scans/:id" element={<ScanDetail />} />
         <Route path="/scans/:id/edit-resume" element={<EditResumeScan />} />
+        <Route path="/scans/:id/live" element={<LiveFull />} />
       </Routes>
     </div>
   );

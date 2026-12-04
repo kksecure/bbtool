@@ -77,7 +77,7 @@ func Launch(ctx context.Context) (*Demo, error) {
 	if addr := httpproxy.LauncherProxyAddr(ctx); addr != "" {
 		l = l.Proxy(addr).Set("ignore-certificate-errors")
 	}
-	u, err := l.Launch()
+	u, err := browserlaunch.Launch(l)
 	if err != nil {
 		browserlaunch.Release(l)
 		return nil, err

@@ -29,7 +29,15 @@ func newTestServer(t *testing.T) *Server {
 	st := store.OpenTest(t)
 	hub := sse.NewHub()
 	orch := scan.New(st, hub)
-	return NewServer(st, hub, orch)
+	srv := NewServer(st, hub, orch)
+	// A test that starts a real scan must stop it (and its browsers)
+	// before the store goes away -- otherwise its Chrome instances and
+	// their temp profiles outlived the test binary.
+	t.Cleanup(func() {
+		orch.Shutdown(30 * time.Second)
+		srv.CloseBrowsers()
+	})
+	return srv
 }
 
 // TestCreateScanRequest_ToScope_CarriesEveryOptIntoScope locks in a
@@ -226,17 +234,25 @@ func TestDeleteScan_RemovesCompletedScan(t *testing.T) {
 		t.Fatalf("DELETE request: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (deleted in the background)", resp.StatusCode)
 	}
 
-	getResp, err := http.Get(httpSrv.URL + "/api/scans/s1")
-	if err != nil {
-		t.Fatalf("GET request: %v", err)
-	}
-	defer getResp.Body.Close()
-	if getResp.StatusCode != http.StatusNotFound {
-		t.Errorf("status after delete = %d, want 404", getResp.StatusCode)
+	// Gone once the background delete finishes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		getResp, err := http.Get(httpSrv.URL + "/api/scans/s1")
+		if err != nil {
+			t.Fatalf("GET request: %v", err)
+		}
+		getResp.Body.Close()
+		if getResp.StatusCode == http.StatusNotFound {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scan still there %s after delete (status %d)", 15*time.Second, getResp.StatusCode)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

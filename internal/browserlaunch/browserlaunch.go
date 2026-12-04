@@ -5,10 +5,13 @@ package browserlaunch
 
 import (
 	"context"
+	"log"
 	"os"
 	"sync"
 
 	"github.com/go-rod/rod/lib/launcher"
+
+	"bbtool/internal/procutil"
 )
 
 // defaultMaxTabs bounds how many browser tabs (pages) bbtool's own
@@ -107,5 +110,32 @@ func New() *launcher.Launcher {
 	if dir, err := os.MkdirTemp("", "bbtool-chromium-profile-*"); err == nil {
 		l = l.UserDataDir(dir)
 	}
+	// Name the binary up front. With no Bin, go-rod "validates" its
+	// browser before every launch by running it with --dump-dom and NO
+	// --user-data-dir (launcher.Browser.Validate), so each launch wrote a
+	// 4 MB BrowserMetrics-*.pma into Chromium's real default profile --
+	// 4000 of them (15.6 GB) filled C: and broke nuclei mid-scan with
+	// "There is not enough space on the disk". Callers may still override.
+	if bin, ok := launcher.LookPath(); ok {
+		l = l.Bin(bin)
+	}
 	return l
+}
+
+// Launch starts l's browser and ties it to this process's lifetime
+// (procutil.TieToProcessLifetime): if bbtool dies in any way -- crash,
+// forced kill, a test binary exiting -- Windows kills the browser too,
+// so its temp profile is no longer locked and the periodic SweepStale
+// removes it. Every bbtool browser launch goes through here.
+func Launch(l *launcher.Launcher) (string, error) {
+	u, err := l.Launch()
+	if err != nil {
+		return "", err
+	}
+	if pid := l.PID(); pid > 0 {
+		if err := procutil.TieToProcessLifetime(pid); err != nil {
+			log.Printf("browserlaunch: could not tie browser (pid %d) to bbtool's lifetime: %v -- it may outlive a crash", pid, err)
+		}
+	}
+	return u, nil
 }

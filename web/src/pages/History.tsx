@@ -10,6 +10,17 @@ export default function History() {
   const [stats, setStats] = useState<GlobalStats | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Scans whose delete request is being sent (until the server answers
+  // and marks them "deleting"); see isDeleting.
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(new Set());
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const markDeleting = (id: string, on: boolean) =>
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
 
@@ -22,11 +33,31 @@ export default function History() {
   }, []);
 
   const active = (s: Scan) => s.status === "running" || s.status === "pending";
+  // A scan being deleted: the server removes its data in the background
+  // (a big scan takes minutes) and it disappears from the list when done.
+  const isDeleting = (s: Scan) => s.status === "deleting" || deletingIds.has(s.id);
+  const deletingCount = (scans ?? []).filter(isDeleting).length;
+
+  // While anything is being deleted, refresh the list every 2s so a
+  // finished delete drops out of it on its own.
+  useEffect(() => {
+    if (deletingCount === 0) return;
+    const t = window.setInterval(() => {
+      api
+        .listScans()
+        .then((s) => setScans(s ?? []))
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(t);
+  }, [deletingCount]);
+
+  const markDeletingOnServer = (id: string) =>
+    setScans((prev) => (prev ?? []).map((x) => (x.id === id ? { ...x, status: "deleting" } : x)));
   // A running/pending scan can't be deleted at all (same rule the
   // single-row Delete button already enforces) -- excluded from
   // "select all" and from what bulk-delete actually sends, so ticking
   // the header checkbox never silently tries (and fails) to delete one.
-  const deletableScans = (scans ?? []).filter((s) => !active(s));
+  const deletableScans = (scans ?? []).filter((s) => !active(s) && !isDeleting(s));
 
   function toggleSelected(id: string) {
     setSelectedIds((prev) => {
@@ -54,20 +85,24 @@ export default function History() {
       return;
     }
     setBulkDeleting(true);
+    setBulkProgress({ done: 0, total: targets.length });
     setError(null);
-    const failedIds = new Set<string>();
     const failedMessages: string[] = [];
-    for (const s of targets) {
+    for (const [i, s] of targets.entries()) {
+      markDeleting(s.id, true);
       try {
-        await api.deleteScan(s.id);
+        await api.deleteScan(s.id); // answers at once; the delete runs on the server
+        markDeletingOnServer(s.id);
       } catch (e) {
-        failedIds.add(s.id);
         failedMessages.push(`${s.targetDomain}: ${e instanceof Error ? e.message : String(e)}`);
+      } finally {
+        markDeleting(s.id, false);
+        setBulkProgress({ done: i + 1, total: targets.length });
       }
     }
-    setScans((prev) => (prev ?? []).filter((s) => !selectedIds.has(s.id) || failedIds.has(s.id)));
     setSelectedIds(new Set());
     setBulkDeleting(false);
+    setBulkProgress(null);
     if (failedMessages.length > 0) {
       setError(`${failedMessages.length} scan(s) could not be deleted:\n${failedMessages.join("\n")}`);
     }
@@ -118,10 +153,11 @@ export default function History() {
       return;
     }
     setBusyId(s.id);
+    markDeleting(s.id, true);
     setError(null);
     try {
-      await api.deleteScan(s.id);
-      setScans((prev) => (prev ?? []).filter((x) => x.id !== s.id));
+      await api.deleteScan(s.id); // answers at once; the delete runs on the server
+      markDeletingOnServer(s.id);
       setSelectedIds((prev) => {
         if (!prev.has(s.id)) return prev;
         const next = new Set(prev);
@@ -131,6 +167,7 @@ export default function History() {
     } catch (e) {
       setError(String(e));
     } finally {
+      markDeleting(s.id, false);
       setBusyId(null);
     }
   }
@@ -177,10 +214,22 @@ export default function History() {
         <h2 style={{ margin: 0 }}>Scan history</h2>
         {selectedIds.size > 0 && (
           <button className="secondary" disabled={bulkDeleting} onClick={bulkDelete}>
-            {bulkDeleting ? "Deleting..." : `Delete ${selectedIds.size} selected`}
+            {bulkDeleting ? (
+              <>
+                <span className="spinner" /> Starting delete {bulkProgress ? `${bulkProgress.done}/${bulkProgress.total}` : ""}…
+              </>
+            ) : (
+              `Delete ${selectedIds.size} selected`
+            )}
           </button>
         )}
       </div>
+      {deletingCount > 0 && (
+        <p className="muted" style={{ margin: "0.6rem 0 0" }}>
+          <span className="spinner" /> Deleting {deletingCount} scan(s) in the background -- a big scan takes a few minutes. Each one
+          disappears from this list when it's done; you can leave this page meanwhile.
+        </p>
+      )}
       {error && (
         <div className="error-box" style={{ marginTop: "1rem", whiteSpace: "pre-line" }}>
           {error}
@@ -211,15 +260,17 @@ export default function History() {
           </thead>
           <tbody>
             {scans.map((s) => (
-              <tr key={s.id}>
+              <tr key={s.id} className={isDeleting(s) ? "row-deleting" : undefined}>
                 <td>
                   <input
                     type="checkbox"
                     style={{ width: "auto" }}
                     checked={selectedIds.has(s.id)}
                     onChange={() => toggleSelected(s.id)}
-                    disabled={active(s)}
-                    title={active(s) ? "Cancel this scan before it can be deleted" : "Select for bulk delete"}
+                    disabled={active(s) || isDeleting(s)}
+                    title={
+                      isDeleting(s) ? "Already being deleted" : active(s) ? "Cancel this scan before it can be deleted" : "Select for bulk delete"
+                    }
                   />
                 </td>
                 <td>{s.targetDomain}</td>
@@ -229,17 +280,17 @@ export default function History() {
                 <td>
                   <div className="actions">
                     <Link to={`/scans/${s.id}`}>View</Link>
-                    {(s.status === "cancelled" || s.status === "failed") && (
+                    {(s.status === "cancelled" || s.status === "failed" || s.status === "error") && (
                       <button
                         className="secondary"
                         disabled={busyId === s.id}
                         onClick={() => resume(s)}
-                        title={`Continue this exact scan from the "${s.phase}" phase, where it stopped -- earlier phases are not re-run`}
+                        title={s.status === "error" ? "Re-run only the parts that failed (listed in the error report) -- everything that already finished is kept and skipped" : `Continue this exact scan from the "${s.phase}" phase, where it stopped -- earlier phases are not re-run`}
                       >
                         Resume
                       </button>
                     )}
-                    {(s.status === "cancelled" || s.status === "failed") && (
+                    {(s.status === "cancelled" || s.status === "failed" || s.status === "error") && (
                       <Link
                         className="secondary"
                         to={`/scans/${s.id}/edit-resume`}
@@ -250,7 +301,7 @@ export default function History() {
                     )}
                     <button
                       className="secondary"
-                      disabled={busyId === s.id}
+                      disabled={busyId === s.id || isDeleting(s)}
                       onClick={() => rescan(s)}
                       title="Start a brand new scan with this scan's exact configuration, from scratch -- this scan is kept"
                     >
@@ -258,11 +309,23 @@ export default function History() {
                     </button>
                     <button
                       className="secondary"
-                      disabled={busyId === s.id || active(s)}
-                      title={active(s) ? "Cancel this scan before deleting it" : "Permanently delete this scan and its findings"}
+                      disabled={busyId === s.id || active(s) || isDeleting(s)}
+                      title={
+                        isDeleting(s)
+                          ? "Deleting this scan and everything it captured -- a big scan can take a while"
+                          : active(s)
+                            ? "Cancel this scan before deleting it"
+                            : "Permanently delete this scan and its findings"
+                      }
                       onClick={() => remove(s)}
                     >
-                      Delete
+                      {isDeleting(s) ? (
+                        <>
+                          <span className="spinner" /> Deleting…
+                        </>
+                      ) : (
+                        "Delete"
+                      )}
                     </button>
                   </div>
                 </td>

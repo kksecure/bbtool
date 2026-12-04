@@ -20,6 +20,11 @@ type Store struct {
 	// liveInsertBytes bounds one multi-row live_requests INSERT, sized
 	// from the server's own max_allowed_packet (see liveInsertBudget).
 	liveInsertBytes int
+	// disk stops Live Browser bodies being stored when the database's
+	// drive runs low (see lowDiskFreeBytes).
+	disk diskGuard
+	// bodies caps Live Browser body bytes per scan (see defaultLiveBodyBudget).
+	bodies bodyBudget
 }
 
 // sortableTimeLayout is time.RFC3339Nano with the fractional-seconds
@@ -140,6 +145,8 @@ func Open(dsn string) (*Store, error) {
 		return nil, err
 	}
 	s.liveInsertBytes = liveInsertBudget(db)
+	s.disk.dir = localDataDir(db)
+	s.bodies.limit = liveBodyBudget()
 	return s, nil
 }
 
@@ -400,6 +407,7 @@ func (s *Store) migrate() error {
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 	}
 	stmts = append(stmts, liveRequestsDDL)
+	stmts = append(stmts, liveBodyUsageDDL)
 	for _, stmt := range stmts {
 		if _, err := s.db.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate: %w", err)
@@ -457,6 +465,10 @@ const (
 	StatusCompleted = "completed"
 	StatusFailed    = "failed"
 	StatusCancelled = "cancelled"
+	// StatusError: the scan ran to the end but part of it failed (a tool
+	// crashed/errored or could not run), so results are missing. The
+	// scan's error field holds the full report. Never "completed".
+	StatusError = "error"
 )
 
 func (s *Store) CreateScan(ctx context.Context, sc Scan) error {
@@ -651,6 +663,24 @@ func (s *Store) CompletedHostsForPhase(ctx context.Context, scanID, phase string
 // ones (credentials just added) rather than being skipped as if
 // nothing changed. A plain resume with no edits never calls this --
 // that's the whole point of tracking progress in the first place.
+// UnmarkHostPhaseDone undoes MarkHostPhaseDone for one host, so a resume
+// processes it again.
+func (s *Store) UnmarkHostPhaseDone(ctx context.Context, scanID, phase, host string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM scan_host_progress WHERE scan_id = ? AND phase = ? AND host = ?`, scanID, phase, host)
+	return err
+}
+
+// DeleteSystemNotes removes scanID's "system" findings with exactly
+// these titles.
+func (s *Store) DeleteSystemNotes(ctx context.Context, scanID string, titles []string) error {
+	for _, t := range titles {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM findings WHERE scan_id = ? AND source = 'system' AND title = ?`, scanID, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) ClearHostPhaseProgress(ctx context.Context, scanID, phase string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM scan_host_progress WHERE scan_id = ? AND phase = ?`, scanID, phase)
 	return err
@@ -1035,13 +1065,21 @@ func (s *Store) ListLogs(ctx context.Context, scanID string, limit int) ([]LogEn
 }
 
 func (s *Store) UpdateScanStatus(ctx context.Context, id, status, errMsg string) error {
-	if status == StatusCompleted || status == StatusFailed || status == StatusCancelled {
+	if status == StatusCompleted || status == StatusFailed || status == StatusCancelled || status == StatusError {
 		_, err := s.db.ExecContext(ctx,
 			`UPDATE scans SET status = ?, error = ?, completed_at = ? WHERE id = ?`,
 			status, errMsg, formatTime(time.Now()), id)
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, `UPDATE scans SET status = ?, error = ? WHERE id = ?`, status, errMsg, id)
+	return err
+}
+
+// MarkScanErrored turns a finished "completed" scan into StatusError with
+// report as its error, keeping its original completion time.
+func (s *Store) MarkScanErrored(ctx context.Context, id, report string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE scans SET status = ?, error = ? WHERE id = ? AND status = ?`,
+		StatusError, report, id, StatusCompleted)
 	return err
 }
 
@@ -1334,6 +1372,41 @@ UPDATE findings SET severity = ?, description = ?, evidence = ?, exploited = ? W
 		return sql.ErrNoRows
 	}
 	return nil
+}
+
+// SystemNote is one operational "system" finding (title + description).
+type SystemNote struct {
+	ScanID      string
+	Title       string
+	Description string
+}
+
+// ListSystemNotes returns the "system" findings of the scans with the
+// given status (scanID "" = every such scan), oldest first -- cheap
+// enough to run over all scans (no raw requests or evidence loaded).
+func (s *Store) ListSystemNotes(ctx context.Context, scanID, status string) ([]SystemNote, error) {
+	query := `SELECT f.scan_id, f.title, f.description FROM findings f JOIN scans sc ON sc.id = f.scan_id
+WHERE f.source = 'system' AND sc.status = ?`
+	args := []any{status}
+	if scanID != "" {
+		query += ` AND f.scan_id = ?`
+		args = append(args, scanID)
+	}
+	query += ` ORDER BY f.created_at, f.id`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SystemNote
+	for rows.Next() {
+		var n SystemNote
+		if err := rows.Scan(&n.ScanID, &n.Title, &n.Description); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListFindings(ctx context.Context, scanID, severity string) ([]Finding, error) {

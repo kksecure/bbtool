@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 
 	"bbtool/internal/httpproxy"
+	"bbtool/internal/livebrowser"
 	"bbtool/internal/mcpclient"
 	"bbtool/internal/modules/blindsqli"
 	"bbtool/internal/modules/reverseip"
@@ -37,10 +38,15 @@ type Server struct {
 	st   *store.Store
 	hub  *sse.Hub
 	orch *scan.Orchestrator
+
+	browsers *livebrowser.Manager // Live Browser pane's real browsers
+	purges   purger               // background scan deletions (see purge.go)
 }
 
 func NewServer(st *store.Store, hub *sse.Hub, orch *scan.Orchestrator) *Server {
-	return &Server{st: st, hub: hub, orch: orch}
+	s := &Server{st: st, hub: hub, orch: orch}
+	s.browsers = s.newBrowserManager()
+	return s
 }
 
 // Routes builds the HTTP handler. If webFS is non-nil, its contents are
@@ -63,6 +69,7 @@ func (s *Server) Routes(webFS fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/scans/{id}/live/stream", s.liveStream)
 	mux.HandleFunc("GET /api/scans/{id}/live/entries", s.liveQuery)
 	mux.HandleFunc("GET /api/scans/{id}/live/entries/{entryId}", s.liveEntry)
+	mux.HandleFunc("GET /api/scans/{id}/browser/ws", s.browserSocket)
 	mux.HandleFunc("GET /api/scans/{id}/assets", s.listAssets)
 	mux.HandleFunc("GET /api/scans/{id}/findings", s.listFindings)
 	mux.HandleFunc("GET /api/scans/{id}/logs", s.listLogs)
@@ -471,7 +478,15 @@ func (s *Server) deleteScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "cancel this scan before deleting it -- it's still running")
 		return
 	}
-	found, err := s.st.DeleteScan(r.Context(), id)
+	// A big scan holds close to a million captured requests; deleting it
+	// takes minutes. Mark it "deleting" and answer now -- the data is
+	// removed in the background (see purge.go) and the scan disappears
+	// from the list when it's done.
+	found, err := s.st.MarkScanDeleting(r.Context(), id)
+	if errors.Is(err, store.ErrScanActive) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "deleting scan: "+err.Error())
 		return
@@ -480,7 +495,8 @@ func (s *Server) deleteScan(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "scan not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	s.startPurge(id)
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": store.StatusDeleting})
 }
 
 // submitSessionCookie applies a freshly-pasted session cookie for one
