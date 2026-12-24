@@ -467,3 +467,13 @@ nuclei severity classification for template-based results, and the port-scan fin
 descriptions (nmap's own script output) for vuln-script results, instead. GitHub dorking
 (searching public repos/code for a domain's leaked secrets) is also not implemented —
 see [Google dorking setup](#google-dorking-setup).
+
+## Dashboard preview
+
+The full New Scan form — every check is opt-in and explained inline:
+
+![New scan form](docs/screenshots/new-scan.png)
+
+A running scan's detail view — findings, assets, and the live request/response browser pane:
+
+![Scan detail](docs/screenshots/scan-detail.png)
