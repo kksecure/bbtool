@@ -7,6 +7,16 @@ Google dorking for publicly indexed exposure (leaked files, credentials, backups
 panels), WPScan-based enumeration for any host running WordPress, and nuclei-based
 vulnerability scanning, with live progress and a downloadable report.
 
+## Screenshots
+
+**New scan — a single form where every check is opt-in and explained inline:**
+
+![New scan form](docs/screenshots/new-scan.png)
+
+**Live scan detail — findings, assets, and a live request/response browser pane:**
+
+![Scan detail](docs/screenshots/scan-detail.png)
+
 ## ⚠️ Scope and safety
 
 **Only scan targets you own or have explicit written authorization to test** (a bug
