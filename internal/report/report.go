@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"bbtool/internal/modules/portscan"
 	"bbtool/internal/store"
 )
 
@@ -114,6 +117,22 @@ func Markdown(scan store.Scan, assets []store.Asset, findings []store.Finding, s
 	}
 	b.WriteString("\n")
 
+	for _, a := range assets {
+		ports := portscan.ParsePortsJSON(a.PortsJSON)
+		if len(ports) == 0 {
+			continue
+		}
+		byPort := PortFindings(findings, a.ID)
+		fmt.Fprintf(&b, "## Open Ports & Services: %s (%s)\n\n", a.Subdomain, a.ResolvedIPs)
+		b.WriteString("| Port | Service | Product / Version | Observations / Findings |\n|---|---|---|---|\n")
+		for _, p := range ports {
+			obs := portObservations(p, byPort[p.Port])
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", portscan.PortLabel(p.Port, p.Protocol), p.Service,
+				dashIfEmpty(strings.TrimSpace(p.Product+" "+p.Version)), strings.Join(obs, "<br>"))
+		}
+		b.WriteString("\n")
+	}
+
 	b.WriteString("## Findings\n\n")
 	if len(deduped) == 0 {
 		b.WriteString("No findings were confirmed for this scan.\n\n")
@@ -139,7 +158,7 @@ func Markdown(scan store.Scan, assets []store.Asset, findings []store.Finding, s
 			fmt.Fprintf(&b, "\n**Evidence:**\n```\n%s\n```\n", f.Evidence)
 		}
 		if shot := screenshots[f.ID]; len(shot) > 0 {
-			fmt.Fprintf(&b, "\n**Proof of exploitation (real headless-browser execution):**\n\n![screenshot](data:image/png;base64,%s)\n", base64.StdEncoding.EncodeToString(shot))
+			fmt.Fprintf(&b, "\n**%s:**\n\n![screenshot](data:image/png;base64,%s)\n", screenshotCaption(f), base64.StdEncoding.EncodeToString(shot))
 		}
 		b.WriteString("\n")
 	}
@@ -172,7 +191,9 @@ th{background:#f4f4f4}
 .finding.exploited{border:2px solid #b3061e;background:#fff5f6;box-shadow:0 0 0 3px rgba(179,6,30,0.08)}
 .exploited-badge{display:inline-block;background:#b3061e;color:#fff;font-weight:700;font-size:12px;letter-spacing:0.04em;padding:2px 8px;border-radius:4px;margin-left:8px;vertical-align:middle}
 code,pre{background:#f6f6f6;padding:2px 4px;border-radius:4px}
-pre{padding:10px;overflow-x:auto}
+pre{padding:10px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.desc{white-space:pre-wrap}
+.ports td:first-child{white-space:nowrap;font-family:Consolas,monospace}
 </style></head><body>`)
 
 	fmt.Fprintf(&b, "<h1>Security Assessment Report: %s</h1>", esc(scan.TargetDomain))
@@ -208,6 +229,25 @@ pre{padding:10px;overflow-x:auto}
 	}
 	b.WriteString("</table>")
 
+	for _, a := range assets {
+		ports := portscan.ParsePortsJSON(a.PortsJSON)
+		if len(ports) == 0 {
+			continue
+		}
+		byPort := PortFindings(findings, a.ID)
+		fmt.Fprintf(&b, "<h2>Open Ports &amp; Services: %s (%s)</h2>", esc(a.Subdomain), esc(a.ResolvedIPs))
+		b.WriteString(`<table class="ports"><tr><th>Port</th><th>Service</th><th>Product / Version</th><th>Observations / Findings</th></tr>`)
+		for _, p := range ports {
+			obs := portObservations(p, byPort[p.Port])
+			for i := range obs {
+				obs[i] = esc(obs[i])
+			}
+			fmt.Fprintf(&b, "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>", esc(portscan.PortLabel(p.Port, p.Protocol)), esc(p.Service),
+				esc(dashIfEmpty(strings.TrimSpace(p.Product+" "+p.Version))), strings.Join(obs, "<br>"))
+		}
+		b.WriteString("</table>")
+	}
+
 	b.WriteString("<h2>Findings</h2>")
 	if len(deduped) == 0 {
 		b.WriteString("<p>No findings were confirmed for this scan.</p>")
@@ -226,13 +266,13 @@ pre{padding:10px;overflow-x:auto}
 		}
 		b.WriteString("</p>")
 		if f.Description != "" {
-			fmt.Fprintf(&b, "<p>%s</p>", esc(f.Description))
+			fmt.Fprintf(&b, "<p class=\"desc\">%s</p>", esc(f.Description))
 		}
 		if f.Evidence != "" {
 			fmt.Fprintf(&b, "<pre>%s</pre>", esc(f.Evidence))
 		}
 		if shot := screenshots[f.ID]; len(shot) > 0 {
-			fmt.Fprintf(&b, "<p><b>Proof of exploitation (real headless-browser execution):</b></p><img src=\"data:image/png;base64,%s\" style=\"max-width:100%%;border:1px solid #ddd;border-radius:6px\">", base64.StdEncoding.EncodeToString(shot))
+			fmt.Fprintf(&b, "<p><b>%s:</b></p><img src=\"data:image/png;base64,%s\" style=\"max-width:100%%;border:1px solid #ddd;border-radius:6px\">", esc(screenshotCaption(f)), base64.StdEncoding.EncodeToString(shot))
 		}
 		b.WriteString("</div>")
 	}
@@ -265,4 +305,82 @@ func reportTech(a store.Asset) string {
 		return strings.Join(names, ", ")
 	}
 	return a.TechJSON
+}
+
+var (
+	portTitleRe  = regexp.MustCompile(`\[(\d+)/(?:tcp|udp)\b[^\]]*\]\s*$`)
+	legacyPortRe = regexp.MustCompile(`\(port (\d+)\)\s*$`)
+)
+
+// FindingPort returns the port an nmap finding was filed against (from
+// its "[21/tcp ftp]" title suffix, or the older "(port 21)" form), or 0.
+func FindingPort(f store.Finding) int {
+	if !strings.HasPrefix(f.Source, "nmap:") {
+		return 0
+	}
+	for _, re := range []*regexp.Regexp{portTitleRe, legacyPortRe} {
+		if m := re.FindStringSubmatch(f.Title); m != nil {
+			n, _ := strconv.Atoi(m[1])
+			return n
+		}
+	}
+	return 0
+}
+
+// PortFindings groups an asset's nmap findings by port.
+func PortFindings(findings []store.Finding, assetID int64) map[int][]store.Finding {
+	out := map[int][]store.Finding{}
+	for _, f := range findings {
+		if f.AssetID != nil && *f.AssetID != assetID {
+			continue
+		}
+		if p := FindingPort(f); p > 0 {
+			out[p] = append(out[p], f)
+		}
+	}
+	for p := range out {
+		fs := out[p]
+		sort.SliceStable(fs, func(i, j int) bool { return rank(fs[i].Severity) > rank(fs[j].Severity) })
+	}
+	return out
+}
+
+// StripPortSuffix drops the trailing "[21/tcp ftp ...]" from a title
+// (redundant inside a per-port table).
+func StripPortSuffix(title string) string {
+	if loc := portTitleRe.FindStringIndex(title); loc != nil {
+		return strings.TrimSpace(title[:loc[0]])
+	}
+	if loc := legacyPortRe.FindStringIndex(title); loc != nil {
+		return strings.TrimSpace(title[:loc[0]])
+	}
+	return title
+}
+
+func portObservations(p portscan.Port, fs []store.Finding) []string {
+	var obs []string
+	if n := portscan.ExposureNote(p); n != "" {
+		obs = append(obs, n)
+	}
+	for _, f := range fs {
+		obs = append(obs, strings.ToUpper(f.Severity)+": "+StripPortSuffix(f.Title))
+	}
+	if len(obs) == 0 {
+		obs = []string{"-"}
+	}
+	return obs
+}
+
+func dashIfEmpty(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func screenshotCaption(f store.Finding) string {
+	if f.Exploited {
+		return "Proof of exploitation (captured in a real browser)"
+	}
+	return "Evidence (captured in a headless browser during the assessment)"
 }

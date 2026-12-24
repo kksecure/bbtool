@@ -440,6 +440,9 @@ type docxImageRegistry struct {
 // by Word.
 const maxImageWidthEMU = 6 * 914400 // 6in, leaving a small margin either side of the 6.5in usable width
 
+// maxImageHeightEMU keeps a tall evidence image on a single page.
+const maxImageHeightEMU = 8 * 914400
+
 // add registers data (PNG bytes) for embedding and returns its
 // assigned docxImage plus its rendered size in EMU, proportionally
 // capped to maxImageWidthEMU. cx/cy are 0 if data isn't a decodable
@@ -464,6 +467,11 @@ func (r *docxImageRegistry) add(data []byte) (img docxImage, cx, cy int64) {
 	if cx > maxImageWidthEMU {
 		cy = cy * maxImageWidthEMU / cx
 		cx = maxImageWidthEMU
+	}
+	// Tall evidence captures must still fit one page (9in usable height).
+	if cy > maxImageHeightEMU {
+		cx = cx * maxImageHeightEMU / cy
+		cy = maxImageHeightEMU
 	}
 	return img, cx, cy
 }

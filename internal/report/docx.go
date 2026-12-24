@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"bbtool/internal/modules/portscan"
 	"bbtool/internal/store"
 )
 
@@ -60,6 +61,7 @@ func DOCX(scan store.Scan, assets []store.Asset, findings []store.Finding, scree
 	b.WriteString(pageBreak())
 	b.WriteString(docxVersionInfo())
 	b.WriteString(docxScopeOfTest(scan, assets))
+	b.WriteString(docxNetworkServices(assets, deduped))
 	b.WriteString(docxOutOfScope(scan))
 	b.WriteString(docxExecutiveSummary(scan, deduped))
 	b.WriteString(docxIntroduction(scan))
@@ -234,7 +236,7 @@ func docxExecutiveSummary(scan store.Scan, findings []store.Finding) string {
 			break
 		}
 		count++
-		kb := lookupKB(f.Source, f.Severity)
+		kb := lookupFindingKB(f.Source, f.Title, f.Severity)
 		impact := firstNonEmpty(kb.SummaryIntro, kb.SummaryFallback)
 		item := run(f.Title+" ", runOpts{Bold: true}) +
 			run("("+severityLabel(f.Severity)+")", runOpts{Bold: true, Color: severityColor(f.Severity)}) +
@@ -508,7 +510,17 @@ func cvssLabel(vector string) string {
 }
 
 func docxFinding(scan store.Scan, f store.Finding, screenshot []byte, registry *docxImageRegistry, findingIndex int) string {
-	kb := lookupKB(f.Source, f.Severity)
+	kb := lookupFindingKB(f.Source, f.Title, f.Severity)
+	if strings.HasPrefix(f.Source, "nmap:") {
+		kb = nmapKB(f)
+	}
+	// The class vector is representative; when its band disagrees with
+	// the finding's own (context-aware) severity, the report would show a
+	// LOW risk rating next to a MEDIUM CVSS score -- use a vector that
+	// matches the rating instead.
+	if score, err := BaseScore(kb.CVSSVector); err == nil && !strings.EqualFold(SeverityForScore(score), f.Severity) {
+		kb.CVSSVector = severityCVSS(f.Severity)
+	}
 	host := hostFromFinding(f, scan.TargetDomain)
 
 	var b strings.Builder
@@ -532,11 +544,24 @@ func docxFinding(scan store.Scan, f store.Finding, screenshot []byte, registry *
 	b.WriteString(para(run("CVSS Score ", runOpts{Bold: true, Color: colorBlack, SizeHalf: 28}), paraOpts{SpaceAfter: 0, KeepNext: true}))
 	b.WriteString(para(run(cvssLabel(kb.CVSSVector), runOpts{}), paraOpts{SpaceAfter: 120}))
 
-	b.WriteString(para(run("Affected URL", runOpts{Bold: true, Color: colorBlack, SizeHalf: 28}), paraOpts{SpaceAfter: 0, KeepNext: true}))
-	b.WriteString(para(run(firstNonEmpty(f.URL, "https://"+host), runOpts{}), paraOpts{Bullet: true, SpaceAfter: 120}))
+	b.WriteString(para(run(affectedLabel(f), runOpts{Bold: true, Color: colorBlack, SizeHalf: 28}), paraOpts{SpaceAfter: 0, KeepNext: true}))
+	affected := firstNonEmpty(f.URL, "https://"+host)
+	if f.URL == "" && strings.HasPrefix(f.Source, "nmap:") {
+		// A network service, not a web page: name host + port/service.
+		affected = host
+		if i := strings.LastIndex(f.Title, " ["); i > 0 && strings.HasSuffix(f.Title, "]") {
+			affected = host + " -- " + f.Title[i+2:len(f.Title)-1]
+		} else if p := FindingPort(f); p > 0 {
+			affected = fmt.Sprintf("%s:%d/tcp", host, p)
+		}
+	}
+	b.WriteString(para(run(affected, runOpts{}), paraOpts{Bullet: true, SpaceAfter: 120}))
 
 	b.WriteString(heading("Summary", colorBlack, 0))
 	summary := f.Description
+	if strings.HasPrefix(f.Source, "nmap:") {
+		summary = portscan.SummaryFrom(f.Description)
+	}
 	if summary == "" {
 		summary = kb.SummaryFallback
 	}
@@ -560,6 +585,11 @@ func docxFinding(scan store.Scan, f store.Finding, screenshot []byte, registry *
 		b.WriteString(evidenceBox(f.Evidence))
 	}
 	if len(screenshot) > 0 {
+		caption := "Evidence captured in a headless browser during the assessment:"
+		if f.Exploited {
+			caption = "Proof of exploitation (captured in a real browser):"
+		}
+		b.WriteString(para(run(caption, runOpts{Color: colorBlack, Italic: true}), paraOpts{SpaceBefore: 120, SpaceAfter: 60, KeepNext: true}))
 		b.WriteString(screenshotImage(registry, screenshot))
 	} else {
 		b.WriteString(screenshotPlaceholder())
@@ -669,4 +699,133 @@ func docxAppendixC() string {
 		"Confidentiality (C), Integrity (I), Availability (A): the impact on each, described as None (N), Low (L), or High (H).",
 	}))
 	return b.String()
+}
+
+// nmapKB builds the write-up for an nmap script finding from the finding
+// itself: portscan.Present already wrote script-specific remediation and
+// the script's own references into the description, so the generic
+// "portscan" class entry (one text for every port and script) is only
+// the fallback.
+func nmapKB(f store.Finding) kbEntry {
+	kb := lookupKB("portscan", f.Severity)
+	kb.SummaryIntro = ""
+	kb.CVSSVector = severityCVSS(f.Severity)
+	script := strings.TrimPrefix(f.Source, "nmap:")
+	if r := portscan.RemediationFrom(f.Description); len(r) > 0 {
+		kb.Corrective = r
+	}
+	kb.PoCSteps = []string{
+		"Run the nmap NSE script \"" + script + "\" against the affected port (the exact command is shown in the captured evidence below).",
+		"Observe the script output reproduced in the evidence, which reports the condition described in the summary.",
+	}
+	kb.Detective = []string{
+		"Re-run `nmap -sV -p <port> --script " + script + " <host>` after remediation and include it in recurring external scans so a regression is caught.",
+		"Alert on new or changed listening services on internet-facing hosts (external attack-surface monitoring).",
+		"Monitor the affected service's logs for repeated connection attempts or protocol downgrade/handshake anomalies from untrusted sources.",
+	}
+	refs := []string{"https://nmap.org/nsedoc/scripts/" + script + ".html"}
+	seen := map[string]bool{refs[0]: true}
+	for _, c := range cveIDs(f.Description) {
+		u := "https://nvd.nist.gov/vuln/detail/" + c
+		if !seen[u] && len(refs) < 12 {
+			seen[u] = true
+			refs = append(refs, u)
+		}
+	}
+	for _, r := range portscan.ReferencesFrom(f.Description) {
+		if !seen[r] {
+			seen[r] = true
+			refs = append(refs, r)
+		}
+	}
+	kb.References = refs
+	return kb
+}
+
+func cveIDs(s string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, f := range strings.FieldsFunc(s, func(r rune) bool { return r == ' ' || r == '\n' || r == ',' || r == '\t' }) {
+		if strings.HasPrefix(f, "CVE-") && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// severityCVSS is a representative vector for a severity (used for nmap
+// findings, which carry no vector, and wherever a class vector disagrees
+// with the finding's own rating), so the shown base score always
+// agrees with the reported risk rating.
+func severityCVSS(sev string) string {
+	switch strings.ToLower(sev) {
+	case "critical":
+		return "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	case "high":
+		return "CVSS:3.0/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:N"
+	case "medium":
+		return "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"
+	case "low":
+		return "CVSS:3.0/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N"
+	}
+	return "N/A (informational)"
+}
+
+// docxNetworkServices renders the "Network Services" section: one table
+// per host with every open port nmap found, its service/version, a short
+// exposure note, and the findings filed against that port.
+func docxNetworkServices(assets []store.Asset, findings []store.Finding) string {
+	var b strings.Builder
+	wrote := false
+	for _, a := range assets {
+		ports := portscan.ParsePortsJSON(a.PortsJSON)
+		if len(ports) == 0 {
+			continue
+		}
+		if !wrote {
+			b.WriteString(sectionHeading(2, "Network Services"))
+			b.WriteString(bodyText("A full TCP port scan (all 65,535 ports) with service/version detection and nmap vulnerability scripts was run against each in-scope host. The open ports, the service identified on each, and the findings raised against it are listed below."))
+			wrote = true
+		}
+		b.WriteString(para(run(fmt.Sprintf("%s (%s) -- %d open ports", a.Subdomain, a.ResolvedIPs, len(ports)), runOpts{Bold: true}), paraOpts{SpaceBefore: 120, SpaceAfter: 60, KeepNext: true}))
+		byPort := PortFindings(findings, a.ID)
+		rows := make([][]tableCell, 0, len(ports))
+		for _, p := range ports {
+			obs := portscan.ExposureNote(p)
+			var fl []string
+			for _, f := range byPort[p.Port] {
+				fl = append(fl, severityLabel(f.Severity)+": "+StripPortSuffix(f.Title))
+			}
+			if len(fl) > 0 {
+				if obs != "" {
+					obs += "\n"
+				}
+				obs += strings.Join(fl, "\n")
+			}
+			if obs == "" {
+				obs = "-"
+			}
+			prod := strings.TrimSpace(p.Product + " " + p.Version)
+			if prod == "" {
+				prod = "-"
+			}
+			rows = append(rows, []tableCell{
+				{Text: portscan.PortLabel(p.Port, p.Protocol), WidthDXA: 1300},
+				{Text: p.Service, WidthDXA: 1500},
+				{Text: prod, WidthDXA: 2700},
+				{Text: obs, WidthDXA: 4010},
+			})
+		}
+		b.WriteString(simpleTable([]string{"PORT", "SERVICE", "PRODUCT / VERSION", "OBSERVATIONS / FINDINGS"}, rows, []int{1300, 1500, 2700, 4010}))
+		b.WriteString(emptyPara())
+	}
+	return b.String()
+}
+
+func affectedLabel(f store.Finding) string {
+	if f.URL == "" && strings.HasPrefix(f.Source, "nmap:") {
+		return "Affected Service"
+	}
+	return "Affected URL"
 }

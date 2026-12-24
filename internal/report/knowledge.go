@@ -1078,6 +1078,72 @@ var vulnKB = map[string]kbEntry{
 			"CWE-93: Improper Neutralization of CRLF Sequences ('CRLF Injection')",
 		},
 	},
+	"ldapinjection": {
+		CVSSVector:      "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+		SummaryIntro:    "A parameter's value is concatenated into an LDAP search filter without escaping the RFC 4515 metacharacters (`* ( ) \\ NUL`), letting an attacker alter the filter's boolean logic. This enables authentication bypass, retrieval of directory entries the query was never meant to return, and blind extraction of attribute values one character at a time.",
+		SummaryFallback: "User input reaches an LDAP search filter without RFC 4515 escaping, allowing an attacker to alter the filter logic (authentication bypass / directory data disclosure).",
+		PoCSteps: []string{
+			"A payload that widens the filter (e.g. `*)(objectClass=*` or `*` in a bare value) was placed in the affected parameter at {{url}}, and the response changed to reflect a TRUE/matched filter.",
+			"A paired payload that forces an impossible, unambiguously FALSE condition returned the opposite response, and a syntactically-neutral control value collapsed back to the FALSE response -- proving a genuine boolean oracle in the LDAP filter, not reflected content or a coincidental length match.",
+		},
+		Corrective: []string{
+			"Escape every user-supplied value placed into an LDAP filter using the platform's filter-encoding routine (e.g. a function equivalent to OWASP ESAPI `encodeForLDAP`), which escapes `* ( ) \\ /` and the NUL byte per RFC 4515.",
+			"Prefer parameterised directory APIs / strict allowlists for filter-bearing input; never build the filter string by raw concatenation.",
+			"Bind and query with the least-privileged service account so a logic-altering injection cannot read sensitive attributes.",
+		},
+		Detective: []string{
+			"Log and alert on request parameters containing unescaped LDAP metacharacters (`*`, `(`, `)`, `\\`) reaching directory-query endpoints.",
+			"Monitor the directory server for searches returning unusually broad result sets.",
+		},
+		References: []string{
+			"OWASP LDAP Injection Prevention Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/LDAP_Injection_Prevention_Cheat_Sheet.html",
+			"CWE-90: Improper Neutralization of Special Elements used in an LDAP Query ('LDAP Injection')",
+		},
+	},
+	"xpathinjection": {
+		CVSSVector:      "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+		SummaryIntro:    "A parameter's value is concatenated into an XPath query over an XML data store without escaping, letting an attacker break out of the intended node/predicate and alter the query's boolean logic. This enables authentication bypass and blind extraction of arbitrary nodes from the XML document.",
+		SummaryFallback: "User input reaches an XPath query without sanitisation, allowing an attacker to alter the query logic (authentication bypass / XML data disclosure).",
+		PoCSteps: []string{
+			"A quote-breakout payload that forces an always-TRUE predicate (e.g. `' or '1'='1`) was placed in the affected parameter at {{url}}, and the response changed to the matched/TRUE state.",
+			"A paired always-FALSE payload (`' or '1'='2`) returned the opposite response and a neutral control collapsed to FALSE -- proving a genuine boolean oracle in the XPath expression, not reflected content.",
+		},
+		Corrective: []string{
+			"Never build XPath expressions from raw user input; use parameterised/precompiled XPath with variable binding (e.g. `XPathExpression` with a variable resolver) so input can never change the query structure.",
+			"If concatenation is unavoidable, strictly allowlist the input and escape the XPath string/metacharacters.",
+			"Validate input types server-side before it reaches the query.",
+		},
+		Detective: []string{
+			"Log and alert on request parameters containing XPath metacharacters (quotes, `or`, `and`, `[`, `]`) reaching XML-query endpoints.",
+			"Monitor for query errors or anomalously large XML result sets.",
+		},
+		References: []string{
+			"OWASP XPath Injection: https://owasp.org/www-community/attacks/XPATH_Injection",
+			"CWE-643: Improper Neutralization of Data within XPath Expressions ('XPath Injection')",
+		},
+	},
+	"domtaint": {
+		CVSSVector:      "CVSS:3.0/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N",
+		SummaryIntro:    "Attacker-controllable client-side input (the URL fragment/`location.hash`, query string, `window.name`, a cookie, or a web message) flows unsanitised into a dangerous DOM sink -- an HTML sink (`innerHTML`, `document.write`, `insertAdjacentHTML`), a code-execution sink (`eval`, `Function`, string `setTimeout`), a navigation sink (`location`/`location.assign`), an attribute sink (`src`/`href`), or `document.cookie`. Depending on the sink this yields DOM-based XSS, open redirect, or client-side cookie/parameter manipulation.",
+		SummaryFallback: "A client-controlled source flows into a dangerous DOM sink without sanitisation (DOM-based client-side injection).",
+		PoCSteps: []string{
+			"A unique marker was seeded into the client-side source (e.g. `location.hash`/a named query parameter/`window.name`/a cookie) for the page at {{url}}.",
+			"The page's own JavaScript carried that exact marker into the dangerous sink -- observed by instrumenting the sink in a real browser before the page's scripts ran -- proving a genuine source-to-sink taint flow, not a static string match.",
+		},
+		Corrective: []string{
+			"Treat all client-side input (hash, query, `window.name`, cookies, `postMessage` data) as untrusted; never pass it to an HTML/code/navigation sink without context-appropriate encoding or validation.",
+			"Assign text with `textContent`/safe DOM APIs instead of `innerHTML`/`document.write`; for rich HTML, sanitise with a vetted library (e.g. DOMPurify).",
+			"Allowlist redirect targets and `postMessage` origins; avoid `eval`/`Function`/string-timer sinks entirely.",
+		},
+		Detective: []string{
+			"Enforce a strict Content-Security-Policy (no `unsafe-inline`/`unsafe-eval`) to limit the impact of a DOM-XSS sink.",
+			"Use client-side runtime instrumentation / Trusted Types to detect tainted data reaching DOM sinks.",
+		},
+		References: []string{
+			"OWASP DOM-based XSS Prevention Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/DOM_based_XSS_Prevention_Cheat_Sheet.html",
+			"CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')",
+		},
+	},
 	"uploadtest": {
 		CVSSVector:      "CVSS:3.0/AV:N/AC:L/PR:L/UI:R/S:U/C:L/I:L/A:N",
 		SummaryIntro:    "The file-upload feature accepts a file type/content it should reject (e.g. an executable script, an HTML file enabling stored XSS, or an SVG carrying an XXE/script payload), without adequate type and content validation.",
