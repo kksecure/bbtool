@@ -233,6 +233,7 @@ func main() {
 	)
 
 	orch := scan.New(st, hub)
+	orch.StartEvidenceCapture()
 	if n, err := orch.ReclassifyErroredScans(context.Background()); err != nil {
 		log.Printf("re-checking completed scans for failed parts: %v", err)
 	} else if n > 0 {

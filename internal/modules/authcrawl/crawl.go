@@ -989,6 +989,7 @@ func (b *Browser) Crawl(ctx context.Context, startURL string, maxPages int, logi
 	visited := map[string]bool{}
 	for u := range resume.Visited {
 		visited[u] = true
+		visited[routeAwareKey(u)] = true
 	}
 	visitedScripts := map[string]bool{}
 	queued := map[string]bool{}
@@ -1307,9 +1308,29 @@ func (b *Browser) Crawl(ctx context.Context, startURL string, maxPages int, logi
 				continue
 			}
 		}
+		// The page the browser actually LANDED on (after redirects) is
+		// marked visited too, not just the URL that was asked for. Found
+		// live (globe.gov, 2026-12-04): start URL https://globe.gov
+		// redirected to https://www.globe.gov/, which was never marked, so
+		// the same homepage was crawled -- and given the full ~8-minute
+		// domxss/JS-form battery -- again via "/#main-content" and again
+		// via "https://www.globe.gov". When the landing page was ALREADY
+		// fully processed, next is still recorded as a crawled page
+		// (pages/onVisited unchanged, so later phases see exactly the URLs
+		// they saw before), but the in-browser battery and link harvest are
+		// not repeated on a page they already ran on.
+		landedKey := routeAwareKey(base)
+		alreadyProcessed := landedKey != key && visited[landedKey]
+		visited[landedKey] = true
 		pages = append(pages, next)
 		if popupException {
 			popupPages = append(popupPages, next)
+		}
+		if alreadyProcessed {
+			if resume.OnVisited != nil {
+				resume.OnVisited(next)
+			}
+			continue
 		}
 
 		if onPageLoaded != nil {
@@ -1568,6 +1589,13 @@ func clickWithHardTimeout(el *rod.Element, button proto.InputMouseButton, timeou
 	}
 }
 
+// ClickWithHardTimeout is clickWithHardTimeout for other packages
+// (xssverify) that drive their own rod pages and hit the same
+// Click()-ignores-its-own-Timeout hang.
+func ClickWithHardTimeout(el *rod.Element, button proto.InputMouseButton, timeout time.Duration) bool {
+	return clickWithHardTimeout(el, button, timeout)
+}
+
 func extractPageDOM(page *rod.Page) pageDOM {
 	res, err := page.Timeout(10 * time.Second).Eval(`() => JSON.stringify({
 		links: Array.from(document.querySelectorAll('a')).map(a => ({
@@ -1739,7 +1767,20 @@ func stripFragment(rawURL string) string {
 		return rawURL
 	}
 	u.Fragment = ""
+	u.RawFragment = ""
+	normalizeKeyURL(u)
 	return u.String()
+}
+
+// normalizeKeyURL makes URLs that are the same request compare equal as
+// crawl dedup keys: an empty path IS "/" (https://www.globe.gov and
+// https://www.globe.gov/ fetch the identical resource -- the globe.gov
+// crawl visited both), and the host is case-insensitive.
+func normalizeKeyURL(u *url.URL) {
+	u.Host = strings.ToLower(u.Host)
+	if u.Path == "" && u.RawPath == "" && u.Opaque == "" && u.Host != "" {
+		u.Path = "/"
+	}
 }
 
 // routeAwareKey returns the key the main crawl loop uses to decide
@@ -1773,6 +1814,7 @@ func routeAwareKey(rawURL string) string {
 		return stripFragment(rawURL)
 	}
 	if strings.HasPrefix(u.Fragment, "/") {
+		normalizeKeyURL(u)
 		return u.String()
 	}
 	return stripFragment(rawURL)

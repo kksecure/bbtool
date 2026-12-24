@@ -73,6 +73,20 @@ func AcquireTab(ctx context.Context) (release func(), err error) {
 	}
 }
 
+// TryAcquireTab is AcquireTab without waiting: ok=false when the gate is
+// full right now. For optional extra tabs (domxss helper tabs) that must
+// never queue behind -- or starve -- the tabs real crawl work needs.
+func TryAcquireTab() (release func(), ok bool) {
+	g := gate()
+	select {
+	case g <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-g }) }, true
+	default:
+		return func() {}, false
+	}
+}
+
 // New returns launcher.New(), with --no-sandbox already set if the
 // current process is running as root. Chromium refuses to start as
 // root without that flag at all ("Running as root without --no-sandbox

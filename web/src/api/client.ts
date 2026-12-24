@@ -51,6 +51,7 @@ export interface Port {
   product: string;
   version: string;
   extraInfo: string;
+  tunnel?: string;
 }
 
 export interface Asset {
@@ -338,8 +339,13 @@ export const api = {
   //     honestly, rather than silently doing nothing or pretending.
   // A request that fails outright (missing prerequisites, tool not
   // installed) throws, same as before.
-  hohExploit: (scanId: string, findingId: number) =>
-    request<{ status: string; message?: string; poc?: string; steps?: string[] }>(`/scans/${scanId}/findings/${findingId}/exploit`, { method: "POST" }),
+  hohExploit: (scanId: string, findingId: number, sessionCookie?: string) =>
+    request<{ status: string; message?: string; poc?: string; steps?: string[]; evidence?: string; screenshotPng?: string }>(
+      `/scans/${scanId}/findings/${findingId}/exploit`,
+      sessionCookie
+        ? { method: "POST", body: JSON.stringify({ sessionCookie }) }
+        : { method: "POST" },
+    ),
   // selectedFindingIds, when given, restricts the generated report to
   // exactly those findings (backend: getReport's "ids" query param) --
   // omitted entirely (undefined, or every finding already selected)

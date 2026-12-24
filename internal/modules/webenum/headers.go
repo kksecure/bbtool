@@ -21,6 +21,13 @@ import (
 // same-host redirect (http->https, or to a different path on the SAME
 // host) is NOT flagged: the content, and therefore the headers, genuinely
 // belong to this host.
+//
+// The host's own www twin (globe.gov -> www.globe.gov, or the reverse)
+// is NOT "different" either: the scan keeps only one of the pair (the
+// www/apex dedup, and scope's SingleHostOnly treats them as one site), so
+// the twin is never probed on its own -- skipping it here meant the
+// site's real headers were never checked at all (globe.gov scan
+// 2026-12-04: zero missing-header findings for www.globe.gov).
 func redirectedToDifferentHost(res probe.Result) bool {
 	if res.FinalURL == "" {
 		return false
@@ -33,7 +40,11 @@ func redirectedToDifferentHost(res probe.Result) bool {
 	if h, _, ok := strings.Cut(finalHost, ":"); ok {
 		finalHost = h // drop any :port the final URL carried
 	}
-	return !strings.EqualFold(finalHost, res.Host)
+	if strings.EqualFold(finalHost, res.Host) {
+		return false
+	}
+	f, h := strings.ToLower(finalHost), strings.ToLower(res.Host)
+	return f != "www."+h && h != "www."+f
 }
 
 // analyzeHeaders flags missing security headers. These are informational

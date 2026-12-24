@@ -22,8 +22,11 @@ import (
 func TestBuildArgs_IncludesPluginsVersionDetection(t *testing.T) {
 	args := buildArgs(context.Background(), "http://example.com")
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--plugins-version-detection aggressive") {
-		t.Errorf("expected --plugins-version-detection aggressive in args, got: %v", args)
+	// "mixed", never "aggressive": aggressive skips the passive ?ver=
+	// finder -- confirmed live 2026-12-16 it then found zero versions on a
+	// blanket-403 readme.txt site (see buildArgsFor's comment).
+	if !strings.Contains(joined, "--plugins-version-detection mixed") {
+		t.Errorf("expected --plugins-version-detection mixed in args, got: %v", args)
 	}
 	if !strings.Contains(joined, "--plugins-detection aggressive") {
 		t.Errorf("expected --plugins-detection aggressive in args, got: %v", args)
@@ -563,4 +566,56 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+// TestProcessLine_UnknownVersionPluginIsNotAVulnFinding locks in the
+// genesis-tec.com FP (2026-12-16): with no detected version wpscan lists a
+// plugin's ENTIRE CVE history; that must become one Info finding, never
+// per-CVE High findings, and must not trigger the auto-exploit hook.
+func TestProcessLine_UnknownVersionPluginIsNotAVulnFinding(t *testing.T) {
+	for _, raw := range []string{
+		`{"plugin":{"elementor":{"slug":"elementor","location":"https://t.example/wp-content/plugins/elementor/","version":null,
+			"vulnerabilities":[{"title":"Elementor < 3.1.4 - XSS","fixed_in":"3.1.4","references":{"cve":["2021-1"]}},
+			{"title":"Elementor < 4.3.6 - RCE","fixed_in":"4.3.6","references":{}}]}}}`,
+		`{"plugin":{"elementor":{"slug":"elementor","location":"https://t.example/wp-content/plugins/elementor/","version":{"number":""},
+			"vulnerabilities":[{"title":"Elementor < 3.1.4 - XSS","fixed_in":"3.1.4","references":{"cve":["2021-1"]}},
+			{"title":"Elementor < 4.3.6 - RCE","fixed_in":"4.3.6","references":{}}]}}}`,
+	} {
+		findings, _ := processLine(parse(t, raw), "https://t.example/", nil)
+		if len(findings) != 1 {
+			t.Fatalf("want exactly 1 summary finding, got %d: %+v", len(findings), findings)
+		}
+		f := findings[0]
+		if f.Severity != SeverityInfo {
+			t.Errorf("severity = %q, want info", f.Severity)
+		}
+		if strings.HasPrefix(f.Description, "wpscan matched a known vulnerability against") {
+			t.Errorf("description must not use the matched-vuln prefix (auto-exploit hook keys on it): %q", f.Description)
+		}
+		if !strings.Contains(f.Description, "2 historical advisories") || !strings.Contains(f.Description, "fixed in 4.3.6") {
+			t.Errorf("description missing count/fixed-in list: %q", f.Description)
+		}
+		if !strings.Contains(f.Evidence, "CVE-2021-1") {
+			t.Errorf("evidence should keep the CVE refs: %q", f.Evidence)
+		}
+	}
+}
+
+// A detected version keeps wpscan's version-filtered vulns as real findings.
+func TestProcessLine_KnownVersionPluginKeepsItemVulns(t *testing.T) {
+	raw := `{"plugin":{"p":{"slug":"p","location":"https://t.example/wp-content/plugins/p/","version":{"number":"1.0"},
+		"vulnerabilities":[{"title":"P < 1.1 - SQLi","fixed_in":"1.1","references":{}}]}}}`
+	findings, _ := processLine(parse(t, raw), "https://t.example/", nil)
+	if len(findings) != 1 || findings[0].Severity != SeverityHigh ||
+		!strings.HasPrefix(findings[0].Description, "wpscan matched a known vulnerability against") {
+		t.Fatalf("want 1 high matched-vuln finding, got %+v", findings)
+	}
+}
+
+// Unknown version and no advisories at all: nothing to report.
+func TestProcessLine_UnknownVersionNoVulnsEmitsNothing(t *testing.T) {
+	findings, _ := processLine(parse(t, `{"plugin":{"p":{"slug":"p","vulnerabilities":[]}}}`), "https://t.example/", nil)
+	if len(findings) != 0 {
+		t.Fatalf("want 0 findings, got %+v", findings)
+	}
 }

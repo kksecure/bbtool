@@ -8,7 +8,6 @@ import {
   LogEventData,
   parseScope,
   PhaseEventData,
-  Port,
   ProgressEventData,
   Scan,
   SessionExpiredEventData,
@@ -17,6 +16,7 @@ import {
 import { SeverityBadge, StatusBadge } from "../components/SeverityBadge";
 import { SeverityDonut } from "../components/SeverityDonut";
 import LivePane from "../components/LivePane";
+import PortsPanel, { PortChips } from "../components/PortsPanel";
 
 const PHASES = ["recon", "probe", "portscan", "webenum", "dorking", "wpscan", "authcrawl", "vuln", "report", "done"];
 
@@ -449,12 +449,24 @@ export default function ScanDetail() {
     }
   }
 
-  async function hohExploit(findingId: number) {
+  async function hohExploit(findingId: number, source?: string) {
     if (!id) return;
+    // For a CSRF finding, offer to ACTIVELY fire & confirm the exploit:
+    // if the operator pastes a current session cookie for the target,
+    // bbtool forges the cross-origin request in a real browser carrying
+    // that session and confirms the state change. Blank = static PoC only.
+    let sessionCookie: string | undefined;
+    if (source === "webenum:csrf") {
+      const c = window.prompt(
+        "Active CSRF proof: paste a CURRENT session cookie for the target to fire & confirm the exploit for real " +
+          "(this changes server state). Leave blank to just generate a static PoC.",
+      );
+      if (c && c.trim()) sessionCookie = c.trim();
+    }
     setHohExploitStatus((prev) => ({ ...prev, [findingId]: "running" }));
     setHohExploitError((prev) => ({ ...prev, [findingId]: false }));
     try {
-      const res = await api.hohExploit(id, findingId);
+      const res = await api.hohExploit(id, findingId, sessionCookie);
       if (res.status === "started") {
         // Stays "running" -- the real result is a new finding that
         // arrives over the SSE stream once the background attempt
@@ -830,6 +842,24 @@ export default function ScanDetail() {
   // ran (both defaulted to on before either became optional).
   const scopeOpts = parseScope(scan.scopeJson);
   const portScanEnabled = scopeOpts.enablePortScan !== false;
+  // Opens a live URL for manual testing: in bbtool's own browser pane
+  // when the scan has it, otherwise in a normal browser tab.
+  const liveBrowserOn = Boolean(scopeOpts.enableLiveBrowser);
+  const openInBrowser = (url: string) => {
+    if (liveBrowserOn) {
+      window.dispatchEvent(new CustomEvent("bbtool:open-url", { detail: { url } }));
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  };
+  const openLabel = liveBrowserOn ? "Open in Browser" : "Open in new tab";
+  const showFinding = (id: number) => {
+    setSeverityFilter("");
+    const g = groupFindings(findings).find((x) => x.findings.some((f) => f.id === id));
+    if (g && g.findings.length > 1) setExpandedGroupKey(g.key);
+    setExpandedFindingId(id);
+    setTimeout(() => document.getElementById(`finding-${id}`)?.scrollIntoView({ behavior: "smooth", block: "center" }), 80);
+  };
   const wpScanEnabled = scopeOpts.enableWPScan !== false;
   const visiblePhases = PHASES.filter((p) => (p !== "portscan" || portScanEnabled) && (p !== "wpscan" || wpScanEnabled));
   const visibleAssets = onlyReachable ? assets.filter((a) => isOpenable(a.httpStatus)) : assets;
@@ -966,24 +996,14 @@ export default function ScanDetail() {
     const hohIsError = Boolean(hohExploitError[f.id]);
     const hohPocReady = hohPoc[f.id];
     const hohGuideReady = hohGuide[f.id];
-    // Show the button for a finding that's ALREADY confirmed exploited
-    // (any category -- clicking it re-confirms and points back at the
-    // finding's own Evidence, since that's the real "how it was
-    // exploited" detail), PLUS the categories with a real "go deeper"
-    // action even before detection-time confirmation (SQL injection ->
-    // sqlmap; a reflected CSRF finding, always Exploited:false at
-    // detection since it's heuristic-only, -> a working PoC page --
-    // see hohExploit's own doc comment in internal/api/api.go, whose
-    // switch this list must stay in sync with). Every OTHER
-    // not-yet-exploited, no-real-routine category only ever gets a
-    // canned "here's why not" answer, which isn't worth a clickable
-    // button that leads nowhere new -- the description already explains
-    // those.
-    const hohShouldShowButton = f.exploited || f.source === "blindsqli" || f.source === "webenum:csrf";
+    // User decision 2026-12-07: show it on EVERY finding again (any
+    // severity, low included) -- this supersedes the earlier "only
+    // exploited / blindsqli / csrf" rule.
+    const hohShouldShowButton = true;
     const titleCellStyle = indented ? { cursor: hasDetail ? "pointer" : undefined, paddingLeft: "1.5rem" } : (hasDetail ? { cursor: "pointer" } : undefined);
     return (
       <Fragment key={f.id}>
-        <tr className={f.exploited ? "exploited-row" : undefined}>
+        <tr id={`finding-${f.id}`} className={f.exploited ? "exploited-row" : undefined}>
           <td onClick={(e) => e.stopPropagation()}>
             <input
               type="checkbox"
@@ -1019,7 +1039,7 @@ export default function ScanDetail() {
               <>
                 <button
                   type="button"
-                  onClick={() => hohExploit(f.id)}
+                  onClick={() => hohExploit(f.id, f.source)}
                   disabled={hohStatus === "running"}
                   title="Try a real, deeper exploitation attempt for this finding"
                   style={{ whiteSpace: "nowrap", fontSize: "0.75rem", padding: "0.2rem 0.5rem", marginTop: "0.3rem", display: "block" }}
@@ -1086,7 +1106,17 @@ export default function ScanDetail() {
         {isExpanded && (
           <tr className={f.exploited ? "exploited-row" : undefined}>
             <td colSpan={8} className="finding-detail">
-              {f.description && <p style={{ margin: "0 0 0.6rem 0" }}>{f.description}</p>}
+              {/^https?:\/\//i.test(f.url || "") && (
+                <div style={{ marginBottom: "0.6rem" }}>
+                  <button type="button" className="secondary small" onClick={(e) => { e.stopPropagation(); openInBrowser(f.url!); }} title={f.url}>
+                    {openLabel}
+                  </button>
+                  <span className="muted" style={{ fontSize: "0.75rem", marginLeft: "0.5rem" }}>test it by hand at {f.url}</span>
+                </div>
+              )}
+              {f.description && (
+                <p style={{ margin: "0 0 0.6rem 0", whiteSpace: f.source.startsWith("nmap:") ? "pre-wrap" : undefined }}>{f.description}</p>
+              )}
               {extractManualPoC(f.description) && (
                 <>
                   <div className="muted" style={{ fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: "0.3rem" }}>
@@ -1108,8 +1138,16 @@ export default function ScanDetail() {
               {f.hasScreenshot && (
                 <>
                   <div className="muted" style={{ fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.04em", marginTop: "0.6rem", marginBottom: "0.3rem" }}>
-                    Proof of exploitation (real headless-browser execution)
+                    {f.exploited ? "Proof of exploitation (real browser execution)" : "Evidence screenshot (headless browser)"}
                   </div>
+                  <a href={`/api/scans/${f.scanId}/findings/${f.id}/screenshot`} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+                    <img
+                      src={`/api/scans/${f.scanId}/findings/${f.id}/screenshot`}
+                      alt="Evidence screenshot"
+                      loading="lazy"
+                      style={{ display: "block", maxWidth: "min(100%, 720px)", border: "1px solid var(--border)", borderRadius: 6, marginBottom: "0.3rem" }}
+                    />
+                  </a>
                   <a
                     href={`/api/scans/${f.scanId}/findings/${f.id}/screenshot`}
                     target="_blank"
@@ -1387,7 +1425,7 @@ export default function ScanDetail() {
           <div className="scroll-box">
             <table>
               <thead>
-                <tr><th>Host</th><th>IPs</th><th>Status</th><th>Title</th><th>Tech</th><th>Open ports</th></tr>
+                <tr><th>Host</th><th>IPs</th><th>Status</th><th>Title</th><th>Tech</th><th style={{ minWidth: "18rem" }}>Open ports</th></tr>
               </thead>
               <tbody>
                 {visibleAssets.map((a) => (
@@ -1403,7 +1441,12 @@ export default function ScanDetail() {
                     <td className="muted">{describeStatus(a.httpStatus)}</td>
                     <td className="muted">{a.title}</td>
                     <td className="muted">{formatTech(a)}</td>
-                    <td className="muted">{formatPorts(a.portsJson)}</td>
+                    <td>
+                      <PortChips
+                        portsJson={a.portsJson}
+                        onShowAll={() => document.getElementById("open-ports")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                      />
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1411,6 +1454,8 @@ export default function ScanDetail() {
           </div>
         )}
       </div>
+
+      <PortsPanel assets={assets} findings={findings} onOpenUrl={openInBrowser} openLabel={openLabel} onShowFinding={showFinding} />
 
       <div className="panel">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -1698,24 +1743,6 @@ function safeTechList(techJson: string): string[] {
   } catch {
     return [];
   }
-}
-
-function formatPorts(portsJson: string): string {
-  let ports: Port[];
-  try {
-    const parsed = JSON.parse(portsJson);
-    ports = Array.isArray(parsed) ? parsed : [];
-  } catch {
-    ports = [];
-  }
-  if (ports.length === 0) return "-";
-  return ports
-    .map((p) => {
-      const svc = p.service || "unknown";
-      const version = [p.product, p.version].filter(Boolean).join(" ");
-      return version ? `${p.port}/${p.protocol} ${svc} (${version})` : `${p.port}/${p.protocol} ${svc}`;
-    })
-    .join(", ");
 }
 
 function formatDuration(totalSeconds: number): string {

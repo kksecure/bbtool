@@ -50,6 +50,27 @@ func TestAnalyzeHeaders_SkipsCrossHostRedirectingHost(t *testing.T) {
 	}
 }
 
+// TestAnalyzeHeaders_WWWTwinRedirectIsSameSite: globe.gov 301s to
+// www.globe.gov and the scan never probes www.globe.gov separately (the
+// www/apex pair is one site), so its headers must be checked here or they
+// are never checked at all. Twin in either direction; a deeper subdomain
+// (admin.www.) is still a different host.
+func TestAnalyzeHeaders_WWWTwinRedirectIsSameSite(t *testing.T) {
+	for _, c := range []struct{ host, final string }{
+		{"globe.gov", "https://www.globe.gov/"},
+		{"www.example.com", "https://example.com/"},
+	} {
+		res := probe.Result{Host: c.host, Live: true, Scheme: "https", FinalURL: c.final, Headers: map[string]string{}}
+		if got := analyzeHeaders(res); len(got) == 0 {
+			t.Errorf("%s -> %s: expected header findings (www twin is the same site)", c.host, c.final)
+		}
+	}
+	other := probe.Result{Host: "globe.gov", Live: true, Scheme: "https", FinalURL: "https://admin.www.globe.gov/", Headers: map[string]string{}}
+	if got := analyzeHeaders(other); len(got) != 0 {
+		t.Errorf("redirect to a non-twin host must still be skipped, got %d", len(got))
+	}
+}
+
 // TestAnalyzeCookies_SkipsCrossHostRedirectingHost proves Set-Cookie
 // hygiene is likewise skipped for a host that only redirects elsewhere --
 // those cookies belong to the redirect target.

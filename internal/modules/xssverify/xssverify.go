@@ -643,7 +643,10 @@ func ClickInjectedProbesIfPresent(page *rod.Page, flagNames []string) {
 		return
 	}
 	for _, el := range els {
-		_ = el.Timeout(evalTimeout).Click(proto.InputMouseButtonLeft, 1)
+		// Hard-bounded: a plain el.Timeout().Click() hung a live scan for
+		// 40+ min (2026-12-08, pprof: stuck in Click->WaitInteractable->
+		// WaitRepaint's CDP eval) -- rod's Timeout doesn't bound it.
+		authcrawl.ClickWithHardTimeout(el, proto.InputMouseButtonLeft, evalTimeout)
 	}
 	_ = page.Timeout(settleTimeout).WaitStable(200 * time.Millisecond)
 }

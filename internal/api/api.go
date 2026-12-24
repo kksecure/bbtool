@@ -2,8 +2,10 @@
 package api
 
 import (
+	"bbtool/internal/evidenceshot"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +24,9 @@ import (
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/livebrowser"
 	"bbtool/internal/mcpclient"
+	"bbtool/internal/modules/authcrawl"
 	"bbtool/internal/modules/blindsqli"
+	"bbtool/internal/modules/csrfactive"
 	"bbtool/internal/modules/reverseip"
 	"bbtool/internal/modules/sqlmap"
 	"bbtool/internal/modules/webenum"
@@ -1085,12 +1089,84 @@ func (s *Server) generateCSRFPoC(w http.ResponseWriter, r *http.Request, target 
 		})
 		return
 	}
+
+	// If the operator supplied a current session cookie for the target,
+	// go beyond a static PoC and ACTIVELY prove the CSRF: fire the forged
+	// cross-origin request in a real headless browser carrying that
+	// session, then confirm a unique marker persisted on the
+	// authenticated page. This is a genuine state change, so it runs only
+	// on this explicit, cookie-bearing operator action -- never
+	// automatically. (The scan's own live session is cleared once the
+	// scan ends, which is why the cookie is re-supplied here.)
+	if cookieText := strings.TrimSpace(sessionCookieFromExploitBody(r)); cookieText != "" {
+		cookies := authcrawl.ParseCookieText(cookieText)
+		if len(cookies) == 0 {
+			writeError(w, http.StatusBadRequest, "could not parse the supplied session cookie")
+			return
+		}
+		res, perr := csrfactive.Prove(r.Context(), cookies, target.URL, string(body), nil)
+		if perr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":  "poc-generated",
+				"message": "A CSRF PoC was generated, but the active proof could not run: " + perr.Error(),
+				"poc":     poc,
+			})
+			return
+		}
+		if res.Confirmed {
+			// Persist the proof: upgrade the stored finding to Exploited
+			// with the real evidence, and keep the screenshot, so the
+			// confirmation survives beyond this HTTP response (mandatory
+			// screenshot for a confirmed exploit).
+			_ = s.st.UpdateFindingResult(r.Context(), target.ID, target.Severity, target.Description+"\n\nActively confirmed: "+res.Evidence, res.Evidence, true)
+			if len(res.Screenshot) > 0 {
+				_, _ = s.st.InsertFindingScreenshotIfAbsent(r.Context(), target.ID, "image/png", res.Screenshot)
+			}
+			shot := ""
+			if len(res.Screenshot) > 0 {
+				shot = base64.StdEncoding.EncodeToString(res.Screenshot)
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"status":        "exploited",
+				"message":       "CSRF actively confirmed: the forged cross-origin request changed server state using the supplied session.",
+				"evidence":      res.Evidence,
+				"poc":           res.PoC,
+				"marker":        res.Marker,
+				"field":         res.FieldName,
+				"screenshotPng": shot,
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":  "poc-generated",
+			"message": "A CSRF PoC was generated and fired, but no state change was confirmed (" + res.Detail + "). The static PoC is still provided.",
+			"poc":     poc,
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "poc-generated",
 		"message": "A real CSRF proof-of-concept was generated from this form's own current field values. Host it on any " +
-			"origin and open it in a browser with an active session against the target to demonstrate the finding.",
+			"origin and open it in a browser with an active session against the target to demonstrate the finding. " +
+			"Supply a current session cookie with this action to have bbtool actively fire and confirm it for you.",
 		"poc": poc,
 	})
+}
+
+// sessionCookieFromExploitBody reads an optional {"sessionCookie": "..."}
+// field from the exploit request body without disturbing callers that
+// send no body at all.
+func sessionCookieFromExploitBody(r *http.Request) string {
+	if r.Body == nil {
+		return ""
+	}
+	var body struct {
+		SessionCookie string `json:"sessionCookie"`
+	}
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
+	_ = dec.Decode(&body)
+	return body.SessionCookie
 }
 
 // runSqlmapExploit runs in its own goroutine (started by hohExploit,
@@ -1342,15 +1418,31 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		findings = filtered
 	}
 
-	// Fetched only for findings that actually have one (HasScreenshot),
-	// so a report with none skips the extra queries entirely.
+	// Every finding in the report gets an image: existing ones
+	// (proof-of-execution captures, evidence images the scan already took)
+	// are loaded, and any finding still without one is captured now in
+	// the headless evidence browser (live page + recorded evidence) and
+	// stored, so the report never carries an empty screenshot box.
 	screenshots := map[int64][]byte{}
+	var missing []store.Finding
 	for _, f := range findings {
-		if !f.HasScreenshot {
-			continue
+		if f.HasScreenshot {
+			if data, _, found, err := s.st.GetFindingScreenshot(r.Context(), f.ID); err == nil && found {
+				screenshots[f.ID] = data
+				continue
+			}
 		}
-		if data, _, found, err := s.st.GetFindingScreenshot(r.Context(), f.ID); err == nil && found {
-			screenshots[f.ID] = data
+		missing = append(missing, f)
+	}
+	if len(missing) > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
+		got, errs := evidenceshot.Backfill(ctx, s.st, missing, 3)
+		cancel()
+		for id, data := range got {
+			screenshots[id] = data
+		}
+		for _, err := range errs {
+			log.Printf("report %s: evidence capture: %v", id, err)
 		}
 	}
 

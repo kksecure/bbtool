@@ -29,7 +29,6 @@ import (
 	"bbtool/internal/httpcheck"
 	"bbtool/internal/httpproxy"
 	"bbtool/internal/livetap"
-	"bbtool/internal/ratelimit"
 	"bbtool/internal/mcpclient"
 	"bbtool/internal/modules/actuator"
 	"bbtool/internal/modules/apibola"
@@ -53,6 +52,7 @@ import (
 	"bbtool/internal/modules/demobrowser"
 	"bbtool/internal/modules/depconfusion"
 	"bbtool/internal/modules/deserialization"
+	"bbtool/internal/modules/domtaint"
 	"bbtool/internal/modules/domxss"
 	"bbtool/internal/modules/dorking"
 	"bbtool/internal/modules/emailinject"
@@ -71,6 +71,7 @@ import (
 	"bbtool/internal/modules/jsendpoints"
 	"bbtool/internal/modules/jslibs"
 	"bbtool/internal/modules/jwtscan"
+	"bbtool/internal/modules/ldapinjection"
 	"bbtool/internal/modules/lfirce"
 	"bbtool/internal/modules/log4shell"
 	"bbtool/internal/modules/massassign"
@@ -121,11 +122,13 @@ import (
 	"bbtool/internal/modules/wpscan"
 	"bbtool/internal/modules/wpxmlrpc"
 	"bbtool/internal/modules/wsscan"
+	"bbtool/internal/modules/xpathinjection"
 	"bbtool/internal/modules/xssverify"
 	"bbtool/internal/modules/xxe"
 	"bbtool/internal/modules/zonetransfer"
 	"bbtool/internal/oob"
 	oobnative "bbtool/internal/oob/native"
+	"bbtool/internal/ratelimit"
 	"bbtool/internal/rawreq"
 	"bbtool/internal/scope"
 	"bbtool/internal/sse"
@@ -550,6 +553,9 @@ type Orchestrator struct {
 	// active) logged into each scan's activity log at startup.
 	oobNative     oob.Confirmer
 	oobNativeNote string
+
+	// evidenceQ feeds the evidence-image workers (see evidence.go).
+	evidenceQ chan evidenceJob
 }
 
 func New(st *store.Store, hub *sse.Hub) *Orchestrator {
@@ -4932,6 +4938,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 					// could hand effectiveHost to an unrelated external
 					// host -- the live incident that introduced this method.
 					browser.SetAllowedHost(matcher.Allowed)
+
 					o.log(scanID, fmt.Sprintf("authcrawl: crawling %d host(s) in a real browser (logging in where credentials were given)", len(crawlTargets)))
 
 					var authDone int32
@@ -5478,6 +5485,14 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							// cross-crawl-call repeat-visit guard, for the
 							// domxss battery below instead.
 							if !alreadyDomxssTested {
+								// Extra tabs in this same browser (same
+								// logged-in cookie store) so a test's
+								// independent page loads run 4 at a time
+								// instead of one by one -- same attempts,
+								// same reported finding (domxss.runAttempts).
+								helperTabs := domxss.TabOpener(func() (*rod.Page, func(), bool) {
+									return browser.TryOpenHelperTab(hostCtx)
+								})
 								// DOM-XSS-via-postMessage probing is passive
 								// (no server request, no state change) and
 								// cheap (one in-page eval plus a bounded
@@ -5507,7 +5522,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									return
 								}
 								o.log(scanID, "domxss: "+p.host+": testing for DOM-XSS via URL fragment (location.hash) at "+loadedURL)
-								if f := domxss.TestLocationHash(livePage, loadedURL); f != nil {
+								if f := domxss.TestLocationHash(livePage, loadedURL, helperTabs); f != nil {
 									o.log(scanID, "domxss: "+p.host+": "+f.Title+" at "+loadedURL)
 									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domxss", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
 								}
@@ -5515,7 +5530,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									return
 								}
 								o.log(scanID, "domxss: "+p.host+": testing redirect parameters for a javascript: URI scheme at "+loadedURL)
-								if f := domxss.TestRedirectParamScheme(livePage, loadedURL); f != nil {
+								if f := domxss.TestRedirectParamScheme(livePage, loadedURL, helperTabs); f != nil {
 									o.log(scanID, "domxss: "+p.host+": "+f.Title+" at "+loadedURL)
 									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domxss", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
 								}
@@ -5523,7 +5538,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									return
 								}
 								o.log(scanID, "domxss: "+p.host+": testing for DOM-XSS via URL query string (location.search) at "+loadedURL)
-								if f := domxss.TestLocationSearch(livePage, loadedURL); f != nil {
+								if f := domxss.TestLocationSearch(livePage, loadedURL, helperTabs); f != nil {
 									o.log(scanID, "domxss: "+p.host+": "+f.Title+" at "+loadedURL)
 									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domxss", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
 								}
@@ -5531,7 +5546,7 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									return
 								}
 								o.log(scanID, "domxss: "+p.host+": testing for Reflected DOM-XSS via eval() of an XHR/fetch response at "+loadedURL)
-								if f := domxss.TestLocationSearchJSEval(livePage, loadedURL); f != nil {
+								if f := domxss.TestLocationSearchJSEval(livePage, loadedURL, helperTabs); f != nil {
 									o.log(scanID, "domxss: "+p.host+": "+f.Title+" at "+loadedURL)
 									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domxss", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
 								}
@@ -5542,6 +5557,22 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								if f := domxss.TestHashChangeEvent(livePage, loadedURL); f != nil {
 									o.log(scanID, "domxss: "+p.host+": "+f.Title+" at "+loadedURL)
 									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domxss", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
+								}
+								// Generic source->sink DOM taint tracing (complements
+								// domxss's execution proofs): seeds a unique marker into
+								// each DOM source and reports every flow it takes into a
+								// dangerous sink -- catches DOM cookie manipulation, DOM
+								// open redirect, and client-side injection that the
+								// execution-based testers above don't cover. Runs LAST
+								// on this page since it taints non-session cookies and
+								// navigates to a marker-bearing URL.
+								if pageSkippedNow() {
+									return
+								}
+								o.log(scanID, "domtaint: "+p.host+": tracing DOM source->sink taint flows at "+loadedURL)
+								for _, f := range domtaint.Trace(livePage, loadedURL) {
+									o.log(scanID, "domtaint: "+p.host+": "+f.Title+" at "+loadedURL)
+									o.persistFindingWithScreenshot(ctx, scanID, assetIDPtr, "domtaint", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest, f.Screenshot)
 								}
 							} // !alreadyDomxssTested
 
@@ -5996,6 +6027,9 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 									if f := jwtscan.TestNoneAlgorithm(hostCtx, tok, replayTarget); f.Title != "" {
 										o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "jwtscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 									}
+									for _, f := range jwtscan.TestHeaderInjection(hostCtx, tok, replayTarget, oobConfirmer, func(msg string) { o.log(scanID, msg) }) {
+										o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "jwtscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+									}
 									if secret, _, cracked := jwtscan.CrackWeakSecret(tok); cracked {
 										for _, f := range jwtscan.TestWeakSecretEscalation(hostCtx, tok, secret, replayTarget) {
 											o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "jwtscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
@@ -6013,6 +6047,29 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 												})
 											}
 										}
+									}
+
+									// Generic identity escalation: once ANY technique
+									// above can forge this token, re-forge it with an
+									// admin identity and confirm privileged access
+									// against discovered admin areas (see
+									// jwtscan.RunEscalationSuite -- strict positive +
+									// negative controls, so it is never claimed on a
+									// page that is simply public). Only the escalation
+									// finding is persisted here; the signature-bypass
+									// itself is already reported by the calls above.
+									// jku hosting is attempted only if the native OOB
+									// listener can serve a JWKS the target can fetch.
+									var jwtPub jwtscan.Publisher
+									if p, ok := o.oobNative.(jwtscan.Publisher); ok && p != nil {
+										jwtPub = p
+									}
+									esc, _ := jwtscan.RunEscalationSuite(hostCtx, baseURL, replayTarget, tok, nil, jwtPub)
+									for _, f := range esc {
+										if !strings.Contains(f.Title, "identity escalation") {
+											continue
+										}
+										o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "jwtscan", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 									}
 								}
 							}
@@ -7748,6 +7805,23 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							o.markCheckDone(ctx, scanID, p.host, pageURL, "blindsqli", completedChecks)
 						}
 
+						// Out-of-band SQL injection: the fully-blind case the
+						// always-on error/boolean/time techniques above cannot
+						// reach (no visible result, no measurable delay). Only
+						// runs when an OOB provider is configured (Burp
+						// Collaborator or a delegated native domain) -- the DB's
+						// real outbound callback is the sole, false-positive-proof
+						// arbiter. Same precondition and read-only risk class as
+						// blindsqli.Test.
+						if oobConfirmer != nil && shouldTestBlindSQLi(pageURL, body) && o.runCheck(scanID, p.host, pageURL, "oobsqli", completedChecks) {
+							for _, f := range blindsqli.TestOOB(ctx, formClient, pageURL, body, oobConfirmer, func(msg string) {
+								o.log(scanID, "oobsqli: "+p.host+": "+msg)
+							}) {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "blindsqli", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "oobsqli", completedChecks)
+						}
+
 						// MongoDB $where (NoSQL) injection via a plain query
 						// parameter or form field -- nosqli's own bracket-
 						// notation technique (TestLoginBypass/TestAPIEndpoint,
@@ -7769,6 +7843,38 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "nosqli", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
 							}
 							o.markCheckDone(ctx, scanID, p.host, pageURL, "nosqli-wherejs", completedChecks)
+						}
+
+						// LDAP search-filter injection via a query parameter or
+						// form text/search field. PortSwigger has no lab for this
+						// class; detection is a gated boolean oracle (matched
+						// TRUE/FALSE filter pair + an LDAP-escaped neutral control
+						// that must collapse the differential + a determinism
+						// round) -- false-positive-proof by design, same read-only
+						// risk class as blindsqli/nosqli above, no separate opt-in.
+						if shouldTestBlindSQLi(pageURL, body) && o.runCheck(scanID, p.host, pageURL, "ldapinjection", completedChecks) {
+							findings := ldapinjection.Test(ctx, formClient, pageURL, body, func(msg string) {
+								o.log(scanID, "ldapinjection: "+p.host+": "+msg)
+							})
+							for _, f := range findings {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "ldapinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "ldapinjection", completedChecks)
+						}
+
+						// XPath (XQuery predicate) injection -- same shared gated
+						// boolean oracle as LDAP (reflection-strip + TRUE/FALSE
+						// split + quote-removed neutral control + determinism),
+						// same read-only risk class, no separate opt-in. No
+						// PortSwigger lab exists for this class.
+						if shouldTestBlindSQLi(pageURL, body) && o.runCheck(scanID, p.host, pageURL, "xpathinjection", completedChecks) {
+							findings := xpathinjection.Test(ctx, formClient, pageURL, body, func(msg string) {
+								o.log(scanID, "xpathinjection: "+p.host+": "+msg)
+							})
+							for _, f := range findings {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "xpathinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+							o.markCheckDone(ctx, scanID, p.host, pageURL, "xpathinjection", completedChecks)
 						}
 
 						addExtraTargets(formQueryURLs(pageURL, body)...)
@@ -8183,6 +8289,53 @@ func (o *Orchestrator) runPhases(ctx context.Context, scanID string, matcher *sc
 							})
 							for _, f := range findings {
 								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "nosqli", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+						}
+						// LDAP injection on the same documented endpoints'
+						// JSON body fields and query parameters -- a real
+						// LDAP directory is almost always queried from a
+						// JSON login/search API, not an HTML form, so
+						// without this the module missed its single most
+						// common injection point. Same shared gated boolean
+						// oracle (internal/boolinject) as the page path.
+						for _, ep := range eps {
+							if ctx.Err() != nil {
+								break
+							}
+							for _, f := range ldapinjection.TestAPIEndpoint(ctx, formClient, apiBaseURL, ep, func(msg string) {
+								o.log(scanID, "ldapinjection: "+p.host+": "+msg)
+							}) {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "ldapinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+						}
+						// XPath injection on the same documented endpoints'
+						// JSON body fields and query parameters (an XML user
+						// store fronted by a login/search API).
+						for _, ep := range eps {
+							if ctx.Err() != nil {
+								break
+							}
+							for _, f := range xpathinjection.TestAPIEndpoint(ctx, formClient, apiBaseURL, ep, func(msg string) {
+								o.log(scanID, "xpathinjection: "+p.host+": "+msg)
+							}) {
+								o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "xpathinjection", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+							}
+						}
+						// Out-of-band SQL injection on the same documented
+						// endpoints' JSON body fields -- a fully-blind API
+						// (a POST returning only 200/204, no result or
+						// error) is the exact case OOB is for. Only when an
+						// OOB provider is configured.
+						if oobConfirmer != nil {
+							for _, ep := range eps {
+								if ctx.Err() != nil {
+									break
+								}
+								for _, f := range blindsqli.TestOOBAPIEndpoint(ctx, formClient, apiBaseURL, ep, oobConfirmer, func(msg string) {
+									o.log(scanID, "oobsqli: "+p.host+": "+msg)
+								}) {
+									o.persistFindingWithRequest(ctx, scanID, assetIDPtr, "blindsqli", f.Title, f.Severity, f.Description, f.Evidence, f.URL, f.Exploited, f.RawRequest)
+								}
 							}
 						}
 						// Server-side prototype pollution on the same
@@ -9915,39 +10068,26 @@ func (o *Orchestrator) applyPortScanResult(ctx context.Context, scanID string, g
 			if !portscan.IsReportableFinding(v.ScriptID, v.Output) {
 				continue
 			}
-			portLabel := "host-level"
-			if v.Port != 0 {
-				portLabel = fmt.Sprintf("port %d", v.Port)
+			// portscan.Present turns the raw NSE block into a report-ready
+			// finding: plain-English title naming port+service, verdict,
+			// CVEs, check results, per-script remediation, references,
+			// and nmap's raw output (with the reproducing command) as
+			// evidence. Never Exploited:true -- nmap's own "State:
+			// VULNERABLE" is its self-assessment (banner/version match or
+			// its own probe), not bbtool re-verification; live manual
+			// checks caught nmap "VULNERABLE" false positives before
+			// (http-vuln-cve2011-3192 on nginx, ssl-dh-params on a port
+			// that rejected anon-DH). The Verdict line says so.
+			var port *portscan.Port
+			for i := range result.Ports {
+				if result.Ports[i].Port == v.Port {
+					port = &result.Ports[i]
+					break
+				}
 			}
-			severity := portscan.ClassifySeverity(v.Output)
-			description := strings.TrimSpace(v.Output)
-			// Never Exploited:true here, even when nmap's own script text
-			// says "State: VULNERABLE" -- that's nmap's OWN self-reported
-			// assertion from a banner/version comparison or a protocol-
-			// behavior probe nmap ran itself, not something bbtool
-			// independently re-verified the way every other module's
-			// Exploited:true requires (a control/baseline pair, extracted
-			// real data, a screenshot, an OOB callback, etc.). Live manual
-			// verification against a real target caught this exact gap:
-			// an nmap "VULNERABLE" http-vuln-cve2011-3192 hit on a host
-			// that plainly identifies as nginx (not Apache) in its own
-			// Server header, and an nmap "VULNERABLE" ssl-dh-params hit on
-			// a port that actually rejected an anonymous-DH-only TLS
-			// handshake attempt -- both false positives nmap's own
-			// heuristic scripts produced. IsConfirmedVulnerable still
-			// names nmap's own confidence level in the description text
-			// below so a reader can tell "nmap's strongest self-assertion"
-			// apart from a weaker "likely vulnerable" guess, without
-			// bbtool borrowing that confidence as its own.
-			if portscan.IsConfirmedVulnerable(description) {
-				description += "\n\n[bbtool note] nmap's own vulnerability-detection script reports this at its strongest " +
-					"self-reported confidence level (\"State: VULNERABLE\") -- this is nmap's own banner/version comparison or " +
-					"protocol-behavior probe, not something bbtool independently re-verified. Confirm manually before treating " +
-					"this as a proven exploit."
-			}
+			pr := portscan.Present(v, port, host, g.ip)
 			o.persistFinding(ctx, scanID, assetIDPtr, "nmap:"+v.ScriptID,
-				fmt.Sprintf("%s (%s)", v.ScriptID, portLabel), severity,
-				description, "", "", false)
+				pr.Title, pr.Severity, pr.Description, pr.Evidence, pr.URL, false)
 		}
 	}
 }
@@ -9998,6 +10138,10 @@ func (o *Orchestrator) persistFindingWithRequest(ctx context.Context, scanID str
 	}
 	o.logRaw(scanID, fmt.Sprintf("%s [%s] %s (%s)%s", tag, strings.ToUpper(severity), title, source, suffix))
 	o.verifyCredentialFindingAsync(scanID, id, evidence, severity, description, exploited)
+	o.queueEvidence(scanID, store.Finding{
+		ID: id, ScanID: scanID, AssetID: assetID, Source: source, Title: title, Severity: severity,
+		Description: description, Evidence: evidence, URL: url, Exploited: exploited, RawRequest: rawRequest,
+	})
 	return id
 }
 

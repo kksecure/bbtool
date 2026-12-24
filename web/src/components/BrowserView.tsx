@@ -22,7 +22,14 @@ type Dialog = { tab: string; kind: string; message: string; url: string; default
 
 // A request the pane wants shown: nonce makes repeated opens of the same
 // entry still fire.
-export type OpenRequest = { entryId: number; newTab: boolean; activate: boolean; nonce: number };
+// url (instead of entryId) opens a live URL in a new tab -- e.g. an
+// nmap-found web service the tester wants to try by hand.
+export type OpenRequest = { entryId?: number; url?: string; newTab: boolean; activate: boolean; nonce: number };
+
+function openMessage(p: OpenRequest) {
+  if (p.url) return { type: "newTab", url: p.url };
+  return { type: "openEntry", entryId: p.entryId, newTab: p.newTab, activate: p.activate };
+}
 
 function modifiers(e: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
   return (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
@@ -106,7 +113,7 @@ export default function BrowserView({ scanId, open, visible }: { scanId: string;
         const p = pendingOpen.current;
         if (p) {
           pendingOpen.current = null;
-          ws.send(JSON.stringify({ type: "openEntry", entryId: p.entryId, newTab: p.newTab, activate: p.activate }));
+          ws.send(JSON.stringify(openMessage(p)));
         }
       };
       ws.onmessage = (ev) => {
@@ -166,8 +173,7 @@ export default function BrowserView({ scanId, open, visible }: { scanId: string;
   // Open a captured request when the pane asks.
   useEffect(() => {
     if (!open) return;
-    const msg = { type: "openEntry", entryId: open.entryId, newTab: open.newTab, activate: open.activate };
-    if (!send(msg)) pendingOpen.current = open;
+    if (!send(openMessage(open))) pendingOpen.current = open;
   }, [open, send]);
 
   // Keep the remote viewport the size of the visible area.

@@ -149,6 +149,19 @@ export default function LivePane({
     lastOpened.current = entryId;
     setOpenReq({ entryId, newTab: Boolean(opts.newTab), activate: Boolean(opts.activate), nonce: ++openNonce.current });
   };
+  // Pages elsewhere (an nmap web port, a finding's URL) ask for a live
+  // URL to be opened here with a window "bbtool:open-url" event.
+  useEffect(() => {
+    const onOpenUrl = (e: Event) => {
+      const url = (e as CustomEvent<{ url?: string }>).detail?.url;
+      if (!url) return;
+      setOpen(true);
+      setTab("browser");
+      setOpenReq({ url, newTab: true, activate: true, nonce: ++openNonce.current });
+    };
+    window.addEventListener("bbtool:open-url", onOpenUrl);
+    return () => window.removeEventListener("bbtool:open-url", onOpenUrl);
+  }, []);
   // Browser takes the whole pane (request list hidden).
   const [browserMax, setBrowserMax] = useState<boolean>(() => readStored(MAX_KEY, false));
   const [rate, setRate] = useState(0);

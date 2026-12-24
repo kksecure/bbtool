@@ -1512,6 +1512,21 @@ ON DUPLICATE KEY UPDATE mime_type = VALUES(mime_type), data = VALUES(data), crea
 	return err
 }
 
+// InsertFindingScreenshotIfAbsent attaches data only when the finding has
+// no screenshot yet -- for automatic evidence captures, which must never
+// replace a proof-of-execution screenshot a module already stored.
+// inserted=false when one already existed.
+func (s *Store) InsertFindingScreenshotIfAbsent(ctx context.Context, findingID int64, mimeType string, data []byte) (inserted bool, err error) {
+	res, err := s.db.ExecContext(ctx, `
+INSERT IGNORE INTO finding_screenshots (finding_id, mime_type, data, created_at) VALUES (?, ?, ?, ?)`,
+		findingID, mimeType, data, formatTime(time.Now()))
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // GetFindingScreenshot returns the screenshot attached to findingID,
 // if any -- found=false (not an error) when the finding has none.
 func (s *Store) GetFindingScreenshot(ctx context.Context, findingID int64) (data []byte, mimeType string, found bool, err error) {

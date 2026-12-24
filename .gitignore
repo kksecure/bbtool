@@ -48,3 +48,6 @@ bbtool.env.ps1
 download.rdf
 kerberos
 *.mp4
+
+# generated provider-review / source-snapshot artifact (not project source)
+/details_report/

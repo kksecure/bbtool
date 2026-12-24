@@ -1295,3 +1295,53 @@ func TestCrawl_NoAuthorizationHeaderTrafficLeavesCapturedAuthHeaderEmpty(t *test
 		t.Errorf("expected no captured Authorization header for a site with no such traffic, got %q", result.CapturedAuthHeader)
 	}
 }
+
+// TestCrawl_RedirectLandingAndFragmentAreOnePage: the start URL redirects
+// to /home, and /home links to itself as "/home#main-content" and as
+// plain "/home". Found live (globe.gov, 2026-12-04): the same
+// homepage got the full in-browser battery 3 times. Each distinct page
+// must reach onPageLoaded exactly once, and a genuinely different page
+// (/other) and a hash ROUTE (#/route) must still be crawled.
+func TestCrawl_RedirectLandingAndFragmentAreOnePage(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/home", http.StatusMovedPermanently)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/home", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<html><body><a href="/home#main-content">skip</a><a href="/home">Home</a>` +
+			`<a href="/other">Other</a><a href="/home#/route">Route</a></body></html>`))
+	})
+	mux.HandleFunc("/other", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`<html><body><a href="/">root</a>Other</body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	loaded := map[string]int{}
+	result := testBrowser.Crawl(context.Background(), srv.URL, 20, nil, nil, func(_ *rod.Page, u string) {
+		loaded[routeAwareKey(u)]++
+	}, ReloginCredentials{}, CrawlResumeState{})
+
+	if n := loaded[srv.URL+"/home"]; n != 1 {
+		t.Errorf("/home battery ran %d times, want 1 (loaded=%v pages=%v)", n, loaded, result.Pages)
+	}
+	if loaded[srv.URL+"/other"] != 1 {
+		t.Errorf("/other must still be crawled once (loaded=%v)", loaded)
+	}
+	if loaded[srv.URL+"/home#/route"] != 1 {
+		t.Errorf("hash route #/route must still be crawled as its own page (loaded=%v)", loaded)
+	}
+}
+
+func TestRouteAwareKey_EmptyPathIsSlash(t *testing.T) {
+	if a, b := routeAwareKey("https://WWW.globe.gov"), routeAwareKey("https://www.globe.gov/#main-content"); a != b {
+		t.Errorf("%q != %q", a, b)
+	}
+	if a, b := routeAwareKey("https://x.com/#/a"), routeAwareKey("https://x.com/#/b"); a == b {
+		t.Errorf("hash routes must stay distinct, both %q", a)
+	}
+}

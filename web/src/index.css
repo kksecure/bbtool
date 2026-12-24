@@ -810,3 +810,21 @@ legend { color: var(--accent2); font-size: 0.85rem; font-weight: 600; }
 }
 @keyframes spinner-rotate { to { transform: rotate(360deg); } }
 tr.row-deleting { opacity: 0.55; transition: opacity 0.2s; }
+
+/* Open ports & services (nmap) */
+.port-chips { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; }
+.port-count { display: inline-block; font-size: 0.72rem; font-weight: 600; padding: 0.1rem 0.45rem; border-radius: 999px; background: #0f2436; color: #7fd4ff; border: 1px solid #1c2a3a; white-space: nowrap; }
+.port-count.warn { background: #362b0a; color: #ffcf7a; border-color: #4a3a10; }
+.port-chip { display: inline-flex; gap: 0.3rem; align-items: baseline; font: 0.75rem/1.4 Consolas, "Courier New", monospace; padding: 0.05rem 0.4rem; border-radius: 4px; border: 1px solid var(--border); color: var(--text); white-space: nowrap; }
+.port-chip.risky { border-color: #4a3a10; }
+.port-chip-svc { color: var(--muted); font-size: 0.7rem; }
+.link-button { background: none; border: none; padding: 0; margin: 0; color: #7fd4ff; cursor: pointer; font-size: inherit; text-align: left; width: auto; }
+.link-button:hover { text-decoration: underline; }
+.ports-host { margin-top: 0.8rem; }
+.ports-host-head { display: flex; gap: 0.6rem; align-items: center; cursor: pointer; padding: 0.3rem 0; }
+.ports-table td { vertical-align: top; }
+.ports-table td.mono { font-family: Consolas, "Courier New", monospace; white-space: nowrap; }
+.ports-table tr.port-has-findings td:first-child { border-left: 3px solid #e0a800; }
+.port-note { font-size: 0.8rem; color: #ffcf7a; margin-bottom: 0.25rem; }
+.port-finding { display: flex; gap: 0.45rem; align-items: center; margin: 0.15rem 0; font-size: 0.85rem; }
+button.small { font-size: 0.75rem; padding: 0.2rem 0.55rem; width: auto; white-space: nowrap; }

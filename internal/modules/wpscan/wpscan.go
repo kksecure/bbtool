@@ -570,22 +570,19 @@ func buildArgsFor(ctx context.Context, targetURL string, useToken bool) []string
 		"--force",
 		"--enumerate", enumerate,
 		"--plugins-detection", "aggressive",
-		// --plugins-detection only controls whether a plugin's mere
-		// EXISTENCE is aggressively probed; wpscan has a wholly separate
-		// --plugins-version-detection flag (confirmed via `wpscan
-		// --help`) that defaults to "mixed" if not set explicitly,
-		// regardless of --plugins-detection's own value -- set here too
-		// so version identification gets the same thorough treatment as
-		// existence detection. (Live testing traced the original "finds
-		// themes but not vulnerable plugins" complaint to the "ap,at"
-		// wordlist's sheer size/slowness above, not to this flag being
-		// absent -- a realistic local test with proper 403-on-forbidden-
-		// directory behavior showed plain --plugins-detection aggressive
-		// already identifies a real plugin's version via its readme.txt
-		// Stable tag -- but this is still a real, distinct, documented
-		// flag worth setting for thoroughness on installs where that
-		// particular detection method doesn't apply.)
-		"--plugins-version-detection", "aggressive",
+		// --plugins-version-detection MUST be "mixed" (wpscan's own
+		// default), never "aggressive". cms_scanner's finder modes are
+		// exclusive: "aggressive" runs ONLY the aggressive version
+		// finders (readme.txt / changelog probes) and skips every
+		// passive one, incl. the homepage "?ver=" Query Parameter
+		// finder. Confirmed live 2026-12-16 on genesis-tec.com, whose
+		// /wp-content/plugins/<any-slug>/readme.txt answers a blanket
+		// 403 (even for a made-up slug): "aggressive" identified ZERO
+		// plugin versions, "mixed" identified elementor 4.4.3 via Query
+		// Parameter (Passive Detection). With no version, wpscan's
+		// WpItem#vulnerable_to? returns true for EVERY vulnerability the
+		// plugin ever had -- that run produced 425 bogus CVE findings.
+		"--plugins-version-detection", "mixed",
 		"--ignore-main-redirect",
 		"--format", "jsonl",
 		"--no-banner",
@@ -784,11 +781,64 @@ func itemFindings(kind string, it item, targetURL string) []Finding {
 	}
 	subject := fmt.Sprintf("%s %q", kind, it.Slug)
 
-	out := vulnFindings(subject, it.Vulnerabilities, location)
-	if it.Version != nil {
-		out = append(out, vulnFindings(fmt.Sprintf("%s version %s", subject, it.Version.Number), it.Version.Vulnerabilities, location)...)
+	if it.Version == nil || strings.TrimSpace(it.Version.Number) == "" {
+		return unknownVersionFindings(kind, subject, it, location)
 	}
+
+	out := vulnFindings(subject, it.Vulnerabilities, location)
+	out = append(out, vulnFindings(fmt.Sprintf("%s version %s", subject, it.Version.Number), it.Version.Vulnerabilities, location)...)
 	return out
+}
+
+// unknownVersionFindings handles a plugin/theme whose version wpscan
+// could NOT determine. wpscan's own WpItem#vulnerable_to? does
+// `return true unless version`, so in that case it lists EVERY
+// vulnerability the slug has ever had, regardless of what's installed --
+// a fully patched plugin then shows its whole CVE history. None of those
+// are version-matched, so none may become a vulnerability finding
+// (FP-by-design). Instead: one Info finding saying the plugin exists,
+// its version is unknown, and how many historical advisories were NOT
+// checked against it -- so a human can verify the real version by hand.
+// The description deliberately does NOT start with "wpscan matched a
+// known vulnerability against", so scan.go's auto-exploit hook skips it.
+func unknownVersionFindings(kind, subject string, it item, location string) []Finding {
+	vulns := it.Vulnerabilities
+	if it.Version != nil {
+		vulns = append(append([]vulnerability(nil), vulns...), it.Version.Vulnerabilities...)
+	}
+	if len(vulns) == 0 {
+		return nil
+	}
+	const maxListed = 15
+	var titles []string
+	for i, v := range vulns {
+		if i == maxListed {
+			titles = append(titles, fmt.Sprintf("... and %d more", len(vulns)-maxListed))
+			break
+		}
+		t := v.Title
+		if v.FixedIn != "" {
+			t += " (fixed in " + v.FixedIn + ")"
+		}
+		titles = append(titles, "- "+t)
+	}
+	var ev []string
+	for _, v := range vulns {
+		if e := referenceEvidence(v.References); e != "" {
+			ev = append(ev, e)
+		}
+	}
+	return []Finding{{
+		Title:    fmt.Sprintf("WordPress %s detected, version unknown: %s", kind, it.Slug),
+		Severity: SeverityInfo,
+		Description: fmt.Sprintf("wpscan detected %s but could not determine its installed version, so the %d "+
+			"historical advisories below were NOT matched against the installed version -- they are not "+
+			"confirmed vulnerabilities. Check the real version (page source ?ver= params, generator/HTML "+
+			"comments, readme.txt) and compare against each 'fixed in' version.\n%s",
+			subject, len(vulns), strings.Join(titles, "\n")),
+		Evidence: strings.Join(ev, "\n"),
+		URL:      location,
+	}}
 }
 
 func vulnFindings(subject string, vulns []vulnerability, locationURL string) []Finding {

@@ -168,6 +168,8 @@ type LoginResult struct {
 type Browser struct {
 	rod *rod.Browser
 	sem chan struct{}
+	// helperSem bounds extra tabs opened via TryOpenHelperTab.
+	helperSem chan struct{}
 	// launcher started this browser; Close uses it to delete the
 	// browser's temp profile dir once the process has exited.
 	launcher *launcher.Launcher
@@ -299,6 +301,13 @@ func Launch(ctx context.Context, maxTabs int, forceVisible bool) (*Browser, erro
 	// of any proxy, same InsecureSkipVerify tradeoff every other bbtool
 	// HTTP client already makes for recon/exploitation traffic.
 	l = l.Set("ignore-certificate-errors")
+	// With the scan's Live Tap active, route through it so the crawl's
+	// own requests (and the session cookie each one carries) show up in
+	// the Live pane and the stored traffic. The tap decrypts with its own
+	// CA, which ignore-certificate-errors above already accepts.
+	if tap := httpproxy.BrowserTapURL(ctx, "authcrawl"); tap != "" {
+		l = l.Proxy(tap)
+	}
 	// A stock go-rod/Chromium headless launch is trivially fingerprinted
 	// by any bot-detection/WAF that checks navigator.webdriver or the
 	// UA's own "HeadlessChrome" token -- confirmed live as the actual
@@ -341,7 +350,7 @@ func Launch(ctx context.Context, maxTabs int, forceVisible bool) (*Browser, erro
 		browserlaunch.Release(l)
 		return nil, fmt.Errorf("authcrawl: connecting to browser: %w", err)
 	}
-	return &Browser{rod: b, sem: make(chan struct{}, maxTabs), launcher: l}, nil
+	return &Browser{rod: b, sem: make(chan struct{}, maxTabs), helperSem: make(chan struct{}, maxHelperTabsPerBrowser), launcher: l}, nil
 }
 
 // Close shuts down the shared browser process. Call once per scan.
@@ -383,6 +392,48 @@ func (b *Browser) openPage(ctx context.Context) (*rod.Page, func(), error) {
 		releaseGlobal()
 	}, nil
 }
+
+// TryOpenHelperTab opens one extra tab in this browser for a test that
+// can spread independent page loads across tabs (domxss) -- same browser,
+// so the same cookie store/logged-in session, with the same dialog,
+// file-chooser and stealth setup as openPage. Never blocks: ok=false when
+// this browser's helper budget or the process-wide tab gate is full right
+// now, so helper tabs can't hold up crawl tabs. It also does not take a
+// b.sem slot (that bounds concurrent crawls, not pages).
+func (b *Browser) TryOpenHelperTab(ctx context.Context) (*rod.Page, func(), bool) {
+	if b.helperSem == nil {
+		return nil, nil, false
+	}
+	select {
+	case b.helperSem <- struct{}{}:
+	default:
+		return nil, nil, false
+	}
+	releaseGlobal, ok := browserlaunch.TryAcquireTab()
+	if !ok {
+		<-b.helperSem
+		return nil, nil, false
+	}
+	page, err := b.rod.Context(ctx).Page(proto.TargetCreateTarget{})
+	if err != nil {
+		releaseGlobal()
+		<-b.helperSem
+		return nil, nil, false
+	}
+	autoDismissDialogs(page)
+	autoDismissFileChoosers(page)
+	applyStealth(page)
+	return page, func() {
+		_ = page.Close()
+		releaseGlobal()
+		<-b.helperSem
+	}, true
+}
+
+// maxHelperTabsPerBrowser bounds TryOpenHelperTab across every concurrent
+// crawl sharing one browser. With authCrawlConcurrency=2 crawl tabs that is
+// at most 6 of the process-wide gate's 8, so other browser work keeps room.
+const maxHelperTabsPerBrowser = 4
 
 // applyStealth masks the signals a bot-detection engine or WAF
 // (Cloudflare Turnstile in particular) reads to decide whether to serve a

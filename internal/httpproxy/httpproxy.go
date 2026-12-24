@@ -149,6 +149,22 @@ func ToolProxyURL(ctx context.Context, label string) string {
 	return URL(ctx)
 }
 
+// BrowserTapURL returns the scan's Live Tap listener for a browser
+// bbtool drives itself (the authenticated crawl), so every page, XHR
+// and the session cookie it sends are recorded like any other module's
+// traffic -- without it the Live pane never showed the crawl at all, and
+// whether the crawl was really logged in couldn't be checked. "" when no
+// tap is active, or when a real proxy (BBTOOL_PROXY / Burp) is
+// configured: the tap would chain through it, and that proxy's
+// per-request overhead is exactly what the crawl browser deliberately
+// avoids (see authcrawl.Launch).
+func BrowserTapURL(ctx context.Context, label string) string {
+	if Configured(ctx) {
+		return ""
+	}
+	return toolTapURL(ctx, label)
+}
+
 func toolTapURL(ctx context.Context, label string) string {
 	tap := tapFrom(ctx)
 	if !tap.Active() {
