@@ -341,7 +341,7 @@ func hashPayloadVariants(flagName string) []struct{ name, html string } {
 // the page with a payload in the fragment and observing whether it
 // executes, the same real-execution-proof standard probeJS already
 // uses for postMessage.
-func TestLocationHash(page *rod.Page, pageURL string) *Finding {
+func TestLocationHash(page *rod.Page, pageURL string, open ...TabOpener) *Finding {
 	flagName := randomFlagName("__bbtoolDomXssHashHit_")
 	base, err := url.Parse(pageURL)
 	if err != nil {
@@ -411,7 +411,10 @@ func TestLocationHash(page *rod.Page, pageURL string) *Finding {
 	// returns, and never re-navigates it first.
 	defer restorePage(page, pageURL)
 
-	for _, name := range slots {
+	// Each slot is independent (about:blank + full load per attempt), so
+	// slots run spread across helper tabs -- see runAttempts.
+	return runAttempts(page, firstOpener(open), len(slots), func(page *rod.Page, i int) *Finding {
+		name := slots[i]
 		var testURLString string
 		var hit string
 		for _, encodedPayload := range encodedPayloads {
@@ -456,7 +459,7 @@ func TestLocationHash(page *rod.Page, pageURL string) *Finding {
 			}
 		}
 		if hit == "" {
-			continue
+			return nil
 		}
 		pocFragment := percentEncodeForQuery(humanAlertPayload(hit))
 		if name != "" {
@@ -477,8 +480,7 @@ func TestLocationHash(page *rod.Page, pageURL string) *Finding {
 			URL:        pageURL,
 			Screenshot: captureVisibleProof(page),
 		}
-	}
-	return nil
+	})
 }
 
 // TestLocationSearch covers DOM XSS via the URL query string
@@ -688,7 +690,7 @@ func queryTarget(base *url.URL) (buildURL func(query string) string, existingQue
 	}, base.Query().Encode()
 }
 
-func TestLocationSearch(page *rod.Page, pageURL string) *Finding {
+func TestLocationSearch(page *rod.Page, pageURL string, open ...TabOpener) *Finding {
 	flagName := randomFlagName("__bbtoolDomXssSearchHit_")
 	base, err := url.Parse(pageURL)
 	if err != nil {
@@ -775,7 +777,11 @@ func TestLocationSearch(page *rod.Page, pageURL string) *Finding {
 	// links/scripts from immediately after this function returns.
 	defer restorePage(page, pageURL)
 
-	for _, name := range slots {
+	// Every slot is an independent full navigation, so they run spread
+	// across helper tabs (runAttempts) -- same slots, same encodings, same
+	// order of preference for the reported finding; only faster.
+	return runAttempts(page, firstOpener(open), len(slots), func(page *rod.Page, i int) *Finding {
+		name := slots[i]
 		var testURLStr string
 		var hit string
 		for _, encodedPayload := range encodedPayloads {
@@ -808,7 +814,7 @@ func TestLocationSearch(page *rod.Page, pageURL string) *Finding {
 			}
 		}
 		if hit == "" {
-			continue
+			return nil
 		}
 		pocQuery := percentEncodeForQuery(humanAlertPayload(hit))
 		if name != "" {
@@ -832,8 +838,7 @@ func TestLocationSearch(page *rod.Page, pageURL string) *Finding {
 			URL:        pageURL,
 			Screenshot: captureVisibleProof(page),
 		}
-	}
-	return nil
+	})
 }
 
 // jsEvalBreakoutVariant is one candidate delivery shape for
@@ -903,7 +908,7 @@ func jsEvalBreakoutVariants() []jsEvalBreakoutVariant {
 // exclusive JS-syntax completions of the SAME statement -- concatenating
 // them the way hashPayloadVariants' own combinedHTML does would corrupt
 // every one of them at once).
-func TestLocationSearchJSEval(page *rod.Page, pageURL string) *Finding {
+func TestLocationSearchJSEval(page *rod.Page, pageURL string, open ...TabOpener) *Finding {
 	base, err := url.Parse(pageURL)
 	if err != nil {
 		return nil
@@ -925,8 +930,12 @@ func TestLocationSearchJSEval(page *rod.Page, pageURL string) *Finding {
 	buildURL, existing := queryTarget(base)
 	variants := jsEvalBreakoutVariants()
 
-	for _, name := range slots {
-		for _, variant := range variants {
+	// Every (slot, variant) pair is its own independent full navigation --
+	// run spread across helper tabs in the same slot-major order the
+	// nested loop used (see runAttempts).
+	return runAttempts(page, firstOpener(open), len(slots)*len(variants), func(page *rod.Page, i int) *Finding {
+		name, variant := slots[i/len(variants)], variants[i%len(variants)]
+		{
 			flagName := randomFlagName("__bbtoolDomXssSearchEvalHit_")
 			encodedPayload := percentEncodeForQuery(variant.build("window." + flagName + "=true"))
 			var rawQuery strings.Builder
@@ -944,7 +953,7 @@ func TestLocationSearchJSEval(page *rod.Page, pageURL string) *Finding {
 			testURLStr := buildURL(rawQuery.String())
 
 			if err := page.Timeout(5 * time.Second).Navigate(testURLStr); err != nil {
-				continue
+				return nil
 			}
 			// The eval() call this targets is the callback of an
 			// asynchronous same-origin XHR/fetch the page's own script
@@ -959,7 +968,7 @@ func TestLocationSearchJSEval(page *rod.Page, pageURL string) *Finding {
 
 			res, err := page.Timeout(3 * time.Second).Eval(fmt.Sprintf(`() => window.%s === true`, flagName))
 			if err != nil || !res.Value.Bool() {
-				continue
+				return nil
 			}
 
 			pocPayload := variant.build("alert(document.cookie)")
@@ -990,8 +999,7 @@ func TestLocationSearchJSEval(page *rod.Page, pageURL string) *Finding {
 				Screenshot: captureVisibleProof(page),
 			}
 		}
-	}
-	return nil
+	})
 }
 
 // TestHashChangeEvent covers DOM XSS via a "hashchange" event listener
@@ -1102,13 +1110,36 @@ var redirectSchemeVariants = []struct {
 // actually used for a real client-side redirect will correctly produce
 // no finding here -- this can false-negative, which is expected and
 // fine; it must never guess.
-func TestRedirectParamScheme(page *rod.Page, pageURL string) *Finding {
+func TestRedirectParamScheme(page *rod.Page, pageURL string, open ...TabOpener) *Finding {
+	base, err := url.Parse(pageURL)
+	if err != nil {
+		return nil
+	}
+	// Every (variant, batch) pair is its own independent navigation, run
+	// spread across helper tabs in the same variant-major, batch-order the
+	// nested loops used (see runAttempts). The page is restored once at
+	// the end instead of after every batch: each batch is a fresh full
+	// navigation anyway, so the in-between reload only cost time.
+	defer restorePage(page, pageURL)
+	type job struct {
+		name, scheme string
+		batch        []string
+	}
+	var jobs []job
+	names := openredirect.CandidateParamNames
 	for _, variant := range redirectSchemeVariants {
-		if f := testRedirectParamSchemeVariant(page, pageURL, variant.name, variant.scheme); f != nil {
-			return f
+		for start := 0; start < len(names); start += redirectParamBatchSize {
+			end := start + redirectParamBatchSize
+			if end > len(names) {
+				end = len(names)
+			}
+			jobs = append(jobs, job{variant.name, variant.scheme, names[start:end]})
 		}
 	}
-	return nil
+	return runAttempts(page, firstOpener(open), len(jobs), func(tab *rod.Page, i int) *Finding {
+		j := jobs[i]
+		return testRedirectParamBatch(tab, base, pageURL, j.name, j.scheme, j.batch)
+	})
 }
 
 // redirectParamBatchSize caps how many candidate param names get
@@ -1130,35 +1161,16 @@ func TestRedirectParamScheme(page *rod.Page, pageURL string) *Finding {
 // regressing all the way back to one navigation per name.
 const redirectParamBatchSize = 6
 
-// testRedirectParamSchemeVariant is TestRedirectParamScheme's own body,
-// parameterized over one URI-scheme spelling -- see
-// redirectSchemeVariants' own doc comment for why more than one is
-// tried. Batches openredirect.CandidateParamNames (see
-// redirectParamBatchSize's own doc comment for why) rather than
-// combining all of them into one URL.
-func testRedirectParamSchemeVariant(page *rod.Page, pageURL, variantName, scheme string) *Finding {
-	base, err := url.Parse(pageURL)
-	if err != nil {
-		return nil
-	}
-
-	names := openredirect.CandidateParamNames
-	for start := 0; start < len(names); start += redirectParamBatchSize {
-		end := start + redirectParamBatchSize
-		if end > len(names) {
-			end = len(names)
-		}
-		if f := testRedirectParamBatch(page, base, pageURL, variantName, scheme, names[start:end]); f != nil {
-			return f
-		}
-	}
-	return nil
-}
-
-// testRedirectParamBatch is testRedirectParamSchemeVariant's own body
-// for exactly one batch of candidate names -- see
-// testRedirectParamSchemeVariant's own doc comment for why this is
-// called once per batch instead of once for the whole candidate list.
+// testRedirectParamBatch tests one URI-scheme spelling (see
+// redirectSchemeVariants) against exactly one batch of
+// openredirect.CandidateParamNames (see redirectParamBatchSize for why
+// batches rather than all names in one URL). It does NOT restore page
+// afterwards: TestRedirectParamScheme restores the shared crawl tab once,
+// after every batch has run (the restore exists for the crawl's own
+// link extraction after domxss returns -- found live 2026-09-21,
+// computerchaupati.in, a WAF 403 page left on the tab stopped the crawl
+// at 1 page), and each batch is a fresh full navigation of its own, so a
+// restore between batches only added one extra page load per batch.
 func testRedirectParamBatch(page *rod.Page, base *url.URL, pageURL, variantName, scheme string, batchNames []string) *Finding {
 	// Every name in ONE batch is set SIMULTANEOUSLY in one URL, each
 	// with its own uniquely-flagged javascript: payload, and tested
@@ -1180,26 +1192,6 @@ func testRedirectParamBatch(page *rod.Page, base *url.URL, pageURL, variantName,
 	testURL := *base
 	testURL.RawQuery = q.Encode()
 
-	// Restore page back to its ORIGINAL url before returning, on every
-	// exit path from here on -- see restorePage's own doc comment for
-	// why this matters. Found live (2026-09-21, computerchaupati.in):
-	// this exact test URL (many query params all set to a javascript:
-	// URI) got the target's own edge WAF (Hostinger's hcdn) to answer
-	// with a bare "403 Forbidden" instead of any real page -- and
-	// without this restore, the crawl's own link/script extraction
-	// (which runs on this SAME shared tab immediately after
-	// onPageLoaded returns) silently read that empty block page
-	// instead of the real one, making the crawl stop dead at 1 page.
-	// Deferred BEFORE the navigation below (not after, unlike an
-	// earlier version of this function) -- a Navigate call that itself
-	// times out (this same WAF is exactly the kind of target that can
-	// also just hang) must still trigger the restore; TestLocationHash/
-	// TestLocationSearch already defer this before their own real
-	// navigation for the identical reason. Deferred inside this
-	// per-batch function (not the caller), so every batch's own
-	// navigation gets restored before the next batch's navigation, not
-	// just once at the very end.
-	defer restorePage(page, pageURL)
 	if err := page.Timeout(5 * time.Second).Navigate(testURL.String()); err != nil {
 		return nil
 	}
@@ -1237,7 +1229,7 @@ func testRedirectParamBatch(page *rod.Page, base *url.URL, pageURL, variantName,
 	return checkRedirectFlags(page, base, pageURL, variantName, scheme, flagNames)
 }
 
-// checkRedirectFlags is testRedirectParamSchemeVariant's own shared
+// checkRedirectFlags is testRedirectParamBatch's own shared
 // flag-checking body -- called once right after navigation (catches an
 // auto-executing sink) and, if that finds nothing, once more after
 // ClickInjectedProbeIfPresent has tried clicking every candidate
