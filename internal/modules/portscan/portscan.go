@@ -32,6 +32,11 @@ type Port struct {
 	Product   string `json:"product"`
 	Version   string `json:"version"`
 	ExtraInfo string `json:"extraInfo"`
+	// Tunnel is "ssl" when nmap's service detection found the service
+	// wrapped in TLS (e.g. https reported as service "http" + tunnel
+	// "ssl"). Empty for plaintext services and for scans recorded before
+	// this field existed.
+	Tunnel string `json:"tunnel,omitempty"`
 }
 
 // VulnHit is a single nmap "vuln" category NSE script result. Port is 0
@@ -190,6 +195,7 @@ type nmapServiceXML struct {
 	Product   string `xml:"product,attr"`
 	Version   string `xml:"version,attr"`
 	ExtraInfo string `xml:"extrainfo,attr"`
+	Tunnel    string `xml:"tunnel,attr"`
 }
 
 type nmapScriptXML struct {
@@ -220,6 +226,7 @@ func parseXML(path string) (Result, error) {
 				Product:   p.Service.Product,
 				Version:   p.Service.Version,
 				ExtraInfo: p.Service.ExtraInfo,
+				Tunnel:    p.Service.Tunnel,
 			})
 			for _, s := range p.Scripts {
 				result.Vulns = append(result.Vulns, VulnHit{Port: p.PortID, ScriptID: s.ID, Output: s.Output})
@@ -313,6 +320,26 @@ var infoOnlyScripts = map[string]bool{
 	"tls-alpn":              true,
 	"tls-nextprotoneg":      true,
 	"http-trane-info":       true,
+	// More -sC default scripts that only enumerate/describe a service.
+	// The port/service list (and the Open Ports table built from it)
+	// already carries this; as "findings" they were pure noise -- live
+	// 2026-12-08: rpcinfo's program table filed as a MEDIUM finding.
+	"rpcinfo":            true,
+	"ssh-hostkey":        true,
+	"ssh2-enum-algos":    true,
+	"ftp-syst":           true,
+	"smtp-commands":      true,
+	"imap-capabilities":  true,
+	"pop3-capabilities":  true,
+	"mysql-info":         true,
+	"banner":             true,
+	"dns-nsid":           true,
+	"http-robots.txt":    true,
+	"nbstat":             true,
+	"smb-os-discovery":   true,
+	"smb2-time":          true,
+	"smb2-security-mode": true,
+	"clock-skew":         true,
 }
 
 // dosScripts are nmap scripts that assess a denial-of-service condition.
@@ -345,6 +372,15 @@ var nmapNegativeMarkers = []string{
 	"no exploits found",
 	"not vulnerable",
 	"nothing found",
+	// nmap could not reach a verdict at all -- live 2026-12-08:
+	// http-iis-webdav-vuln "Could not determine vulnerability, since root
+	// folder is password protected" (filed MEDIUM x2) and
+	// http-phpmyadmin-dir-traversal "State: UNKNOWN (unable to test)"
+	// whose "evidence" was an Apache Exporter page (filed HIGH).
+	"could not determine",
+	"couldn't determine",
+	"state: unknown",
+	"unable to test",
 }
 
 // IsReportableFinding reports whether an nmap script's output block is
@@ -373,6 +409,14 @@ func IsReportableFinding(scriptID, output string) bool {
 	lower := strings.ToLower(o)
 	if strings.HasPrefix(lower, "error:") {
 		return false
+	}
+	// A block that carries a real positive State line stays reportable even
+	// when ANOTHER CVE in the same combined block is "NOT VULNERABLE" or
+	// "UNKNOWN" -- the negative-marker scan below used to drop the whole
+	// block, hiding the genuine hit (same ordering bug ClassifySeverity and
+	// IsConfirmedVulnerable already guard against).
+	if strings.Contains(lower, "state: vulnerable") || strings.Contains(lower, "state: likely vulnerable") {
+		return true
 	}
 	for _, m := range nmapNegativeMarkers {
 		if strings.Contains(lower, m) {
