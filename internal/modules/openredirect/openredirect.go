@@ -353,6 +353,10 @@ func Test(ctx context.Context, client *http.Client, pageURL string, onAttempt fu
 	}
 
 	var out []Finding
+	// Path-based CRLF has no parameter to iterate -- test it once per URL.
+	if f := testCRLFInjectionPath(ctx, client, u, onAttempt); f != nil {
+		out = append(out, *f)
+	}
 	for _, name := range candidateQueryParams(u) {
 		if ctx.Err() != nil {
 			break
@@ -689,6 +693,89 @@ func testCRLFInjection(ctx context.Context, client *http.Client, u *url.URL, nam
 			name, injectedHeaderName, marker, testURL),
 		Evidence: fmt.Sprintf("Response header %s: %s (parsed as a genuine, separate header by the HTTP client)", injectedHeaderName, got),
 		URL:      testURL, RawRequest: rawReq,
+	}
+}
+
+// testCRLFInjectionPath is testCRLFInjection's URL-PATH sibling: the
+// query-parameter version only ever injects into the request's query
+// string, but a large class of real CRLF bugs lives in the request PATH
+// instead -- a server that reflects the request path (or a trailing
+// path segment) straight into a response header, almost always the
+// Location header of a redirect (e.g. an app that does
+// `Location: /app/<path>` or a framework that echoes the original path
+// on a trailing-slash/canonicalisation 3xx). Such an endpoint has no
+// query parameter to attack at all, so testCRLFInjection never reached
+// it. Found during the 2026-12 injection-coverage pass (user asked for
+// "CRLF (path-based)" explicitly).
+//
+// The CRLF bytes are carried as the already-percent-encoded sequence
+// "%0d%0a" appended as a new trailing path segment, written into the
+// request target VERBATIM via url.URL.Opaque so Go's own client never
+// re-encodes or rejects it before it leaves (RequestURI() returns
+// Opaque as-is; the host is still dialed from req.URL.Host and the
+// query is preserved from req.URL.RawQuery). A URL library or proxy in
+// front that decodes %0d%0a into literal CR/LF before the application
+// sees it would break the request itself -- the correct, safe failure
+// mode, identical to the query-string version's own reasoning.
+//
+// Confirmation is byte-for-byte identical to testCRLFInjection and just
+// as false-positive-proof BY DESIGN: the finding fires ONLY when Go's
+// own HTTP client parses our injected header out as a genuine, separate
+// response header (resp.Header.Get == marker). A mere substring of the
+// payload echoed into the body, or a reflected Location value that was
+// NOT split into real headers, can never satisfy that -- a real HTTP
+// client, not a string match, is the oracle.
+func testCRLFInjectionPath(ctx context.Context, client *http.Client, u *url.URL, onAttempt func(string)) *Finding {
+	marker := randomMarker()
+	const injectedHeaderName = "X-Bbtool-Crlf-Test"
+
+	rawPath := u.EscapedPath()
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	// Append the payload as a new trailing path segment.
+	payloadPath := strings.TrimRight(rawPath, "/") + "/%0d%0a" + injectedHeaderName + "%3A%20" + marker
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil
+	}
+	// Opaque is written into the request line VERBATIM (url.URL.RequestURI
+	// returns it untouched); req.URL.Host is still used to dial and
+	// req.URL.RawQuery is still appended, so only the path carries the
+	// raw CRLF. Opaque must not start with "//" (it starts with "/<seg>").
+	req.URL.Opaque = payloadPath
+
+	testTarget := u.Scheme + "://" + u.Host + payloadPath
+	if u.RawQuery != "" {
+		testTarget += "?" + u.RawQuery
+	}
+	if onAttempt != nil {
+		onAttempt("trying path-based CRLF-injection payload at " + testTarget)
+	}
+
+	resp, err := client.Do(req)
+	rawReq := rawreq.Capture(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+
+	got := resp.Header.Get(injectedHeaderName)
+	if got != marker {
+		return nil
+	}
+	return &Finding{
+		Title:    "CRLF injection / HTTP response splitting via URL path",
+		Severity: SeverityHigh, Exploited: true,
+		Description: fmt.Sprintf("Appending an encoded CRLF sequence followed by a fake header (%s: %s) to the request PATH at %s "+
+			"caused Go's own HTTP client to parse that fake header out as a genuine, separate response header -- the server "+
+			"reflects the request path into its own response header block (typically the Location header of a redirect) "+
+			"without stripping newline characters. This can be used to inject arbitrary headers (e.g. a forged Set-Cookie) "+
+			"or, on servers that reuse the connection, split the response into two.",
+			injectedHeaderName, marker, testTarget),
+		Evidence:   fmt.Sprintf("Response header %s: %s (parsed as a genuine, separate header by the HTTP client)", injectedHeaderName, got),
+		URL:        testTarget, RawRequest: rawReq,
 	}
 }
 

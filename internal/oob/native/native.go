@@ -85,6 +85,11 @@ type Server struct {
 	tokens map[string][]Interaction // registered token -> received interactions
 	ipv4   net.IP
 
+	// published maps "host/path" -> content served verbatim by handleHTTP
+	// (see Publish). Separate from tokens: serving a body is never itself
+	// evidence of anything.
+	published map[string]publishedDoc
+
 	udpSrv  *dns.Server
 	tcpSrv  *dns.Server
 	httpSrv *http.Server
@@ -364,9 +369,61 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	name := host + r.URL.Path
 	s.record("http", name, r.RemoteAddr)
 
+	s.mu.Lock()
+	doc, ok := s.published[strings.ToLower(name)]
+	s.mu.Unlock()
+	if ok {
+		w.Header().Set("Content-Type", doc.contentType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(doc.body)
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/plain")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+type publishedDoc struct {
+	body        []byte
+	contentType string
+}
+
+// Publish serves body (with contentType) at a fresh, unguessable URL under
+// this listener's domain and returns that URL plus a cleanup that stops
+// serving it. Used by checks that need the TARGET to fetch attacker-hosted
+// content (e.g. a JWKS referenced by a forged JWT's jku header). Requires
+// PublicIPv4 so the HTTP host actually resolves to this listener.
+func (s *Server) Publish(body []byte, contentType, ext string) (string, func(), error) {
+	if s.ipv4 == nil {
+		return "", func() {}, fmt.Errorf("native oob: Publish needs PublicIPv4 so the URL resolves here")
+	}
+	tok, err := newToken()
+	if err != nil {
+		return "", func() {}, err
+	}
+	file, err := newToken()
+	if err != nil {
+		return "", func() {}, err
+	}
+	host := tok + "." + s.domain
+	path := "/" + file + ext
+	key := strings.ToLower(host + path)
+	s.mu.Lock()
+	if s.published == nil {
+		s.published = map[string]publishedDoc{}
+	}
+	s.published[key] = publishedDoc{body: append([]byte(nil), body...), contentType: contentType}
+	s.mu.Unlock()
+	scheme := "http://"
+	if _, port, err := net.SplitHostPort(s.cfg.HTTPAddr); err == nil && port != "" && port != "80" && port != "0" {
+		host += ":" + port
+	}
+	return scheme + host + path, func() {
+		s.mu.Lock()
+		delete(s.published, key)
+		s.mu.Unlock()
+	}, nil
 }
 
 // isUnderDomain reports whether qname equals domain or is a subdomain of it.
