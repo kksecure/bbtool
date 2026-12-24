@@ -15,15 +15,17 @@
 // if the two baselines are themselves indistinguishable, the result is
 // reported as "couldn't verify", never guessed at as a positive.
 //
-// Deliberately not attempted: RS256/HS256 algorithm-confusion (needs
-// the server's public key, which isn't reliably obtainable here), kid/
-// jku header injection, and cracking anything beyond a short common-
-// secret list (this is a recon check, not an offline brute-force tool).
+// RS256->HS256 algorithm confusion lives in algconfusion.go; kid/jwk/
+// x5c/jku/x5u header injection (plus a corrupted-signature control) in
+// headerinject.go. Deliberately not attempted: cracking anything beyond
+// a the embedded public jwt-secrets
+// corpus (offline HMAC only -- never an online guessing attack).
 package jwtscan
 
 import (
 	"context"
 	"crypto/hmac"
+	_ "embed"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/tls"
@@ -35,6 +37,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"bbtool/internal/httpcheck"
@@ -210,11 +213,16 @@ func newReplayClient(ctx context.Context) *http.Client {
 	return &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: ratelimit.WrapTransport(ctx, transport),
+		// Never follow redirects: a 3xx (typically -> /login) is the
+		// server's own "denied" response and is the single most
+		// discriminating auth signal there is. Following it collapses a
+		// denied 302 and an allowed 200 into two look-alike 200 pages
+		// (the login form vs the account page), which the body-length
+		// oracle then calls "undecidable" -- the exact reason live
+		// PortSwigger JWT labs confirmed nothing before this (an authed
+		// page 302s anonymous users to /login).
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return http.ErrUseLastResponse
-			}
-			return nil
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -429,7 +437,43 @@ var commonWeakSecrets = []string{
 	"secret123", "test", "key", "private", "admin", "default", "jwtsecretkey",
 }
 
-// CrackWeakSecret tries commonWeakSecrets against t's own HMAC
+// jwtSecretsList is Wallarm's public jwt-secrets corpus (MIT, ~104k
+// secrets harvested from real-world code, docs and leaks -- CRLF
+// stripped, deduplicated, lines >256 bytes dropped). Embedded so the
+// crack stays offline: every guess is a local HMAC recomputation, no
+// request reaches the target. Found necessary on PortSwigger's "weak
+// signing key" lab, whose key ("secret1") the 17-word list missed.
+//
+//go:embed wordlists/jwt.secrets.list
+var jwtSecretsList string
+
+var (
+	weakSecretsOnce sync.Once
+	weakSecrets     []string
+)
+
+// weakSecretCandidates is commonWeakSecrets first (cheapest, most likely),
+// then the embedded corpus, deduplicated.
+func weakSecretCandidates() []string {
+	weakSecretsOnce.Do(func() {
+		seen := map[string]bool{}
+		for _, s := range commonWeakSecrets {
+			if !seen[s] {
+				seen[s] = true
+				weakSecrets = append(weakSecrets, s)
+			}
+		}
+		for _, s := range strings.Split(jwtSecretsList, "\n") {
+			if s != "" && !seen[s] {
+				seen[s] = true
+				weakSecrets = append(weakSecrets, s)
+			}
+		}
+	})
+	return weakSecrets
+}
+
+// CrackWeakSecret tries weakSecretCandidates against t's own HMAC
 // signature. Only HS256/HS384/HS512 are crackable this way (RSA/EC-
 // signed tokens are skipped, cracked stays false). Pure offline
 // computation -- no request is sent to test a guess.
@@ -450,7 +494,7 @@ func CrackWeakSecret(t Token) (secret, alg string, cracked bool) {
 	default:
 		return "", alg, false
 	}
-	for _, guess := range commonWeakSecrets {
+	for _, guess := range weakSecretCandidates() {
 		mac := hmac.New(newHash, []byte(guess))
 		mac.Write([]byte(signingInput))
 		if hmac.Equal(mac.Sum(nil), sig) {

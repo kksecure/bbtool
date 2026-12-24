@@ -119,15 +119,41 @@ func fetchJWKSKeys(ctx context.Context, targetURL string) []jwksKey {
 		}
 	}
 
-	// 1) OIDC discovery -> jwks_uri
-	var oidc oidcDoc
-	if fetchJSONInto(ctx, origin+"/.well-known/openid-configuration", &oidc) {
-		addFrom(oidc.JwksURI)
+	// 1) OIDC / OAuth AS metadata -> jwks_uri (RFC 8414 is the OAuth twin)
+	for _, meta := range []string{"/.well-known/openid-configuration", "/.well-known/oauth-authorization-server"} {
+		var oidc oidcDoc
+		if fetchJSONInto(ctx, origin+meta, &oidc) {
+			addFrom(resolveRef(u, oidc.JwksURI))
+		}
 	}
-	// 2) conventional JWKS location, directly
-	addFrom(origin + "/.well-known/jwks.json")
+	// 2) conventional JWKS locations, directly. /jwks.json at the root was
+	// found missing live (PortSwigger's algorithm-confusion lab publishes
+	// there); the rest are the framework defaults (Spring Authorization
+	// Server /oauth2/jwks, Okta/Auth0-style /oauth/jwks & /.well-known/jwks,
+	// generic /api/... mounts). Each is only trusted if it parses as a JWKS.
+	for _, p := range jwksWellKnownPaths {
+		addFrom(origin + p)
+	}
 
 	return keys
+}
+
+var jwksWellKnownPaths = []string{
+	"/.well-known/jwks.json", "/jwks.json", "/.well-known/jwks", "/jwks",
+	"/oauth2/jwks", "/oauth/jwks", "/oauth2/v1/keys", "/oauth/discovery/keys",
+	"/api/jwks.json", "/api/.well-known/jwks.json", "/auth/jwks.json", "/keys", "/.well-known/keys",
+}
+
+// resolveRef resolves a possibly-relative jwks_uri against the page URL.
+func resolveRef(base *url.URL, ref string) string {
+	if ref == "" {
+		return ""
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	return base.ResolveReference(r).String()
 }
 
 // pemSecretsForKey reconstructs the public key described by k and returns
